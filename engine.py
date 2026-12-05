@@ -33,7 +33,6 @@ RELEASE_URL = (
 )
 RELEASE_SHA256 = "61b1041bf371c8c275fca15987419110a1a4f4fae3221d89b40c6b4b84cb9924"
 USER_AGENT = "cascade-client/1.0"
-FORBIDDEN_HOSTS = frozenset({"192.168.1.45", "odarkmo"})
 
 
 class ProfileError(ValueError):
@@ -80,11 +79,8 @@ def _looks_like_uuid(value: str) -> bool:
     )
 
 
-def _public_host(host: str) -> str:
-    name = (host or "").strip().lower().rstrip(".")
-    if name in FORBIDDEN_HOSTS or name.startswith("192.168.1.45"):
-        raise ProfileError(_t("err_public_host"))
-    return host
+def _host_value(host: str) -> str:
+    return (host or "").strip()
 
 
 def parse_vless_link(raw: str) -> VlessProfile:
@@ -93,7 +89,7 @@ def parse_vless_link(raw: str) -> VlessProfile:
     if parsed.scheme.lower() != "vless":
         raise ProfileError(_t("err_need_link"))
     uid = unquote(parsed.username or "")
-    host = _public_host(parsed.hostname or "")
+    host = _host_value(parsed.hostname or "")
     port = parsed.port or 0
     if not uid or not host or not port:
         raise ProfileError(_t("err_link_parts"))
@@ -126,7 +122,7 @@ def _vnext_user(outbound: dict) -> tuple[str, int, str]:
     user = users[0] if users else None
     if not isinstance(user, dict):
         raise ProfileError(_t("err_json_user"))
-    host = _public_host(str(vnext.get("address") or ""))
+    host = _host_value(str(vnext.get("address") or ""))
     port = int(vnext.get("port") or 0)
     uid = str(user.get("id") or "")
     if not host or not port or not _looks_like_uuid(uid):

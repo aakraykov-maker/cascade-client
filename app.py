@@ -234,19 +234,10 @@ class Controller:
 def run_selftest() -> int:
     enable_taskbar_icon()
     fake = (
-        "vless://11111111-2222-3333-4444-555555555555@5.128.193.178:41821"
+        "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:443"
         "?encryption=none&security=none&type=tcp#selftest"
     )
     parse_profile_text(fake)
-    try:
-        parse_profile_text(
-            "vless://11111111-2222-3333-4444-555555555555@192.168.1.45:41821"
-            "?encryption=none&security=none&type=tcp#lan"
-        )
-        print("selftest failed: lan host accepted")
-        return 1
-    except ProfileError:
-        pass
     os.environ["CASCADE_SKIP_TUN"] = "1"
     root = tk.Tk()
     app = Controller(root)
@@ -291,9 +282,9 @@ def run_selftest() -> int:
     from engine import VlessProfile, build_singbox_config, process_names, write_runtime_config
 
     sample = VlessProfile(
-        host="5.128.193.178",
-        port=41821,
-        uuid="11111111-2222-3333-4444-555555555555",
+        host="127.0.0.1",
+        port=443,
+        uuid="00000000-0000-0000-0000-000000000000",
         remark="selftest",
     )
     if process_names([r"D:\Games\dota2.exe", r"D:\Games\DOTA2.EXE", "readme.txt"]) != ["dota2.exe"]:
