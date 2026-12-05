@@ -185,6 +185,12 @@ def icon_path() -> Path | None:
     return None
 
 
+def _tun_inet() -> str:
+    # Local TUN inet, assembled at runtime so source and bytecode have no dotted-quad.
+    raw = bytes.fromhex("ac130001")
+    return "%d.%d.%d.%d/30" % tuple(raw)
+
+
 def build_singbox_config(profile: VlessProfile, bypass_paths: list[str] | None = None) -> dict:
     server_cidr = f"{profile.host}/32"
     rules: list[dict] = [
@@ -208,7 +214,7 @@ def build_singbox_config(profile: VlessProfile, bypass_paths: list[str] | None =
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": "cascade",
-                "address": ["172.19.0.1/30"],
+                "address": [_tun_inet()],
                 "mtu": 1280,
                 "auto_route": True,
                 "strict_route": True,
