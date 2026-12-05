@@ -1,1 +1,1 @@
-2026-12-05: created personal Windows cascade client (Amnezia-like UI, sing-box VLESS TCP TUN, autostart/autoconnect, Inno installer). Did not compile amnezia-client. Did not start a live tunnel on the Amnezia PC.
+2026-12-05 Canon created. Own Amnezia-like Windows app (sing-box VLESS); installer Output\CascadeSetup.exe; Автозапуск/Автоподключение; not installed here (PC Amnezia UDP 33528 stays); GitHub aakraykov-maker/cascade-client created, not pushed. Next: finish client, update Word guide.
