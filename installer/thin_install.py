@@ -6,7 +6,6 @@ import argparse
 import os
 import sys
 import tempfile
-import webbrowser
 from pathlib import Path
 
 if getattr(sys, "frozen", False):
@@ -18,16 +17,13 @@ import tkinter as tk
 from tkinter import messagebox
 
 from github_release import (
-    AuthNeeded,
     PINNED_TAG,
     RELEASE_ASSET,
-    TOKEN_URL,
     download_asset,
-    ensure_token,
     find_asset,
-    github_error_is_auth,
     release_by_tag,
 )
+from payload_security import SIG_NAME, PayloadError, sibling_sig_path, verify_files
 from updater import copy_files, extract_zip, payload_root
 from version import APP_VERSION
 
@@ -41,13 +37,6 @@ _SETUP = {
         "install_now": "Скачать и установить",
         "install_done": "Установка завершена. Программу можно открыть позже.",
         "install_fail": "Не удалось установить: {error}",
-        "token_title": "Вход в GitHub",
-        "token_body": (
-            "Репозиторий закрытый. Откройте страницу, создайте token с правом repo, "
-            "вставьте его сюда. Он сохранится только на этом компьютере."
-        ),
-        "token_open": "Открыть GitHub",
-        "token_save": "Сохранить",
         "lang_ru": "Русский",
         "lang_en": "English",
     },
@@ -57,13 +46,6 @@ _SETUP = {
         "install_now": "Download and install",
         "install_done": "Install finished. You can open the app later.",
         "install_fail": "Install failed: {error}",
-        "token_title": "GitHub sign-in",
-        "token_body": (
-            "The repository is private. Open the page, create a token with repo access, "
-            "and paste it here. It is stored only on this computer."
-        ),
-        "token_open": "Open GitHub",
-        "token_save": "Save",
         "lang_ru": "Русский",
         "lang_en": "English",
     },
@@ -180,14 +162,26 @@ def write_uninstall_stub(install_dir: Path) -> None:
 
 
 def install_from_github(dest: Path, shortcuts: bool, progress=None) -> None:
-    token = ensure_token(interactive=False)
-    release = release_by_tag(token, PINNED_TAG)
+    release = release_by_tag(PINNED_TAG)
     asset = find_asset(release, RELEASE_ASSET)
-    if asset is None:
-        raise RuntimeError(f"release {PINNED_TAG} has no {RELEASE_ASSET}")
+    sig_asset = find_asset(release, SIG_NAME)
+    if asset is None or sig_asset is None:
+        raise RuntimeError(f"release {PINNED_TAG} has no {RELEASE_ASSET} and {SIG_NAME}")
     with tempfile.TemporaryDirectory(prefix="cascade-setup-") as tmp:
         zip_path = Path(tmp) / RELEASE_ASSET
-        download_asset(asset, zip_path, token, progress=progress)
+        sig_path = sibling_sig_path(zip_path)
+        download_asset(asset, zip_path, progress=progress)
+        download_asset(sig_asset, sig_path)
+        try:
+            verify_files(zip_path, sig_path)
+        except PayloadError:
+            for path in (zip_path, sig_path):
+                try:
+                    if path.is_file():
+                        path.unlink()
+                except OSError:
+                    pass
+            raise
         extract = Path(tmp) / "payload"
         payload = unpack_zip(zip_path, extract)
         dest.mkdir(parents=True, exist_ok=True)
@@ -195,31 +189,6 @@ def install_from_github(dest: Path, shortcuts: bool, progress=None) -> None:
     write_uninstall_stub(dest)
     if shortcuts:
         create_shortcuts(dest)
-
-
-def ask_token_dialog(parent: tk.Misc | None) -> str:
-    dialog = tk.Toplevel(parent) if parent is not None else tk.Tk()
-    dialog.title(t("token_title"))
-    result = {"value": ""}
-    tk.Label(dialog, text=t("token_body"), wraplength=420, justify="left").pack(padx=16, pady=12)
-
-    entry = tk.Entry(dialog, width=48, show="*")
-    entry.pack(padx=16)
-
-    def open_page() -> None:
-        webbrowser.open(TOKEN_URL)
-
-    def save() -> None:
-        result["value"] = entry.get().strip()
-        dialog.destroy()
-
-    row = tk.Frame(dialog)
-    row.pack(fill="x", padx=16, pady=12)
-    tk.Button(row, text=t("token_open"), command=open_page).pack(side="left")
-    tk.Button(row, text=t("token_save"), command=save).pack(side="right")
-    dialog.grab_set()
-    dialog.wait_window()
-    return result["value"]
 
 
 def run_gui() -> int:
@@ -252,28 +221,12 @@ def run_gui() -> int:
     def go() -> None:
         dest = default_install_dir()
         try:
-            try:
-                ensure_token(interactive=False)
-            except AuthNeeded:
-                token = ask_token_dialog(root)
-                if not token:
-                    raise AuthNeeded()
-                from github_release import save_token
-
-                save_token(token)
             status.set("…")
             root.update_idletasks()
             install_from_github(dest, shortcuts=True)
             status.set(t("install_done"))
             messagebox.showinfo(APP_NAME, t("install_done"), parent=root)
-        except AuthNeeded:
-            status.set(TOKEN_URL)
-            messagebox.showerror(APP_NAME, TOKEN_URL, parent=root)
         except Exception as exc:
-            if github_error_is_auth(exc):
-                status.set(TOKEN_URL)
-                messagebox.showerror(APP_NAME, TOKEN_URL, parent=root)
-                return
             status.set(t("install_fail", error=str(exc)[:240]))
             messagebox.showerror(APP_NAME, t("install_fail", error=str(exc)[:240]), parent=root)
 
@@ -297,13 +250,7 @@ def main() -> int:
         dest = Path(ns.dest) if ns.dest else default_install_dir()
         try:
             install_from_github(dest, shortcuts=not ns.no_shortcuts)
-        except AuthNeeded:
-            print(f"auth required: {TOKEN_URL}", file=sys.stderr)
-            return 2
         except Exception as exc:
-            if github_error_is_auth(exc):
-                print(f"auth required: {TOKEN_URL}", file=sys.stderr)
-                return 2
             print(f"install failed: {exc}", file=sys.stderr)
             return 1
         print(f"installed: {dest}")

@@ -1,29 +1,36 @@
-"""Thin installer: download Cascade-payload.zip, unpack, Start Menu shortcut. Does not start the app."""
+"""Thin installer: download signed Cascade-payload.zip, unpack, Start Menu shortcut. Does not start the app."""
 
 from __future__ import annotations
 
-import json
 import os
-import ssl
+import shutil
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 import zipfile
 from pathlib import Path
 
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from payload_security import (
+    ASSET_NAME,
+    GITHUB_OWNER,
+    GITHUB_REPO,
+    PayloadError,
+    SIG_NAME,
+    api_json,
+    asset_download_url,
+    download_url,
+    find_named_asset,
+    sibling_sig_path,
+    verify_files,
+    zip_entry_unsafe,
+)
+
 APP_NAME = "DarkM cascade-client"
 EXE_NAME = "Cascade.exe"
-ASSET_NAME = "Cascade-payload.zip"
-API_LATEST = "https://api.github.com/repos/aakraykov-maker/cascade-client/releases/latest"
-USER_AGENT = "DarkM-cascade-client-setup"
-CTX = ssl.create_default_context()
-
-# Public OAuth App client id only (no secret). Override with CASCADE_GITHUB_CLIENT_ID.
-GITHUB_CLIENT_ID = os.environ.get("CASCADE_GITHUB_CLIENT_ID", "").strip()
+API_LATEST = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
 
 MSG = {
     "ru": {
@@ -33,8 +40,6 @@ MSG = {
         "working": "Установка…",
         "done": "Готово.",
         "fail": "Не удалось установить: {error}",
-        "device": "Откройте {url} и введите код {code}",
-        "need_auth": "Нужен вход в GitHub. Нет client id для device flow.",
     },
     "en": {
         "title": "Install DarkM cascade-client",
@@ -43,8 +48,6 @@ MSG = {
         "working": "Installing…",
         "done": "Done.",
         "fail": "Install failed: {error}",
-        "device": "Open {url} and enter code {code}",
-        "need_auth": "GitHub sign-in is required. No client id for device flow.",
     },
 }
 
@@ -59,33 +62,6 @@ def tr(key: str, **kwargs: str) -> str:
     fallback = MSG["en"]
     text = table.get(key) or fallback.get(key) or key
     return text.format(**kwargs) if kwargs else text
-
-
-def token_path() -> Path:
-    root = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
-    return root / "CascadeClient" / "github_token.txt"
-
-
-def load_token() -> str:
-    path = token_path()
-    if path.is_file():
-        text = path.read_text(encoding="utf-8").strip()
-        if text:
-            return text
-    return ""
-
-
-def save_token(token: str) -> None:
-    text = token.strip()
-    if not text:
-        return
-    path = token_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
 
 
 def default_install_dir() -> Path:
@@ -117,192 +93,31 @@ def shortcuts_enabled() -> bool:
     return True
 
 
-def _headers(token: str, accept: str) -> dict[str, str]:
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": accept,
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    return headers
-
-
-def api_json(url: str, token: str) -> object:
-    request = urllib.request.Request(
-        url, headers=_headers(token, "application/vnd.github+json")
-    )
-    with urllib.request.urlopen(request, timeout=45, context=CTX) as response:
-        return json.loads(response.read().decode("utf-8"))
-
-
-def form_post(url: str, data: dict[str, str], extra_headers: dict[str, str] | None = None) -> dict:
-    body = urllib.parse.urlencode(data).encode("utf-8")
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "application/json",
-        "Content-Type": "application/x-www-form-urlencoded",
-    }
-    if extra_headers:
-        headers.update(extra_headers)
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=45, context=CTX) as response:
-        parsed = json.loads(response.read().decode("utf-8"))
-    if not isinstance(parsed, dict):
-        raise RuntimeError("GitHub form response was not an object")
-    return parsed
-
-
-def github_error_is_auth(exc: BaseException) -> bool:
-    if isinstance(exc, urllib.error.HTTPError):
-        return exc.code in {401, 403, 404}
-    return False
-
-
-class DeviceAuthPending(RuntimeError):
-    def __init__(self, url: str, code: str) -> None:
-        super().__init__(tr("device", url=url, code=code))
-        self.url = url
-        self.code = code
-
-
-def start_device_flow() -> tuple[str, str, str, int, int]:
-    client_id = GITHUB_CLIENT_ID
-    if not client_id:
-        raise RuntimeError(tr("need_auth"))
-    data = form_post(
-        "https://github.com/login/device/code",
-        {"client_id": client_id, "scope": "repo"},
-    )
-    err = str(data.get("error") or "")
-    if err:
-        raise RuntimeError(err)
-    url = str(data.get("verification_uri") or "https://github.com/login/device")
-    code = str(data.get("user_code") or "")
-    device = str(data.get("device_code") or "")
-    interval = int(data.get("interval") or 5)
-    expires = int(data.get("expires_in") or 900)
-    if not code or not device:
-        raise RuntimeError(tr("need_auth"))
-    print(tr("device", url=url, code=code), flush=True)
-    return url, code, device, interval, expires
-
-
-def poll_device_token(device_code: str, interval: int, expires: int) -> str:
-    deadline = time.time() + expires
-    wait = max(interval, 5)
-    while time.time() < deadline:
-        time.sleep(wait)
-        data = form_post(
-            "https://github.com/login/oauth/access_token",
-            {
-                "client_id": GITHUB_CLIENT_ID,
-                "device_code": device_code,
-                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-            },
-        )
-        token = str(data.get("access_token") or "").strip()
-        if token:
-            save_token(token)
-            return token
-        err = str(data.get("error") or "")
-        if err in {"authorization_pending", "slow_down"}:
-            if err == "slow_down":
-                wait += 5
-            continue
-        if err == "expired_token":
-            break
-        raise RuntimeError(err or tr("need_auth"))
-    raise RuntimeError(tr("need_auth"))
-
-
-def obtain_token(allow_device: bool) -> str:
-    token = load_token()
-    if token:
-        return token
-    if not allow_device:
-        return ""
-    url, code, device, interval, expires = start_device_flow()
-    try:
-        return poll_device_token(device, interval, expires)
-    except Exception:
-        raise DeviceAuthPending(url, code)
-
-
-def find_asset(release: dict, name: str) -> dict | None:
-    assets = release.get("assets")
-    if not isinstance(assets, list):
-        return None
-    for asset in assets:
-        if isinstance(asset, dict) and str(asset.get("name") or "") == name:
-            return asset
-    return None
-
-
-def download_asset(asset: dict, dest: Path, token: str) -> None:
-    asset_id = asset.get("id")
-    url = str(asset.get("url") or "")
-    if asset_id:
-        url = (
-            "https://api.github.com/repos/aakraykov-maker/cascade-client"
-            f"/releases/assets/{asset_id}"
-        )
-    if not url:
-        raise RuntimeError(f"no url for {ASSET_NAME}")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    request = urllib.request.Request(
-        url, headers=_headers(token, "application/octet-stream")
-    )
-    with urllib.request.urlopen(request, timeout=120, context=CTX) as response:
-        with dest.open("wb") as out:
-            while True:
-                chunk = response.read(1024 * 64)
-                if not chunk:
-                    break
-                out.write(chunk)
-
-
-def fetch_latest_release(token: str) -> dict:
-    data = api_json(API_LATEST, token)
+def fetch_latest_release() -> dict:
+    data = api_json(API_LATEST)
     if not isinstance(data, dict):
         raise RuntimeError("GitHub latest release was not an object")
     return data
 
 
-def download_payload_zip(dest_zip: Path) -> None:
-    token = load_token()
-    try:
-        release = fetch_latest_release(token)
-    except urllib.error.HTTPError as exc:
-        if not github_error_is_auth(exc):
-            raise
-        if not token:
-            token = obtain_token(allow_device=True)
-            release = fetch_latest_release(token)
-        else:
-            raise
-    asset = find_asset(release, ASSET_NAME)
-    if asset is None:
-        raise RuntimeError(f"latest release has no {ASSET_NAME}")
-    try:
-        download_asset(asset, dest_zip, token)
-    except urllib.error.HTTPError as exc:
-        if not github_error_is_auth(exc):
-            raise
-        if not token:
-            token = obtain_token(allow_device=True)
-            download_asset(asset, dest_zip, token)
-        else:
-            raise
+def download_payload_zip(dest_zip: Path, dest_sig: Path) -> None:
+    release = fetch_latest_release()
+    zip_asset = find_named_asset(release, ASSET_NAME)
+    sig_asset = find_named_asset(release, SIG_NAME)
+    if zip_asset is None or sig_asset is None:
+        raise RuntimeError(f"latest release has no {ASSET_NAME} and {SIG_NAME}")
+    dest_zip.parent.mkdir(parents=True, exist_ok=True)
+    dest_zip.write_bytes(download_url(asset_download_url(zip_asset)))
+    dest_sig.write_bytes(download_url(asset_download_url(sig_asset)))
 
 
 def _safe_members(archive: zipfile.ZipFile, dest: Path) -> list[zipfile.ZipInfo]:
     dest_root = dest.resolve()
     members: list[zipfile.ZipInfo] = []
     for info in archive.infolist():
-        name = info.filename.replace("\\", "/")
-        if name.startswith("/") or ".." in Path(name).parts:
+        if zip_entry_unsafe(info.filename):
             raise RuntimeError("unsafe zip entry")
+        name = info.filename.replace("\\", "/")
         target = (dest / name).resolve()
         if dest_root != target and dest_root not in target.parents:
             raise RuntimeError("unsafe zip entry")
@@ -377,18 +192,40 @@ def create_start_menu_shortcut(dest: Path) -> None:
     make_shortcut(start_menu_shortcut_path(), dest / EXE_NAME)
 
 
+def _verify_or_delete(zip_path: Path, sig_path: Path) -> None:
+    try:
+        verify_files(zip_path, sig_path)
+    except PayloadError:
+        for path in (zip_path, sig_path):
+            try:
+                if path.is_file():
+                    path.unlink()
+            except OSError:
+                pass
+        raise
+
+
 def run_install() -> None:
     dest = install_dir()
     payload = local_payload()
     if payload is not None:
         if not payload.is_file():
             raise RuntimeError(f"missing payload: {payload}")
+        sig_path = sibling_sig_path(payload)
+        _verify_or_delete(payload, sig_path)
         unpack_zip(payload, dest)
     else:
-        with tempfile.TemporaryDirectory(prefix="cascade-setup-dl-") as tmp:
-            zip_path = Path(tmp) / ASSET_NAME
-            download_payload_zip(zip_path)
+        tmp = Path(tempfile.mkdtemp(prefix="cascade-setup-dl-"))
+        zip_path = tmp / ASSET_NAME
+        sig_path = tmp / SIG_NAME
+        try:
+            download_payload_zip(zip_path, sig_path)
+            _verify_or_delete(zip_path, sig_path)
             unpack_zip(zip_path, dest)
+        except Exception:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        shutil.rmtree(tmp, ignore_errors=True)
     if shortcuts_enabled():
         create_start_menu_shortcut(dest)
 
@@ -416,9 +253,6 @@ def run_gui() -> int:
             run_install()
             status.set(tr("done"))
             messagebox.showinfo(APP_NAME, tr("done"), parent=root)
-        except DeviceAuthPending as exc:
-            status.set(str(exc))
-            messagebox.showinfo(APP_NAME, str(exc), parent=root)
         except Exception as exc:
             status.set(tr("fail", error=str(exc)[:240]))
             messagebox.showerror(APP_NAME, tr("fail", error=str(exc)[:240]), parent=root)
@@ -432,9 +266,6 @@ def main() -> int:
     if local_payload() is not None or os.environ.get("CASCADE_INSTALL_DIR", "").strip():
         try:
             run_install()
-        except DeviceAuthPending as exc:
-            print(str(exc), file=sys.stderr)
-            return 2
         except Exception as exc:
             print(tr("fail", error=str(exc)), file=sys.stderr)
             return 1
@@ -444,9 +275,6 @@ def main() -> int:
     if sys.stdout.isatty() and not os.environ.get("CASCADE_SETUP_GUI"):
         try:
             run_install()
-        except DeviceAuthPending as exc:
-            print(str(exc), file=sys.stderr)
-            return 2
         except Exception as exc:
             print(tr("fail", error=str(exc)), file=sys.stderr)
             return 1

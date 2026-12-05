@@ -9,16 +9,26 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from payload_security import (
+    ASSET_NAME,
+    GITHUB_OWNER,
+    GITHUB_REPO,
+    PayloadError,
+    SIG_NAME,
+    api_json,
+    asset_download_url,
+    download_url,
+    find_named_asset,
+    sibling_sig_path,
+    verify_files,
+)
 from version import is_newer
 
-REPO = "aakraykov-maker/cascade-client"
-ASSET_NAME = "Cascade-payload.zip"
+REPO = f"{GITHUB_OWNER}/{GITHUB_REPO}"
 LATEST_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
-USER_AGENT = "cascade-client-update"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -27,43 +37,7 @@ class UpdateOffer:
     version: str
     asset_name: str
     download_url: str
-
-
-def _settings_dir() -> Path:
-    root = os.environ.get("LOCALAPPDATA") or str(Path.home())
-    return Path(root) / "CascadeClient"
-
-
-def _token() -> str:
-    path = _settings_dir() / "github_token.txt"
-    if not path.is_file():
-        return ""
-    try:
-        return path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-
-
-def _api_headers() -> dict[str, str]:
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": USER_AGENT,
-    }
-    token = _token()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    return headers
-
-
-def _download_headers() -> dict[str, str]:
-    headers = {
-        "Accept": "application/octet-stream",
-        "User-Agent": USER_AGENT,
-    }
-    token = _token()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    return headers
+    signature_url: str
 
 
 def offer_from_release(payload: object, local_version: str) -> UpdateOffer | None:
@@ -77,29 +51,28 @@ def offer_from_release(payload: object, local_version: str) -> UpdateOffer | Non
             return None
     except (TypeError, ValueError):
         return None
-    assets = payload.get("assets")
-    if not isinstance(assets, list):
+    zip_asset = find_named_asset(payload, ASSET_NAME)
+    sig_asset = find_named_asset(payload, SIG_NAME)
+    if zip_asset is None or sig_asset is None:
         return None
-    for asset in assets:
-        if not isinstance(asset, dict):
-            continue
-        if str(asset.get("name") or "") != ASSET_NAME:
-            continue
-        url = str(asset.get("browser_download_url") or asset.get("url") or "").strip()
-        if not url:
-            return None
-        return UpdateOffer(version=tag, asset_name=ASSET_NAME, download_url=url)
-    return None
+    try:
+        zip_url = asset_download_url(zip_asset)
+        sig_url = asset_download_url(sig_asset)
+    except PayloadError:
+        return None
+    return UpdateOffer(
+        version=tag,
+        asset_name=ASSET_NAME,
+        download_url=zip_url,
+        signature_url=sig_url,
+    )
 
 
 def check_for_update(local_version: str) -> UpdateOffer | None:
     try:
-        request = urllib.request.Request(LATEST_URL, headers=_api_headers())
-        with urllib.request.urlopen(request, timeout=30) as response:
-            raw = response.read().decode("utf-8")
-        payload = json.loads(raw)
+        payload = api_json(LATEST_URL)
         return offer_from_release(payload, local_version)
-    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError, TypeError):
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError, TypeError, PayloadError):
         return None
 
 
@@ -107,29 +80,34 @@ def _updater_script() -> Path:
     return Path(__file__).resolve().parent / "updater.py"
 
 
-def _python_executable() -> str:
-    if not getattr(sys, "frozen", False):
-        return sys.executable
-    found = shutil.which("python") or shutil.which("pythonw")
-    if found:
-        return found
-    raise RuntimeError("cannot spawn updater.py without python; will not start Cascade.exe")
-
-
 def apply_update(offer: UpdateOffer, install_dir: str | Path) -> None:
     dest = Path(install_dir)
     staging = Path(tempfile.mkdtemp(prefix="cascade-payload-"))
     zip_path = staging / ASSET_NAME
-    request = urllib.request.Request(offer.download_url, headers=_download_headers())
-    with urllib.request.urlopen(request, timeout=120) as response:
-        zip_path.write_bytes(response.read())
-    cmd = [
-        _python_executable(),
-        str(_updater_script()),
-        str(zip_path),
-        str(dest),
-        str(os.getpid()),
-    ]
+    sig_path = sibling_sig_path(zip_path)
+    try:
+        zip_path.write_bytes(download_url(offer.download_url))
+        sig_path.write_bytes(download_url(offer.signature_url))
+        verify_files(zip_path, sig_path)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if getattr(sys, "frozen", False):
+        cmd = [
+            sys.executable,
+            "--apply-payload",
+            str(zip_path),
+            str(dest),
+            str(os.getpid()),
+        ]
+    else:
+        cmd = [
+            sys.executable,
+            str(_updater_script()),
+            str(zip_path),
+            str(dest),
+            str(os.getpid()),
+        ]
     subprocess.Popen(
         cmd,
         close_fds=True,
@@ -143,15 +121,36 @@ def _self_test_parse() -> None:
         "assets": [
             {
                 "name": ASSET_NAME,
-                "browser_download_url": "https://example.invalid/Cascade-payload.zip",
-            }
+                "browser_download_url": (
+                    "https://github.com/aakraykov-maker/cascade-client"
+                    "/releases/download/v9.9.9/Cascade-payload.zip"
+                ),
+            },
+            {
+                "name": SIG_NAME,
+                "browser_download_url": (
+                    "https://github.com/aakraykov-maker/cascade-client"
+                    "/releases/download/v9.9.9/Cascade-payload.zip.sig"
+                ),
+            },
         ],
     }
     offer = offer_from_release(newer, "0.0.2")
-    if offer is None or offer.version != "v9.9.9" or offer.download_url.endswith(".zip") is False:
+    if offer is None or offer.version != "v9.9.9" or not offer.download_url.endswith(".zip"):
         raise SystemExit("fail: newer tag should yield an offer")
-    if offer.asset_name != ASSET_NAME:
-        raise SystemExit("fail: asset_name")
+    if offer.asset_name != ASSET_NAME or not offer.signature_url.endswith(".sig"):
+        raise SystemExit("fail: asset_name or signature_url")
+    unsigned = {
+        "tag_name": "v9.9.9",
+        "assets": [
+            {
+                "name": ASSET_NAME,
+                "browser_download_url": newer["assets"][0]["browser_download_url"],
+            }
+        ],
+    }
+    if offer_from_release(unsigned, "0.0.2") is not None:
+        raise SystemExit("fail: unsigned release must be None")
     older = dict(newer)
     older["tag_name"] = "0.0.1"
     if offer_from_release(older, "0.0.2") is not None:

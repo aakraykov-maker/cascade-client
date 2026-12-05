@@ -14,6 +14,14 @@ import time
 import zipfile
 from pathlib import Path
 
+from payload_security import (
+    PayloadError,
+    assert_safe_zip,
+    sibling_sig_path,
+    verify_files,
+    zip_entry_unsafe,
+)
+
 WAIT_TIMEOUT_SEC = 60.0
 
 
@@ -77,6 +85,8 @@ def _safe_members(archive: zipfile.ZipFile, dest: Path) -> list[zipfile.ZipInfo]
     dest_resolved = dest.resolve()
     members: list[zipfile.ZipInfo] = []
     for info in archive.infolist():
+        if zip_entry_unsafe(info.filename):
+            raise RuntimeError(f"unsafe zip path: {info.filename}")
         name = info.filename.replace("\\", "/")
         if not name or name.endswith("/"):
             continue
@@ -124,15 +134,30 @@ def copy_files(source: Path, dest: Path) -> None:
             os.replace(tmp, dst_file)
 
 
-def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int) -> int:
+def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path | None = None) -> int:
     refuse_settings_target(install_dir)
+    sig = sig_path if sig_path is not None else sibling_sig_path(zip_path)
+    try:
+        verify_files(zip_path, sig)
+    except PayloadError:
+        for path in (zip_path, sig):
+            try:
+                if path.is_file():
+                    path.unlink()
+            except OSError:
+                pass
+        return 1
     if not wait_for_pid(parent_pid, WAIT_TIMEOUT_SEC):
         return 1
     refuse_settings_target(install_dir)
     staging = Path(tempfile.mkdtemp(prefix="cascade-unpack-"))
     try:
+        assert_safe_zip(zip_path)
         extract_zip(zip_path, staging)
         copy_files(payload_root(staging), install_dir)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        return 1
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return 0
@@ -155,30 +180,63 @@ def _snapshot(path: Path) -> tuple[tuple[str, int, int], ...]:
 
 
 def self_test() -> int:
+    from nacl.signing import SigningKey
+    import payload_security as sec
+
     settings = settings_dir()
     before = _snapshot(settings)
-    with tempfile.TemporaryDirectory(prefix="cascade-updater-test-") as raw:
-        td = Path(raw)
-        install = td / "install"
-        install.mkdir()
-        (install / "keep.txt").write_text("keep-me", encoding="utf-8")
-        zip_path = td / "tiny.zip"
-        with zipfile.ZipFile(zip_path, "w") as archive:
-            archive.writestr("hello.txt", "from-zip")
-            archive.writestr("nested/a.txt", "nested-ok")
-        code = apply_zip(zip_path, install, parent_pid=0)
-        if code != 0:
-            print("fail: apply_zip returned", code, file=sys.stderr)
-            return 1
-        hello = (install / "hello.txt").read_text(encoding="utf-8")
-        nested = (install / "nested" / "a.txt").read_text(encoding="utf-8")
-        keep = (install / "keep.txt").read_text(encoding="utf-8")
-        if hello != "from-zip" or nested != "nested-ok" or keep != "keep-me":
-            print("fail: install dir contents", file=sys.stderr)
-            return 1
-        if (install / "Cascade.exe").exists():
-            print("fail: test zip must not contain Cascade.exe", file=sys.stderr)
-            return 1
+    original = sec.UPDATE_PUBLIC_KEY_HEX
+    key = SigningKey.generate()
+    sec.UPDATE_PUBLIC_KEY_HEX = key.verify_key.encode().hex()
+    try:
+        with tempfile.TemporaryDirectory(prefix="cascade-updater-test-") as raw:
+            td = Path(raw)
+            install = td / "install"
+            install.mkdir()
+            (install / "keep.txt").write_text("keep-me", encoding="utf-8")
+            zip_path = td / "tiny.zip"
+            with zipfile.ZipFile(zip_path, "w") as archive:
+                archive.writestr("hello.txt", "from-zip")
+                archive.writestr("nested/a.txt", "nested-ok")
+            sig_path = sibling_sig_path(zip_path)
+            sig_path.write_bytes(key.sign(zip_path.read_bytes()).signature)
+            code = apply_zip(zip_path, install, parent_pid=0, sig_path=sig_path)
+            if code != 0:
+                print("fail: apply_zip returned", code, file=sys.stderr)
+                return 1
+            hello = (install / "hello.txt").read_text(encoding="utf-8")
+            nested = (install / "nested" / "a.txt").read_text(encoding="utf-8")
+            keep = (install / "keep.txt").read_text(encoding="utf-8")
+            if hello != "from-zip" or nested != "nested-ok" or keep != "keep-me":
+                print("fail: install dir contents", file=sys.stderr)
+                return 1
+            if (install / "Cascade.exe").exists():
+                print("fail: test zip must not contain Cascade.exe", file=sys.stderr)
+                return 1
+            slip = td / "slip.zip"
+            with zipfile.ZipFile(slip, "w") as archive:
+                archive.writestr("../escape.txt", "nope")
+            slip_sig = sibling_sig_path(slip)
+            slip_sig.write_bytes(key.sign(slip.read_bytes()).signature)
+            before_install = _snapshot(install)
+            if apply_zip(slip, install, parent_pid=0, sig_path=slip_sig) == 0:
+                print("fail: zip slip must be rejected", file=sys.stderr)
+                return 1
+            if _snapshot(install) != before_install:
+                print("fail: zip slip changed install dir", file=sys.stderr)
+                return 1
+            flipped = td / "flipped.zip"
+            flipped.write_bytes(zip_path.read_bytes())
+            blob = bytearray(flipped.read_bytes())
+            blob[0] ^= 0x01
+            flipped.write_bytes(bytes(blob))
+            flipped_sig = sibling_sig_path(flipped)
+            flipped_sig.write_bytes(sig_path.read_bytes())
+            if apply_zip(flipped, install, parent_pid=0, sig_path=flipped_sig) == 0:
+                print("fail: flipped zip must be rejected", file=sys.stderr)
+                return 1
+    finally:
+        sec.UPDATE_PUBLIC_KEY_HEX = original
     after = _snapshot(settings)
     if before != after:
         print("fail: settings dir changed", file=sys.stderr)
@@ -191,8 +249,8 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args == ["--self-test"]:
         return self_test()
-    if len(args) != 3:
-        print("usage: updater.py <zip> <install_dir> <parent_pid>", file=sys.stderr)
+    if len(args) not in {3, 4}:
+        print("usage: updater.py <zip> <install_dir> <parent_pid> [sig]", file=sys.stderr)
         print("       updater.py --self-test", file=sys.stderr)
         return 2
     zip_path = Path(args[0])
@@ -205,7 +263,8 @@ def main(argv: list[str] | None = None) -> int:
     if not zip_path.is_file():
         print("zip not found", file=sys.stderr)
         return 2
-    return apply_zip(zip_path, install_dir, parent_pid)
+    sig_path = Path(args[3]) if len(args) == 4 else sibling_sig_path(zip_path)
+    return apply_zip(zip_path, install_dir, parent_pid, sig_path=sig_path)
 
 
 if __name__ == "__main__":

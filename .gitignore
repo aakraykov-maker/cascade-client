@@ -13,3 +13,7 @@ venv/
 *.exe
 !installer/*.iss
 .cursor/
+*.key
+*.sig
+update-signing.key
+

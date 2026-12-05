@@ -3,10 +3,10 @@
 
 a = Analysis(
     ['installer/thin_setup.py'],
-    pathex=[],
+    pathex=['.'],
     binaries=[],
     datas=[],
-    hiddenimports=[],
+    hiddenimports=['payload_security', 'nacl', 'nacl.signing', 'nacl.exceptions'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -343,7 +343,7 @@ class CascadeUI:
     def _ask_update_offer(self, offer: object) -> bool:
         lang = get_language()
         title = i18n_t("update_title", lang)
-        body = i18n_t("update_body", lang).format(version=getattr(offer, "version", ""))
+        body = i18n_t("update_body", lang)
         yes_l = i18n_t("update_yes", lang)
         no_l = i18n_t("update_no", lang)
         dialog = tk.Toplevel(self.root)

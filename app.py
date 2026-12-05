@@ -328,6 +328,10 @@ def run_selftest() -> int:
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--apply-payload":
+        from updater import main as apply_main
+
+        return apply_main(sys.argv[2:])
     if "--selftest" in sys.argv:
         return run_selftest()
     enable_taskbar_icon()
