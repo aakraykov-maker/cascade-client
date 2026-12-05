@@ -9,7 +9,7 @@ import uuid
 import winreg
 from pathlib import Path
 
-APP_NAME = "Каскад"
+APP_NAME = "DarkM cascade-client"
 RUN_VALUE = "CascadeClient"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -34,6 +34,7 @@ def default_settings() -> dict:
         "autoconnect": True,
         "active_id": "",
         "profiles": [],
+        "bypass_exes": [],
     }
 
 
@@ -56,7 +57,25 @@ def load_settings() -> dict:
     profiles = loaded.get("profiles")
     if isinstance(profiles, list):
         data["profiles"] = [p for p in profiles if isinstance(p, dict) and p.get("id") and p.get("body")]
+    data["bypass_exes"] = _clean_bypass(loaded.get("bypass_exes"))
     return data
+
+
+def _clean_bypass(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        path = item.strip()
+        key = Path(path).name.casefold()
+        if not key.endswith(".exe") or key in {".exe"} or key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(path)
+    return cleaned
 
 
 def save_settings(data: dict) -> None:
@@ -107,6 +126,29 @@ def remove_profile(data: dict, pid: str) -> None:
     data["profiles"] = [p for p in data["profiles"] if p.get("id") != pid]
     if data.get("active_id") == pid:
         data["active_id"] = data["profiles"][0]["id"] if data["profiles"] else ""
+    save_settings(data)
+
+
+def add_bypass_exe(data: dict, path: str) -> None:
+    chosen = str(Path(path))
+    name = Path(chosen).name
+    if not name.lower().endswith(".exe") or name.lower() == ".exe":
+        raise ValueError("Нужен файл программы .exe")
+    items = [str(item) for item in data.get("bypass_exes") or []]
+    if any(Path(item).name.lower() == name.lower() for item in items):
+        raise ValueError("Эта программа уже в списке.")
+    items.append(chosen)
+    data["bypass_exes"] = items
+    save_settings(data)
+
+
+def remove_bypass_exe(data: dict, path: str) -> None:
+    name = Path(str(path)).name.lower()
+    data["bypass_exes"] = [
+        item
+        for item in data.get("bypass_exes") or []
+        if Path(str(item)).name.lower() != name
+    ]
     save_settings(data)
 
 

@@ -14,21 +14,23 @@ from engine import (
     ProfileError,
     check_config,
     ensure_engine,
-    parse_profile_file,
+    icon_path,
     parse_profile_text,
     start_engine,
     write_runtime_config,
 )
 from store import (
+    active_profile,
+    add_bypass_exe,
     add_profile,
     apply_autostart,
     autostart_is_registered,
     load_settings,
+    remove_bypass_exe,
     runtime_config_path,
     save_settings,
-    active_profile,
 )
-from ui import CascadeUI
+from ui import CascadeUI, paste_into_text
 
 
 def is_admin() -> bool:
@@ -51,11 +53,29 @@ def skip_live_tun() -> bool:
     return os.environ.get("CASCADE_SKIP_TUN", "").strip() in {"1", "true", "yes"}
 
 
+def enable_taskbar_icon() -> None:
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Cascade.Client")
+    except OSError:
+        pass
+
+
+def apply_window_icon(root: tk.Tk) -> None:
+    path = icon_path()
+    if path is None:
+        return
+    try:
+        root.iconbitmap(default=str(path))
+    except tk.TclError:
+        pass
+
+
 class Controller:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.settings = load_settings()
         self.ui = CascadeUI(root, self)
+        apply_window_icon(root)
         self.process = None
         self._busy = False
         self.ui.autostart_var.set(bool(self.settings.get("autostart", True)))
@@ -63,12 +83,16 @@ class Controller:
         if bool(self.settings.get("autostart", True)) != autostart_is_registered():
             apply_autostart(bool(self.settings.get("autostart", True)))
         self.refresh_list()
+        self.refresh_bypass()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         if self.settings.get("autoconnect") and active_profile(self.settings):
             root.after(400, self.connect)
 
     def refresh_list(self) -> None:
         self.ui.render_profiles(self.settings.get("profiles") or [], self.settings.get("active_id") or "")
+
+    def refresh_bypass(self) -> None:
+        self.ui.render_bypass(self.settings.get("bypass_exes") or [])
 
     def on_autostart(self) -> None:
         enabled = bool(self.ui.autostart_var.get())
@@ -85,20 +109,6 @@ class Controller:
         save_settings(self.settings)
         self.refresh_list()
 
-    def import_file(self) -> None:
-        path = self.ui.ask_file()
-        if not path:
-            return
-        try:
-            text = Path(path).read_text(encoding="utf-8")
-            profile = parse_profile_text(text)
-        except (OSError, ProfileError) as exc:
-            self.ui.error(str(exc))
-            return
-        add_profile(self.settings, profile.remark, text.strip())
-        self.settings = load_settings()
-        self.refresh_list()
-
     def import_link(self) -> None:
         raw = self.ui.ask_link()
         if not raw:
@@ -111,6 +121,33 @@ class Controller:
         add_profile(self.settings, profile.remark, raw.strip())
         self.settings = load_settings()
         self.refresh_list()
+
+    def add_bypass(self) -> None:
+        path = self.ui.ask_exe()
+        if not path:
+            return
+        try:
+            add_bypass_exe(self.settings, path)
+        except ValueError as exc:
+            self.ui.error(str(exc))
+            return
+        self.refresh_bypass()
+        self._reapply_if_connected()
+
+    def remove_bypass(self) -> None:
+        path = self.ui.selected_bypass()
+        if not path:
+            self.ui.info("Выберите программу в списке.")
+            return
+        remove_bypass_exe(self.settings, path)
+        self.refresh_bypass()
+        self._reapply_if_connected()
+
+    def _reapply_if_connected(self) -> None:
+        if self.process is None or self._busy:
+            return
+        self.disconnect()
+        self.connect()
 
     def toggle_connection(self) -> None:
         if self.process is not None:
@@ -134,14 +171,15 @@ class Controller:
                 self.root.destroy()
             return
         self._busy = True
-        threading.Thread(target=self._connect_worker, args=(item,), daemon=True).start()
+        bypass = list(self.settings.get("bypass_exes") or [])
+        threading.Thread(target=self._connect_worker, args=(item, bypass), daemon=True).start()
 
-    def _connect_worker(self, item: dict) -> None:
+    def _connect_worker(self, item: dict, bypass: list[str]) -> None:
         try:
             profile = parse_profile_text(str(item.get("body") or ""))
             ensure_engine()
             cfg = runtime_config_path()
-            write_runtime_config(profile, cfg)
+            write_runtime_config(profile, cfg, bypass)
             check_config(cfg)
             proc = start_engine(cfg)
         except Exception as exc:
@@ -191,6 +229,7 @@ class Controller:
 
 
 def run_selftest() -> int:
+    enable_taskbar_icon()
     fake = (
         "vless://11111111-2222-3333-4444-555555555555@5.128.193.178:41821"
         "?encryption=none&security=none&type=tcp#selftest"
@@ -210,9 +249,21 @@ def run_selftest() -> int:
     app = Controller(root)
     root.update_idletasks()
     root.update()
-    if root.title() != "Каскад":
+    if root.title() != "DarkM cascade-client":
         root.destroy()
         print("selftest window mismatch")
+        return 1
+    probe = "vless://paste-selftest-not-a-real-link"
+    root.clipboard_clear()
+    root.clipboard_append(probe)
+    box = tk.Text(root)
+    paste_into_text(box)
+    pasted = box.get("1.0", "end").strip()
+    box.destroy()
+    root.clipboard_clear()
+    if pasted != probe:
+        root.destroy()
+        print("selftest paste mismatch")
         return 1
     app.ui.autostart_var.set(False)
     app.on_autostart()
@@ -227,22 +278,46 @@ def run_selftest() -> int:
         print("selftest autostart not registered")
         return 1
     ensure_engine()
+    if icon_path() is None:
+        root.destroy()
+        print("selftest icon missing")
+        return 1
     from tempfile import TemporaryDirectory
 
-    from engine import VlessProfile, write_runtime_config
+    from engine import VlessProfile, build_singbox_config, process_names, write_runtime_config
 
+    sample = VlessProfile(
+        host="5.128.193.178",
+        port=41821,
+        uuid="11111111-2222-3333-4444-555555555555",
+        remark="selftest",
+    )
+    if process_names([r"D:\Games\dota2.exe", r"D:\Games\DOTA2.EXE", "readme.txt"]) != ["dota2.exe"]:
+        root.destroy()
+        print("selftest process name")
+        return 1
+    plain = build_singbox_config(sample, [])
+    if any("process_name" in rule for rule in plain["route"]["rules"]):
+        root.destroy()
+        print("selftest empty bypass added a process rule")
+        return 1
+    routed = build_singbox_config(sample, [r"D:\Games\dota2.exe"])
+    matched = [
+        rule
+        for rule in routed["route"]["rules"]
+        if rule.get("process_name") == ["dota2.exe"] and rule.get("outbound") == "direct"
+    ]
+    if len(matched) != 1 or routed["route"]["final"] != "proxy":
+        root.destroy()
+        print("selftest bypass rule missing")
+        return 1
     with TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "run.json"
-        write_runtime_config(
-            VlessProfile(
-                host="5.128.193.178",
-                port=41821,
-                uuid="11111111-2222-3333-4444-555555555555",
-                remark="selftest",
-            ),
-            cfg,
-        )
+        write_runtime_config(sample, cfg)
         check_config(cfg)
+        bypass_cfg = Path(tmp) / "bypass.json"
+        write_runtime_config(sample, bypass_cfg, [r"D:\Games\dota2.exe"])
+        check_config(bypass_cfg)
     root.destroy()
     print("selftest ok")
     return 0
@@ -251,6 +326,7 @@ def run_selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv:
         return run_selftest()
+    enable_taskbar_icon()
     root = tk.Tk()
     Controller(root)
     root.mainloop()

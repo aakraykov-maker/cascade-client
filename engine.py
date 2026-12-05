@@ -161,8 +161,44 @@ def parse_profile_file(path: Path) -> VlessProfile:
     return parse_profile_text(path.read_text(encoding="utf-8"))
 
 
-def build_singbox_config(profile: VlessProfile) -> dict:
+def process_names(paths: list[str] | None) -> list[str]:
+    """Exe file names for a sing-box process_name rule. Paths stay out of the rule."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for raw in paths or []:
+        name = Path(str(raw)).name.strip()
+        key = name.casefold()
+        if not key.endswith(".exe") or key in {".exe"} or key in seen:
+            continue
+        if any(ch in name for ch in '\\/:*?"<>|'):
+            continue
+        seen.add(key)
+        names.append(name)
+    return names
+
+
+def icon_path() -> Path | None:
+    candidate = app_dir() / "assets" / "cascade.ico"
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def build_singbox_config(profile: VlessProfile, bypass_paths: list[str] | None = None) -> dict:
     server_cidr = f"{profile.host}/32"
+    rules: list[dict] = [
+        {
+            "action": "sniff",
+            "timeout": "300ms",
+            "sniffer": ["tls", "http", "quic"],
+        },
+        {"ip_cidr": [server_cidr], "outbound": "direct"},
+        {"ip_is_private": True, "outbound": "direct"},
+    ]
+    names = process_names(bypass_paths)
+    if names:
+        # These exe names leave through the physical NIC. Everything else stays on proxy.
+        rules.append({"process_name": names, "outbound": "direct"})
     return {
         "log": {"level": "warn", "timestamp": True},
         "dns": {"servers": [{"type": "local", "tag": "local"}]},
@@ -193,15 +229,7 @@ def build_singbox_config(profile: VlessProfile) -> dict:
         "route": {
             "auto_detect_interface": True,
             "default_domain_resolver": "local",
-            "rules": [
-                {
-                    "action": "sniff",
-                    "timeout": "300ms",
-                    "sniffer": ["tls", "http", "quic"],
-                },
-                {"ip_cidr": [server_cidr], "outbound": "direct"},
-                {"ip_is_private": True, "outbound": "direct"},
-            ],
+            "rules": rules,
             "final": "proxy",
         },
     }
@@ -270,9 +298,14 @@ def check_config(config_path: Path) -> None:
         raise RuntimeError(err.splitlines()[-1][:300])
 
 
-def write_runtime_config(profile: VlessProfile, dest: Path) -> Path:
+def write_runtime_config(
+    profile: VlessProfile,
+    dest: Path,
+    bypass_paths: list[str] | None = None,
+) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(build_singbox_config(profile), indent=2), encoding="utf-8")
+    payload = build_singbox_config(profile, bypass_paths)
+    dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     try:
         os.chmod(dest, 0o600)
     except OSError:
