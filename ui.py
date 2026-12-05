@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
-from store import APP_NAME
+import version
+from i18n import t as i18n_t
+from store import APP_NAME, get_language, set_language
 
-BG = "#12131a"
+
+def t(key: str) -> str:
+    return i18n_t(key, get_language())
+
+
+def version_text() -> str:
+    return f"ver. {version.APP_VERSION}"
+
+BG = "#0c1016"
 VK_V = 86
 VK_APPS = 93
 CONTROL_MASK = 0x4
@@ -94,8 +105,8 @@ def paste_into_text(widget: tk.Text, _event: tk.Event | None = None) -> str:
 
 
 def enable_text_paste(widget: tk.Text) -> None:
-    menu = tk.Menu(widget, tearoff=0)
-    menu.add_command(label="Вставить", command=lambda: paste_into_text(widget))
+    menu = tk.Menu(widget, tearoff=0, bg=CARD, fg=TEXT, activebackground="#1a3344", activeforeground=CYAN)
+    menu.add_command(label=t("paste"), command=lambda: paste_into_text(widget))
 
     def on_paste(_event: tk.Event | None = None) -> str:
         return paste_into_text(widget, _event)
@@ -174,14 +185,16 @@ def enable_text_paste(widget: tk.Text) -> None:
     top.bind("<Menu>", post_menu)
 
 
-CARD = "#1c1d26"
-LINE = "#2a2b36"
-TEXT = "#f5f5f6"
-MUTED = "#8e90a0"
-LIME = "#d7fe51"
-LIME_DIM = "#9fb83a"
-OFF = "#3a3b46"
-KNOB = "#ffffff"
+CARD = "#141a22"
+LINE = "#1e2a38"
+TEXT = "#e8eef6"
+MUTED = "#7b8aa0"
+CYAN = "#00e5ff"
+CYAN_DIM = "#1494b8"
+BLUE = "#3d8bfd"
+OFF = "#2a3440"
+KNOB = "#f4fbff"
+ACCENT_FG = "#061018"
 
 
 class Switch(tk.Canvas):
@@ -201,7 +214,7 @@ class Switch(tk.Canvas):
     def redraw(self) -> None:
         self.delete("all")
         on = bool(self.variable.get())
-        fill = LIME if on else OFF
+        fill = CYAN if on else OFF
         self.create_oval(2, 2, 28, 28, fill=fill, outline="")
         self.create_oval(24, 2, 50, 28, fill=fill, outline="")
         self.create_rectangle(15, 2, 37, 28, fill=fill, outline="")
@@ -214,13 +227,17 @@ class CascadeUI:
         self.root = root
         self.controller = controller
         self.page = "home"
-        root.title(APP_NAME)
+        self._connected = False
+        self._update_checked = False
+        root.title(f"{APP_NAME}  {version_text()}")
         root.geometry("420x760")
         root.configure(bg=BG)
         root.resizable(False, False)
         disable_always_on_top(root)
         root.bind("<Map>", lambda _event: disable_always_on_top(root))
         self._build()
+        if "--selftest" not in sys.argv:
+            root.after(500, self._check_update_on_startup)
 
     def _build(self) -> None:
         self.header = tk.Frame(self.root, bg=BG)
@@ -232,14 +249,25 @@ class CascadeUI:
             fg=TEXT,
             font=("Segoe UI Semibold", 20),
         ).pack()
+        accent = tk.Canvas(self.header, width=56, height=4, bg=BG, highlightthickness=0)
+        accent.pack(pady=(6, 4))
+        accent.create_rectangle(0, 0, 56, 4, fill=CYAN, outline="")
         self.subtitle = tk.Label(
             self.header,
-            text="личный каскад",
+            text=t("subtitle"),
             bg=BG,
             fg=MUTED,
             font=("Segoe UI", 10),
         )
         self.subtitle.pack()
+        self.version_lbl = tk.Label(
+            self.header,
+            text=version_text(),
+            bg=BG,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+        )
+        self.version_lbl.pack(pady=(2, 0))
 
         self.body = tk.Frame(self.root, bg=BG)
         self.body.pack(fill="both", expand=True, padx=20, pady=8)
@@ -249,52 +277,166 @@ class CascadeUI:
         self._build_home()
         self._build_settings()
 
-        nav = tk.Frame(self.root, bg=CARD, height=64)
-        nav.pack(fill="x", side="bottom")
+        nav_wrap = tk.Frame(self.root, bg=LINE)
+        nav_wrap.pack(fill="x", side="bottom")
+        tk.Frame(nav_wrap, bg=CYAN_DIM, height=1).pack(fill="x")
+        nav = tk.Frame(nav_wrap, bg=CARD, height=64)
+        nav.pack(fill="x")
         nav.pack_propagate(False)
         self.nav_home = tk.Button(
             nav,
-            text="Главная",
+            text=t("nav_home"),
             command=lambda: self.show("home"),
             bg=CARD,
             fg=TEXT,
             bd=0,
             font=("Segoe UI", 11),
             activebackground=CARD,
-            activeforeground=LIME,
+            activeforeground=CYAN,
             cursor="hand2",
         )
         self.nav_settings = tk.Button(
             nav,
-            text="Настройки",
+            text=t("nav_settings"),
             command=lambda: self.show("settings"),
             bg=CARD,
             fg=MUTED,
             bd=0,
             font=("Segoe UI", 11),
             activebackground=CARD,
-            activeforeground=LIME,
+            activeforeground=CYAN,
             cursor="hand2",
         )
         self.nav_home.pack(side="left", expand=True, fill="both")
         self.nav_settings.pack(side="left", expand=True, fill="both")
         self.show("home")
 
+    def _on_language(self) -> None:
+        set_language("en" if bool(self.english_var.get()) else "ru")
+        self.rebuild()
+
+    def _install_dir(self) -> Path:
+        root = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+        return root / "Programs" / "Cascade"
+
+    def _check_update_on_startup(self) -> None:
+        if self._update_checked:
+            return
+        self._update_checked = True
+        try:
+            import update as update_mod
+
+            offer = update_mod.check_for_update(version.APP_VERSION)
+        except Exception:
+            return
+        if offer is None:
+            return
+        if not self._ask_update_offer(offer):
+            return
+        try:
+            import update as update_mod
+
+            update_mod.apply_update(offer, self._install_dir())
+        except Exception:
+            return
+
+    def _ask_update_offer(self, offer: object) -> bool:
+        lang = get_language()
+        title = i18n_t("update_title", lang)
+        body = i18n_t("update_body", lang).format(version=getattr(offer, "version", ""))
+        yes_l = i18n_t("update_yes", lang)
+        no_l = i18n_t("update_no", lang)
+        dialog = tk.Toplevel(self.root)
+        dialog.title(title)
+        dialog.configure(bg=BG)
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        disable_always_on_top(dialog)
+        tk.Label(
+            dialog,
+            text=body,
+            bg=BG,
+            fg=TEXT,
+            font=("Segoe UI", 11),
+            wraplength=360,
+            justify="left",
+        ).pack(fill="x", padx=16, pady=(16, 8))
+        result = {"yes": False}
+
+        def accept() -> None:
+            result["yes"] = True
+            dialog.destroy()
+
+        def cancel() -> None:
+            dialog.destroy()
+
+        row = tk.Frame(dialog, bg=BG)
+        row.pack(fill="x", padx=16, pady=16)
+        tk.Button(
+            row,
+            text=no_l,
+            command=cancel,
+            bg=CARD,
+            fg=TEXT,
+            bd=0,
+            font=("Segoe UI", 11),
+            padx=12,
+            pady=8,
+            cursor="hand2",
+        ).pack(side="right")
+        tk.Button(
+            row,
+            text=yes_l,
+            command=accept,
+            bg=CYAN,
+            fg=ACCENT_FG,
+            bd=0,
+            font=("Segoe UI Semibold", 11),
+            padx=12,
+            pady=8,
+            cursor="hand2",
+        ).pack(side="right", padx=(0, 8))
+        dialog.bind("<Escape>", lambda _event: cancel())
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        disable_always_on_top(dialog)
+        self.root.wait_window(dialog)
+        return bool(result["yes"])
+
+    def rebuild(self) -> None:
+        connected = bool(getattr(self, "_connected", False))
+        auto = bool(self.autostart_var.get()) if hasattr(self, "autostart_var") else True
+        ac = bool(self.autoconnect_var.get()) if hasattr(self, "autoconnect_var") else True
+        page = self.page
+        for child in self.root.winfo_children():
+            child.destroy()
+        self._build()
+        self.autostart_var.set(auto)
+        self.autoconnect_var.set(ac)
+        self.english_var.set(get_language() == "en")
+        self.draw_connect(connected)
+        self.show(page)
+        if hasattr(self.controller, "refresh_list"):
+            self.controller.refresh_list()
+        if hasattr(self.controller, "refresh_bypass"):
+            self.controller.refresh_bypass()
+
     def _build_home(self) -> None:
         self.connect_canvas = tk.Canvas(
-            self.home, width=168, height=168, bg=BG, highlightthickness=0, cursor="hand2"
+            self.home, width=196, height=196, bg=BG, highlightthickness=0, cursor="hand2"
         )
-        self.connect_canvas.pack(pady=(18, 8))
+        self.connect_canvas.pack(pady=(10, 4))
         self.connect_canvas.bind("<Button-1>", lambda _e: self.controller.toggle_connection())
-        self.status_var = tk.StringVar(value="Отключено")
-        tk.Label(
+        self.status_var = tk.StringVar(value=t("status_off"))
+        self.status_label = tk.Label(
             self.home,
             textvariable=self.status_var,
             bg=BG,
             fg=TEXT,
             font=("Segoe UI Semibold", 16),
-        ).pack()
-        self.config_name = tk.StringVar(value="Нет конфигурации")
+        )
+        self.status_label.pack()
+        self.config_name = tk.StringVar(value=t("no_config"))
         tk.Label(
             self.home,
             textvariable=self.config_name,
@@ -308,26 +450,19 @@ class CascadeUI:
         head.pack(fill="x")
         tk.Label(
             head,
-            text="Конфигурации",
+            text=t("configs"),
             bg=BG,
             fg=TEXT,
             font=("Segoe UI Semibold", 12),
             anchor="w",
         ).pack(side="left")
-        tk.Button(
-            head,
-            text="+",
-            command=self.controller.import_link,
-            bg=CARD,
-            fg=LIME,
-            bd=0,
-            font=("Segoe UI Semibold", 16),
-            width=2,
-            activebackground=LINE,
-            activeforeground=LIME,
-            cursor="hand2",
-        ).pack(side="right")
-        list_wrap = tk.Frame(self.home, bg=CARD)
+        plus = tk.Canvas(head, width=32, height=32, bg=BG, highlightthickness=0, cursor="hand2")
+        plus.pack(side="right")
+        plus.create_oval(2, 2, 30, 30, fill=CARD, outline=CYAN, width=1)
+        plus.create_line(10, 16, 22, 16, fill=CYAN, width=2, capstyle=tk.ROUND)
+        plus.create_line(16, 10, 16, 22, fill=CYAN, width=2, capstyle=tk.ROUND)
+        plus.bind("<Button-1>", lambda _e: self.controller.import_link())
+        list_wrap = tk.Frame(self.home, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
         list_wrap.pack(fill="both", expand=True, pady=(8, 12))
         self.list_box = tk.Frame(list_wrap, bg=CARD)
         self.list_box.pack(fill="both", expand=True, padx=8, pady=8)
@@ -345,23 +480,23 @@ class CascadeUI:
             padx=12,
             pady=10,
             activebackground=LINE,
-            activeforeground=TEXT,
+            activeforeground=CYAN,
             cursor="hand2",
         )
 
     def _build_settings(self) -> None:
-        card = tk.Frame(self.settings, bg=CARD)
+        card = tk.Frame(self.settings, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
         card.pack(fill="x", pady=(24, 8))
         row1 = tk.Frame(card, bg=CARD)
         row1.pack(fill="x", padx=16, pady=(16, 8))
         texts1 = tk.Frame(row1, bg=CARD)
         texts1.pack(side="left", fill="x", expand=True)
-        tk.Label(texts1, text="Автозапуск", bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w").pack(
+        tk.Label(texts1, text=t("autostart"), bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w").pack(
             fill="x"
         )
         tk.Label(
             texts1,
-            text="Открывать Каскад вместе с Windows",
+            text=t("autostart_hint"),
             bg=CARD,
             fg=MUTED,
             font=("Segoe UI", 9),
@@ -379,11 +514,11 @@ class CascadeUI:
         texts2 = tk.Frame(row2, bg=CARD)
         texts2.pack(side="left", fill="x", expand=True)
         tk.Label(
-            texts2, text="Автоподключение", bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w"
+            texts2, text=t("autoconnect"), bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w"
         ).pack(fill="x")
         tk.Label(
             texts2,
-            text="Подключаться к каскаду при запуске программы",
+            text=t("autoconnect_hint"),
             bg=CARD,
             fg=MUTED,
             font=("Segoe UI", 9),
@@ -394,9 +529,31 @@ class CascadeUI:
         self.autoconnect_var = tk.BooleanVar(value=True)
         Switch(row2, self.autoconnect_var, command=self.controller.on_autoconnect).pack(side="right")
 
+        tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=16)
+
+        row3 = tk.Frame(card, bg=CARD)
+        row3.pack(fill="x", padx=16, pady=(8, 16))
+        texts3 = tk.Frame(row3, bg=CARD)
+        texts3.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            texts3, text=t("language_label"), bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w"
+        ).pack(fill="x")
+        tk.Label(
+            texts3,
+            text=t("language_hint"),
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+            anchor="w",
+            wraplength=280,
+            justify="left",
+        ).pack(fill="x")
+        self.english_var = tk.BooleanVar(value=get_language() == "en")
+        Switch(row3, self.english_var, command=self._on_language).pack(side="right")
+
         tk.Label(
             self.settings,
-            text="DNS в Windows менять не нужно. Каскад идёт через Tun и смотрит имя сайта сам.",
+            text=t("dns_note"),
             bg=BG,
             fg=MUTED,
             font=("Segoe UI", 9),
@@ -407,7 +564,7 @@ class CascadeUI:
 
         tk.Label(
             self.settings,
-            text="Напрямую, без каскада",
+            text=t("bypass_title"),
             bg=BG,
             fg=TEXT,
             font=("Segoe UI Semibold", 12),
@@ -415,11 +572,7 @@ class CascadeUI:
         ).pack(fill="x", pady=(12, 4))
         tk.Label(
             self.settings,
-            text=(
-                "Программы из списка выходят в интернет напрямую, "
-                "через обычное подключение компьютера. "
-                "Весь остальной трафик идёт через каскад."
-            ),
+            text=t("bypass_hint"),
             bg=BG,
             fg=MUTED,
             font=("Segoe UI", 9),
@@ -429,11 +582,11 @@ class CascadeUI:
         ).pack(fill="x")
 
         self._bypass_paths: list[str] = []
-        self.bypass_host = tk.Frame(self.settings, bg=CARD)
+        self.bypass_host = tk.Frame(self.settings, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
         self.bypass_host.pack(fill="x", pady=(8, 8))
         self.bypass_empty = tk.Label(
             self.bypass_host,
-            text="Список пуст — всё идёт через каскад.",
+            text=t("bypass_empty"),
             bg=CARD,
             fg=MUTED,
             font=("Segoe UI", 10),
@@ -448,18 +601,18 @@ class CascadeUI:
             fg=TEXT,
             bd=0,
             highlightthickness=0,
-            selectbackground=LINE,
-            selectforeground=TEXT,
+            selectbackground="#1a3344",
+            selectforeground=CYAN,
             activestyle="none",
             font=("Segoe UI", 10),
             exportselection=False,
         )
         actions = tk.Frame(self.settings, bg=BG)
         actions.pack(fill="x")
-        self._ghost_button(actions, "Добавить программу", self.controller.add_bypass).pack(
+        self._ghost_button(actions, t("add_program"), self.controller.add_bypass).pack(
             side="left", expand=True, fill="x", padx=(0, 6)
         )
-        self._ghost_button(actions, "Убрать", self.controller.remove_bypass).pack(
+        self._ghost_button(actions, t("remove"), self.controller.remove_bypass).pack(
             side="left", expand=True, fill="x", padx=(6, 0)
         )
         self.render_bypass([])
@@ -470,22 +623,45 @@ class CascadeUI:
         self.settings.pack_forget()
         if page == "home":
             self.home.pack(fill="both", expand=True)
-            self.nav_home.configure(fg=LIME)
+            self.nav_home.configure(fg=CYAN)
             self.nav_settings.configure(fg=MUTED)
         else:
             self.settings.pack(fill="both", expand=True)
             self.nav_home.configure(fg=MUTED)
-            self.nav_settings.configure(fg=LIME)
+            self.nav_settings.configure(fg=CYAN)
 
     def draw_connect(self, connected: bool) -> None:
+        self._connected = connected
         c = self.connect_canvas
         c.delete("all")
-        ring = LIME if connected else LINE
-        fill = "#1a2410" if connected else CARD
-        c.create_oval(8, 8, 160, 160, outline=ring, width=6, fill=fill)
-        c.create_oval(54, 40, 114, 88, outline=LIME if connected else MUTED, width=5)
-        c.create_line(84, 36, 84, 78, fill=LIME if connected else MUTED, width=6, capstyle=tk.ROUND)
-        self.status_var.set("Подключено" if connected else "Отключено")
+        cx, cy, r = 98, 98, 62
+        if connected:
+            halos = (("#07222e", 92), ("#0a3348", 80), ("#0e4a66", 70))
+            ring = CYAN
+            fill = "#071820"
+            icon = CYAN
+        else:
+            halos = (("#101820", 88), ("#15202c", 76))
+            ring = "#2a4d66"
+            fill = CARD
+            icon = BLUE
+        for color, radius in halos:
+            c.create_oval(cx - radius, cy - radius, cx + radius, cy + radius, fill=color, outline="")
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=ring, width=3, fill=fill)
+        c.create_arc(
+            cx - 28,
+            cy - 24,
+            cx + 28,
+            cy + 32,
+            start=230,
+            extent=280,
+            style=tk.ARC,
+            outline=icon,
+            width=6,
+        )
+        c.create_line(cx, cy - 36, cx, cy + 2, fill=icon, width=6, capstyle=tk.ROUND)
+        self.status_var.set(t("status_on") if connected else t("status_off"))
+        self.status_label.configure(fg=CYAN if connected else TEXT)
 
     def render_profiles(self, profiles: list[dict], active_id: str) -> None:
         for child in self.list_box.winfo_children():
@@ -493,22 +669,22 @@ class CascadeUI:
         if not profiles:
             tk.Label(
                 self.list_box,
-                text="Нажмите + и вставьте ссылку vless://, которую вам выдали.",
+                text=t("empty_profiles"),
                 bg=CARD,
                 fg=MUTED,
                 font=("Segoe UI", 10),
                 wraplength=320,
                 justify="left",
             ).pack(anchor="w", pady=8)
-            self.config_name.set("Нет конфигурации")
+            self.config_name.set(t("no_config"))
             return
         for item in profiles:
             pid = item.get("id") or ""
-            name = item.get("name") or "Каскад"
+            name = item.get("name") or t("default_name")
             selected = pid == active_id
-            row = tk.Frame(self.list_box, bg="#23242e" if selected else CARD, cursor="hand2")
+            row = tk.Frame(self.list_box, bg="#182430" if selected else CARD, cursor="hand2")
             row.pack(fill="x", pady=4)
-            mark = tk.Frame(row, bg=LIME if selected else CARD, width=4)
+            mark = tk.Frame(row, bg=CYAN if selected else CARD, width=3)
             mark.pack(side="left", fill="y")
             label = tk.Label(
                 row,
@@ -522,11 +698,11 @@ class CascadeUI:
             for widget in (row, label, mark):
                 widget.bind("<Button-1>", lambda _e, i=pid: self.controller.select_profile(i))
         active = next((p for p in profiles if p.get("id") == active_id), profiles[0])
-        self.config_name.set(active.get("name") or "Каскад")
+        self.config_name.set(active.get("name") or t("default_name"))
 
     def ask_link(self) -> str | None:
         dialog = tk.Toplevel(self.root)
-        dialog.title("Добавить сервер")
+        dialog.title(t("add_server"))
         dialog.configure(bg=BG)
         dialog.resizable(False, False)
         dialog.transient(self.root)
@@ -535,7 +711,7 @@ class CascadeUI:
         dialog.bind("<Map>", lambda _event: disable_always_on_top(dialog))
         tk.Label(
             dialog,
-            text="Вставьте ссылку vless://",
+            text=t("paste_link"),
             bg=BG,
             fg=TEXT,
             font=("Segoe UI", 11),
@@ -547,8 +723,10 @@ class CascadeUI:
             width=42,
             bg=CARD,
             fg=TEXT,
-            insertbackground=TEXT,
+            insertbackground=CYAN,
             relief="flat",
+            highlightbackground="#1a3344",
+            highlightthickness=1,
             font=("Consolas", 10),
             wrap="word",
         )
@@ -568,7 +746,7 @@ class CascadeUI:
         row.pack(fill="x", padx=16, pady=16)
         tk.Button(
             row,
-            text="Отмена",
+            text=t("cancel"),
             command=cancel,
             bg=CARD,
             fg=TEXT,
@@ -582,16 +760,16 @@ class CascadeUI:
         ).pack(side="right")
         tk.Button(
             row,
-            text="Добавить",
+            text=t("add"),
             command=accept,
-            bg=LIME,
-            fg="#1a1a1a",
+            bg=CYAN,
+            fg=ACCENT_FG,
             bd=0,
             font=("Segoe UI Semibold", 11),
             padx=12,
             pady=8,
-            activebackground=LIME_DIM,
-            activeforeground="#1a1a1a",
+            activebackground=CYAN_DIM,
+            activeforeground=ACCENT_FG,
             cursor="hand2",
         ).pack(side="right", padx=(0, 8))
         dialog.bind("<Escape>", lambda _event: cancel())
@@ -615,8 +793,8 @@ class CascadeUI:
     def ask_exe(self) -> str:
         return filedialog.askopenfilename(
             parent=self.root,
-            title="Программа вне каскада",
-            filetypes=[("Программа", "*.exe")],
+            title=t("exe_dialog"),
+            filetypes=[(t("exe_filter"), "*.exe")],
         )
 
     def render_bypass(self, paths: list[str]) -> None:

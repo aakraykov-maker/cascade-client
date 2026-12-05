@@ -22,6 +22,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from i18n import t
+from store import get_language
+
 RELEASE_TAG = "v1.14.7"
 RELEASE_ZIP = "sing-box-1.14.7-windows-amd64.zip"
 RELEASE_URL = (
@@ -35,6 +38,10 @@ FORBIDDEN_HOSTS = frozenset({"192.168.1.45", "odarkmo"})
 
 class ProfileError(ValueError):
     pass
+
+
+def _t(key: str) -> str:
+    return t(key, get_language())
 
 
 @dataclass(frozen=True)
@@ -76,9 +83,7 @@ def _looks_like_uuid(value: str) -> bool:
 def _public_host(host: str) -> str:
     name = (host or "").strip().lower().rstrip(".")
     if name in FORBIDDEN_HOSTS or name.startswith("192.168.1.45"):
-        raise ProfileError(
-            "нужен публичный адрес каскада, не домашний 192.168.1.45"
-        )
+        raise ProfileError(_t("err_public_host"))
     return host
 
 
@@ -86,46 +91,46 @@ def parse_vless_link(raw: str) -> VlessProfile:
     text = raw.strip()
     parsed = urlparse(text)
     if parsed.scheme.lower() != "vless":
-        raise ProfileError("нужна ссылка vless://")
+        raise ProfileError(_t("err_need_link"))
     uid = unquote(parsed.username or "")
     host = _public_host(parsed.hostname or "")
     port = parsed.port or 0
     if not uid or not host or not port:
-        raise ProfileError("в ссылке нет сервера, порта или id")
+        raise ProfileError(_t("err_link_parts"))
     if not _looks_like_uuid(uid):
-        raise ProfileError("id в ссылке не похож на UUID")
+        raise ProfileError(_t("err_uuid"))
     query = parse_qs(parsed.query)
     security = (query.get("security") or ["none"])[0].lower()
     network = (query.get("type") or ["tcp"])[0].lower()
     if security not in ("none", "0", ""):
-        raise ProfileError("этот клиент принимает только VLESS без TLS")
+        raise ProfileError(_t("err_tls"))
     if network != "tcp":
-        raise ProfileError("этот клиент принимает только VLESS TCP")
-    remark = unquote(parsed.fragment or "") or "Каскад"
+        raise ProfileError(_t("err_tcp"))
+    remark = unquote(parsed.fragment or "") or _t("default_name")
     return VlessProfile(host=host, port=int(port), uuid=uid, remark=remark)
 
 
 def _vnext_user(outbound: dict) -> tuple[str, int, str]:
     if outbound.get("protocol") != "vless":
-        raise ProfileError("в JSON нет исходящего VLESS")
+        raise ProfileError(_t("err_json_vless"))
     stream = outbound.get("streamSettings") or {}
     network = (stream.get("network") or "tcp").lower()
     security = (stream.get("security") or "none").lower()
     if network != "tcp" or security not in ("none", ""):
-        raise ProfileError("этот клиент принимает только VLESS TCP без TLS")
+        raise ProfileError(_t("err_json_stream"))
     settings = outbound.get("settings") or {}
     vnext = (settings.get("vnext") or [None])[0]
     if not isinstance(vnext, dict):
-        raise ProfileError("JSON VLESS без vnext")
+        raise ProfileError(_t("err_json_vnext"))
     users = vnext.get("users") or [None]
     user = users[0] if users else None
     if not isinstance(user, dict):
-        raise ProfileError("JSON VLESS без пользователя")
+        raise ProfileError(_t("err_json_user"))
     host = _public_host(str(vnext.get("address") or ""))
     port = int(vnext.get("port") or 0)
     uid = str(user.get("id") or "")
     if not host or not port or not _looks_like_uuid(uid):
-        raise ProfileError("JSON VLESS неполный")
+        raise ProfileError(_t("err_json_incomplete"))
     return host, port, uid
 
 
@@ -133,25 +138,25 @@ def parse_xray_json(raw: str) -> VlessProfile:
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise ProfileError("файл не JSON") from exc
+        raise ProfileError(_t("err_not_json")) from exc
     if not isinstance(data, dict):
-        raise ProfileError("JSON неожиданной формы")
+        raise ProfileError(_t("err_json_shape"))
     if isinstance(data.get("outbounds"), list):
         for outbound in data["outbounds"]:
             if isinstance(outbound, dict) and outbound.get("protocol") == "vless":
                 host, port, uid = _vnext_user(outbound)
-                remark = str(data.get("remarks") or outbound.get("tag") or "Каскад")
+                remark = str(data.get("remarks") or outbound.get("tag") or _t("default_name"))
                 return VlessProfile(host=host, port=port, uuid=uid, remark=remark)
     if str(data.get("protocol") or "") == "vless":
         host, port, uid = _vnext_user(data)
-        return VlessProfile(host=host, port=port, uuid=uid, remark="Каскад")
-    raise ProfileError("в JSON нет VLESS")
+        return VlessProfile(host=host, port=port, uuid=uid, remark=_t("default_name"))
+    raise ProfileError(_t("err_json_missing"))
 
 
 def parse_profile_text(raw: str) -> VlessProfile:
     text = raw.strip()
     if not text:
-        raise ProfileError("пустой профиль")
+        raise ProfileError(_t("err_empty"))
     if text.lower().startswith("vless://"):
         return parse_vless_link(text)
     return parse_xray_json(text)
@@ -257,7 +262,7 @@ def _extract_engine(zip_path: Path) -> None:
             if name.replace("\\", "/").endswith("sing-box.exe")
         ]
         if not names:
-            raise RuntimeError("в архиве sing-box нет sing-box.exe")
+            raise RuntimeError(_t("err_singbox_zip"))
         with archive.open(names[0]) as src, dest.open("wb") as out:
             shutil.copyfileobj(src, out)
 
@@ -277,10 +282,10 @@ def ensure_engine() -> Path:
             zip_path.write_bytes(response.read())
         actual = _sha256_file(zip_path)
         if actual.lower() != RELEASE_SHA256.lower():
-            raise RuntimeError("контрольная сумма архива sing-box не совпала")
+            raise RuntimeError(_t("err_singbox_sum"))
         _extract_engine(zip_path)
     if not engine_exe().is_file():
-        raise RuntimeError("не удалось получить sing-box.exe")
+        raise RuntimeError(_t("err_singbox_get"))
     return engine_exe()
 
 

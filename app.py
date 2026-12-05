@@ -10,6 +10,7 @@ from pathlib import Path
 
 import tkinter as tk
 
+import version
 from engine import (
     ProfileError,
     check_config,
@@ -19,12 +20,14 @@ from engine import (
     start_engine,
     write_runtime_config,
 )
+from i18n import t
 from store import (
     active_profile,
     add_bypass_exe,
     add_profile,
     apply_autostart,
     autostart_is_registered,
+    get_language,
     load_settings,
     remove_bypass_exe,
     runtime_config_path,
@@ -137,7 +140,7 @@ class Controller:
     def remove_bypass(self) -> None:
         path = self.ui.selected_bypass()
         if not path:
-            self.ui.info("Выберите программу в списке.")
+            self.ui.info(t("pick_program", get_language()))
             return
         remove_bypass_exe(self.settings, path)
         self.refresh_bypass()
@@ -160,13 +163,13 @@ class Controller:
             return
         item = active_profile(self.settings)
         if item is None:
-            self.ui.info("Сначала добавьте конфигурацию.")
+            self.ui.info(t("add_config_first", get_language()))
             return
         if skip_live_tun():
-            self.ui.info("Подключение Tun на этом запуске пропущено.")
+            self.ui.info(t("skip_tun", get_language()))
             return
         if not is_admin():
-            if self.ui.ask_yes("Для Tun нужны права администратора. Перезапустить Каскад?"):
+            if self.ui.ask_yes(t("tun_admin", get_language())):
                 relaunch_as_admin()
                 self.root.destroy()
             return
@@ -249,7 +252,8 @@ def run_selftest() -> int:
     app = Controller(root)
     root.update_idletasks()
     root.update()
-    if root.title() != "DarkM cascade-client":
+    expected_title = f"DarkM cascade-client  ver. {version.APP_VERSION}"
+    if root.title() != expected_title:
         root.destroy()
         print("selftest window mismatch")
         return 1

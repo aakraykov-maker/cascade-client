@@ -9,6 +9,8 @@ import uuid
 import winreg
 from pathlib import Path
 
+from i18n import t
+
 APP_NAME = "DarkM cascade-client"
 RUN_VALUE = "CascadeClient"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -35,6 +37,7 @@ def default_settings() -> dict:
         "active_id": "",
         "profiles": [],
         "bypass_exes": [],
+        "language": "ru",
     }
 
 
@@ -58,7 +61,36 @@ def load_settings() -> dict:
     if isinstance(profiles, list):
         data["profiles"] = [p for p in profiles if isinstance(p, dict) and p.get("id") and p.get("body")]
     data["bypass_exes"] = _clean_bypass(loaded.get("bypass_exes"))
+    data["language"] = _parse_language(loaded.get("language"))
+    for key, value in loaded.items():
+        if key not in data:
+            data[key] = value
     return data
+
+
+def _parse_language(raw: object) -> str:
+    text = str(raw or "").strip().lower()
+    if text == "en":
+        return "en"
+    return "ru"
+
+
+def get_language() -> str:
+    if not settings_path().is_file():
+        return "ru"
+    try:
+        loaded = json.loads(settings_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "ru"
+    if not isinstance(loaded, dict) or "language" not in loaded:
+        return "ru"
+    return _parse_language(loaded.get("language"))
+
+
+def set_language(code: str) -> None:
+    data = load_settings()
+    data["language"] = _parse_language(code)
+    save_settings(data)
 
 
 def _clean_bypass(raw: object) -> list[str]:
@@ -80,7 +112,17 @@ def _clean_bypass(raw: object) -> list[str]:
 
 def save_settings(data: dict) -> None:
     path = settings_path()
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    merged: dict = {}
+    if path.is_file():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                merged.update(existing)
+        except (OSError, json.JSONDecodeError):
+            pass
+    merged.update(data)
+    merged["language"] = _parse_language(merged.get("language"))
+    path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -132,11 +174,12 @@ def remove_profile(data: dict, pid: str) -> None:
 def add_bypass_exe(data: dict, path: str) -> None:
     chosen = str(Path(path))
     name = Path(chosen).name
+    lang = get_language()
     if not name.lower().endswith(".exe") or name.lower() == ".exe":
-        raise ValueError("Нужен файл программы .exe")
+        raise ValueError(t("need_exe", lang))
     items = [str(item) for item in data.get("bypass_exes") or []]
     if any(Path(item).name.lower() == name.lower() for item in items):
-        raise ValueError("Эта программа уже в списке.")
+        raise ValueError(t("exe_exists", lang))
     items.append(chosen)
     data["bypass_exes"] = items
     save_settings(data)

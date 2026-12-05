@@ -3,6 +3,8 @@ dist/
 build/
 Output/
 *.spec
+!Cascade.spec
+!CascadeSetup.spec
 __pycache__/
 *.pyc
 .venv/
