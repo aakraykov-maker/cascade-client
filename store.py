@@ -1,0 +1,120 @@
+"""Persisted profiles and autostart / autoconnect. No keys in logs."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import uuid
+import winreg
+from pathlib import Path
+
+APP_NAME = "Каскад"
+RUN_VALUE = "CascadeClient"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def data_dir() -> Path:
+    root = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "CascadeClient"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def settings_path() -> Path:
+    return data_dir() / "settings.json"
+
+
+def runtime_config_path() -> Path:
+    return data_dir() / "run.json"
+
+
+def default_settings() -> dict:
+    return {
+        "autostart": True,
+        "autoconnect": True,
+        "active_id": "",
+        "profiles": [],
+    }
+
+
+def load_settings() -> dict:
+    path = settings_path()
+    if not path.is_file():
+        data = default_settings()
+        save_settings(data)
+        return data
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default_settings()
+    if not isinstance(loaded, dict):
+        return default_settings()
+    data = default_settings()
+    data["autostart"] = bool(loaded.get("autostart", True))
+    data["autoconnect"] = bool(loaded.get("autoconnect", True))
+    data["active_id"] = str(loaded.get("active_id") or "")
+    profiles = loaded.get("profiles")
+    if isinstance(profiles, list):
+        data["profiles"] = [p for p in profiles if isinstance(p, dict) and p.get("id") and p.get("body")]
+    return data
+
+
+def save_settings(data: dict) -> None:
+    path = settings_path()
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def launch_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    script = Path(__file__).resolve().parent / "app.py"
+    return f'"{sys.executable}" "{script}"'
+
+
+def apply_autostart(enabled: bool) -> None:
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, launch_command())
+        else:
+            try:
+                winreg.DeleteValue(key, RUN_VALUE)
+            except FileNotFoundError:
+                pass
+
+
+def autostart_is_registered() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ) as key:
+            value, _ = winreg.QueryValueEx(key, RUN_VALUE)
+            return bool(value)
+    except OSError:
+        return False
+
+
+def add_profile(data: dict, name: str, body: str) -> str:
+    pid = str(uuid.uuid4())
+    data["profiles"].append({"id": pid, "name": name, "body": body})
+    data["active_id"] = pid
+    save_settings(data)
+    return pid
+
+
+def remove_profile(data: dict, pid: str) -> None:
+    data["profiles"] = [p for p in data["profiles"] if p.get("id") != pid]
+    if data.get("active_id") == pid:
+        data["active_id"] = data["profiles"][0]["id"] if data["profiles"] else ""
+    save_settings(data)
+
+
+def active_profile(data: dict) -> dict | None:
+    aid = data.get("active_id")
+    for item in data.get("profiles") or []:
+        if item.get("id") == aid:
+            return item
+    if data.get("profiles"):
+        return data["profiles"][0]
+    return None

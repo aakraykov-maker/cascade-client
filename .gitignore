@@ -1,0 +1,13 @@
+bin/
+dist/
+build/
+Output/
+*.spec
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.zip
+*.exe
+!installer/*.iss
+.cursor/
