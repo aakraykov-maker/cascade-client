@@ -145,6 +145,18 @@ def test_decide_actions() -> None:
     )
     src = Path(setup.__file__).read_text(encoding="utf-8")
     expect("CASCADE_SETUP_TEST" in src, "tests skip process stop")
+    expect("def stop_installed_helper" in src, "setup stops leftover helper")
+    expect("list_engine_pids" in src, "setup stops leftover sing-box")
+    expect('_helper_op("stop")' in src, "setup drops tunnel before helper end")
+    expect('_helper_op("quit")' in src, "setup asks helper process to exit")
+    expect(
+        src.find('_helper_op("stop")') < src.find('_helper_op("quit")'),
+        "setup stop before quit",
+    )
+    expect("/End" in src and "DarkMCascadeEngine" in src, "setup ends helper task")
+    ensure = src[src.find("def ensure_program_not_running") :]
+    expect("stop_installed_helper" in ensure, "replace waits for helper stop")
+    expect("--stop-helper" in src, "uninstall stub stops helper")
     expect("Amnezia" not in src, "installer must not name Amnezia")
     expect("CascadePanel" not in src, "installer must not name CascadePanel")
     expect("write_uninstall_registry" in src, "HKCU uninstall key")

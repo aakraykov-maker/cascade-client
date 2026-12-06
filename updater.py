@@ -1,13 +1,14 @@
 """Apply a payload zip to the install dir after the parent process exits.
 
-Does not start Cascade.exe, does not touch %LOCALAPPDATA%\\CascadeClient,
-and does not register autostart.
+Does not touch %LOCALAPPDATA%\\CascadeClient and does not register autostart.
+After a successful copy, starts install_dir\\Cascade.exe if that file exists.
 """
 
 from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -24,6 +25,8 @@ from payload_security import (
 from version import APP_VERSION, write_program_version
 
 WAIT_TIMEOUT_SEC = 60.0
+COPY_RETRY_SEC = 60.0
+COPY_RETRY_SLEEP_SEC = 0.2
 
 
 def settings_dir() -> Path:
@@ -45,9 +48,17 @@ UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\CascadeCli
 def _write_uninstall_registry(install_dir: Path, version: str) -> None:
     if sys.platform != "win32":
         return
+    if os.environ.get("CASCADE_SETUP_TEST", "").strip().lower() in {"1", "true", "yes"}:
+        return
+    dest = Path(install_dir).resolve()
+    temp_root = Path(os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.gettempdir()).resolve()
+    try:
+        dest.relative_to(temp_root)
+        return
+    except ValueError:
+        pass
     import winreg
 
-    dest = Path(install_dir).resolve()
     stub = dest / "Uninstall.cmd"
     try:
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
@@ -158,6 +169,53 @@ def copy_files(source: Path, dest: Path) -> None:
             os.replace(tmp, dst_file)
 
 
+def _finish_install(source: Path, install_dir: Path) -> int:
+    """Copy payload into install_dir even if the UI pid is still alive.
+
+    Locked files are retried until COPY_RETRY_SEC. The helper does not return 1
+    only because wait_for_pid saw a live parent.
+    """
+    refuse_settings_target(install_dir)
+    deadline = time.time() + COPY_RETRY_SEC
+    while True:
+        try:
+            copy_files(payload_root(source), install_dir)
+            write_program_version(install_dir, APP_VERSION)
+            _write_uninstall_registry(install_dir, APP_VERSION)
+            start_installed_client(install_dir)
+            return 0
+        except OSError:
+            if time.time() >= deadline:
+                return 1
+            time.sleep(COPY_RETRY_SLEEP_SEC)
+
+
+def start_installed_client(install_dir: Path) -> None:
+    exe = Path(install_dir) / "Cascade.exe"
+    if not exe.is_file():
+        return
+    flags = 0
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    subprocess.Popen(
+        [str(exe)],
+        cwd=str(exe.parent),
+        close_fds=True,
+        creationflags=flags,
+    )
+
+
+def apply_extracted(source: Path, install_dir: Path, parent_pid: int) -> int:
+    del parent_pid
+    refuse_settings_target(install_dir)
+    try:
+        return _finish_install(source, install_dir)
+    except Exception:
+        return 1
+
+
 def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path | None = None) -> int:
     refuse_settings_target(install_dir)
     sig = sig_path if sig_path is not None else sibling_sig_path(zip_path)
@@ -171,22 +229,18 @@ def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path
             except OSError:
                 pass
         return 1
-    if not wait_for_pid(parent_pid, WAIT_TIMEOUT_SEC):
-        return 1
+    del parent_pid
     refuse_settings_target(install_dir)
     staging = Path(tempfile.mkdtemp(prefix="cascade-unpack-"))
     try:
         assert_safe_zip(zip_path)
         extract_zip(zip_path, staging)
-        copy_files(payload_root(staging), install_dir)
-        write_program_version(install_dir, APP_VERSION)
-        _write_uninstall_registry(install_dir, APP_VERSION)
+        return _finish_install(staging, install_dir)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         return 1
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    return 0
 
 
 def _snapshot(path: Path) -> tuple[tuple[str, int, int], ...]:
@@ -239,6 +293,41 @@ def self_test() -> int:
             if (install / "Cascade.exe").exists():
                 print("fail: test zip must not contain Cascade.exe", file=sys.stderr)
                 return 1
+            launched: list[object] = []
+            real_popen = subprocess.Popen
+
+            def fake_popen(cmd, **kwargs):
+                launched.append((list(cmd), kwargs))
+
+                class Proc:
+                    pid = 1
+
+                return Proc()
+
+            subprocess.Popen = fake_popen  # type: ignore[method-assign]
+            try:
+                (install / "Cascade.exe").write_bytes(b"fake-installed-exe")
+                extracted = td / "extracted"
+                extracted.mkdir()
+                (extracted / "hello2.txt").write_text("from-extracted", encoding="utf-8")
+                (extracted / "Cascade.exe").write_bytes(b"new-exe")
+                code = apply_extracted(extracted, install, parent_pid=0)
+                if code != 0:
+                    print("fail: apply_extracted returned", code, file=sys.stderr)
+                    return 1
+                if (install / "hello2.txt").read_text(encoding="utf-8") != "from-extracted":
+                    print("fail: apply_extracted did not copy", file=sys.stderr)
+                    return 1
+                if (install / "Cascade.exe").read_bytes() != b"new-exe":
+                    print("fail: apply_extracted did not replace exe", file=sys.stderr)
+                    return 1
+                if len(launched) != 1 or Path(launched[0][0][0]).name != "Cascade.exe":
+                    print("fail: apply_extracted did not relaunch", launched, file=sys.stderr)
+                    return 1
+                if test_live_parent_applies(td, install, launched, real_popen) != 0:
+                    return 1
+            finally:
+                subprocess.Popen = real_popen  # type: ignore[method-assign]
             slip = td / "slip.zip"
             with zipfile.ZipFile(slip, "w") as archive:
                 archive.writestr("../escape.txt", "nope")
@@ -271,12 +360,71 @@ def self_test() -> int:
     return 0
 
 
+def test_live_parent_applies(
+    td: Path,
+    install: Path,
+    launched: list[object],
+    real_popen,
+) -> int:
+    """Parent pid still alive must copy and start, not return 1."""
+    alive = real_popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        live_src = td / "live-parent"
+        live_src.mkdir()
+        (live_src / "from-live-parent.txt").write_text("copied-while-parent-alive", encoding="utf-8")
+        (live_src / "Cascade.exe").write_bytes(b"live-parent-exe")
+        launched.clear()
+        code = apply_extracted(live_src, install, parent_pid=int(alive.pid))
+        if code != 0:
+            print("fail: test_live_parent_applies returned", code, file=sys.stderr)
+            return 1
+        marker = (install / "from-live-parent.txt").read_text(encoding="utf-8")
+        if marker != "copied-while-parent-alive":
+            print("fail: test_live_parent_applies did not copy", file=sys.stderr)
+            return 1
+        if (install / "Cascade.exe").read_bytes() != b"live-parent-exe":
+            print("fail: test_live_parent_applies did not replace exe", file=sys.stderr)
+            return 1
+        if alive.poll() is not None:
+            print("fail: test_live_parent_applies parent exited before apply", file=sys.stderr)
+            return 1
+        if len(launched) != 1 or Path(launched[0][0][0]).name != "Cascade.exe":
+            print("fail: test_live_parent_applies did not start client", launched, file=sys.stderr)
+            return 1
+    finally:
+        alive.kill()
+        alive.wait(timeout=5)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args == ["--self-test"]:
         return self_test()
+    if args[:1] == ["--apply-extracted"]:
+        if len(args) != 4:
+            print(
+                "usage: updater.py --apply-extracted <dir> <install_dir> <parent_pid>",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            parent_pid = int(args[3])
+        except ValueError:
+            print("invalid parent pid", file=sys.stderr)
+            return 2
+        source = Path(args[1])
+        if not source.is_dir():
+            print("extracted dir not found", file=sys.stderr)
+            return 2
+        return apply_extracted(source, Path(args[2]), parent_pid)
     if len(args) not in {3, 4}:
         print("usage: updater.py <zip> <install_dir> <parent_pid> [sig]", file=sys.stderr)
+        print("       updater.py --apply-extracted <dir> <install_dir> <parent_pid>", file=sys.stderr)
         print("       updater.py --self-test", file=sys.stderr)
         return 2
     zip_path = Path(args[0])

@@ -57,6 +57,9 @@ def test_settings_control() -> None:
     settings_fn = settings_fn if cut < 0 else settings_fn[:cut]
     expect('t("check_updates")' in settings_fn, "button in settings")
     expect("self.controller.connect" not in ui_src.split("def _on_check_updates", 1)[1][:800], "handler not connect")
+    expect("UPDATE_FULL_WINDOW_MARK" in ui_src, "full-window update mark")
+    expect("cascade-update-full-window" in ui_src, "full-window update symbol")
+    expect("relwidth=1" in ui_src.split("def _show_update_progress", 1)[1][:1200], "progress fills the window")
 
 
 def test_check_avoids_connect_path() -> None:
@@ -174,6 +177,17 @@ def test_admin_test_channel() -> None:
     expect(str(latest.get("tag_name")) == "v0.0.3beta", "old clients do not select the test prerelease")
     old_offer = offer_from_release(latest, "0.0.2fix7")
     expect(old_offer is not None and old_offer.version == "v0.0.3beta", "old latest offer is non-test")
+
+    numbered = _release("v0.0.3betatest.1", prerelease=True, created="2026-03-02T00:00:00Z")
+    numbered_set = [numbered, test, stable]
+    admin_numbered = pick_offer(numbered_set, "0.0.3beta", allow_test=True)
+    expect(admin_numbered is not None, "admin is offered numbered test")
+    expect(admin_numbered.version == "v0.0.3betatest.1", "admin numbered offer is 0.0.3betatest.1")
+    user_numbered = pick_offer(numbered_set, "0.0.3beta", allow_test=False)
+    expect(user_numbered is None, "non-admin is not offered numbered test")
+    junk = _release("v0.0.3beta-rc1", prerelease=True, created="2026-03-03T00:00:00Z")
+    expect(pick_offer([junk, stable], "0.0.3beta", allow_test=True) is None, "non-test prerelease hidden from admin")
+    expect(pick_offer([junk, stable], "0.0.3beta", allow_test=False) is None, "non-test prerelease hidden from user")
 
 
 def main() -> int:

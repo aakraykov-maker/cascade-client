@@ -25,6 +25,7 @@ from payload_security import (
     sibling_sig_path,
     verify_files,
 )
+from updater import extract_zip, payload_root
 from version import is_newer, is_test_version
 
 REPO = f"{GITHUB_OWNER}/{GITHUB_REPO}"
@@ -164,11 +165,22 @@ def apply_update(offer: UpdateOffer, install_dir: str | Path, on_stage=None) -> 
         sig_path.write_bytes(download_url(offer.signature_url))
         stage("verify", 0, 0)
         verify_files(zip_path, sig_path)
+        unpacked = staging / "unpacked"
+        extract_zip(zip_path, unpacked)
+        helper = payload_root(unpacked) / "Cascade.exe"
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     stage("install", 0, 0)
-    if getattr(sys, "frozen", False):
+    if getattr(sys, "frozen", False) and helper.is_file():
+        cmd = [
+            str(helper),
+            "--apply-extracted",
+            str(unpacked),
+            str(dest),
+            str(os.getpid()),
+        ]
+    elif getattr(sys, "frozen", False):
         cmd = [
             sys.executable,
             "--apply-payload",

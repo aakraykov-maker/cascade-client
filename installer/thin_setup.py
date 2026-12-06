@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -185,10 +188,13 @@ def remove_program_dir(dest: Path) -> None:
         shutil.rmtree(dest)
 
 
-def list_cascade_exe_pids(install_dir: Path) -> list[int]:
+def list_image_pids(exe: Path) -> list[int]:
     if sys.platform != "win32":
         return []
-    exe = (install_dir / EXE_NAME).resolve()
+    try:
+        exe = exe.resolve()
+    except OSError:
+        return []
     if not exe.is_file():
         return []
     import ctypes
@@ -224,7 +230,7 @@ def list_cascade_exe_pids(install_dir: Path) -> list[int]:
             return []
         while True:
             name = entry.szExeFile
-            if name.lower() == EXE_NAME.lower():
+            if name.lower() == exe.name.lower():
                 handle = kernel32.OpenProcess(
                     PROCESS_QUERY_LIMITED_INFORMATION, False, entry.th32ProcessID
                 )
@@ -248,6 +254,53 @@ def list_cascade_exe_pids(install_dir: Path) -> list[int]:
     return pids
 
 
+def list_cascade_exe_pids(install_dir: Path) -> list[int]:
+    return list_image_pids(install_dir / EXE_NAME)
+
+
+def list_engine_pids(install_dir: Path) -> list[int]:
+    return list_image_pids(install_dir / "_internal" / "bin" / "sing-box.exe")
+
+
+HELPER_HOST = "127.0.0.1"
+HELPER_PORT = 41791
+HELPER_AUTH = "DarkMCascadeEngine"
+HELPER_TASK = "DarkMCascadeEngine"
+
+
+def _helper_op(op: str, timeout: float = 8.0) -> None:
+    payload = json.dumps({"op": op, "auth": HELPER_AUTH}, ensure_ascii=False).encode("utf-8") + b"\n"
+    try:
+        sock = socket.create_connection((HELPER_HOST, HELPER_PORT), timeout=3.0)
+    except OSError:
+        return
+    try:
+        sock.settimeout(timeout)
+        sock.sendall(payload)
+        sock.recv(4096)
+    except OSError:
+        return
+    finally:
+        sock.close()
+
+
+def stop_installed_helper(dest: Path) -> None:
+    """Drop the tunnel, then end leftover helper/engine so onedir files unlock."""
+    if setup_test_mode():
+        return
+    _helper_op("stop")
+    _helper_op("quit")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.run(
+        ["schtasks", "/End", "/TN", HELPER_TASK],
+        capture_output=True,
+        check=False,
+        creationflags=flags,
+    )
+    time.sleep(0.4)
+    stop_cascade_pids(list_engine_pids(dest))
+
+
 def stop_cascade_pids(pids: list[int]) -> None:
     if not pids or sys.platform != "win32":
         return
@@ -268,13 +321,13 @@ def stop_cascade_pids(pids: list[int]) -> None:
 def ensure_program_not_running(dest: Path, ask_close=None) -> None:
     if setup_test_mode():
         return
+    stop_installed_helper(dest)
     pids = list_cascade_exe_pids(dest)
     if not pids:
         return
-    if ask_close is None:
-        raise InstallAborted(tr("running_cli"))
-    if not ask_close():
-        raise InstallAborted(tr("running_cli"))
+    if ask_close is not None:
+        if not ask_close():
+            raise InstallAborted(tr("running_cli"))
     stop_cascade_pids(pids)
 
 
@@ -415,6 +468,8 @@ def write_uninstall_stub(dest: Path) -> None:
         rf"reg delete HKCU\{UNINSTALL_KEY} /f >nul 2>&1",
         f'del /f /q "{desktop}" >nul 2>&1',
         f'rmdir /s /q "{start_dir}" >nul 2>&1',
+        f'"{dest}\\{EXE_NAME}" --stop-helper >nul 2>&1',
+        f'schtasks /End /TN {HELPER_TASK} >nul 2>&1',
         "cd /d %TEMP%",
         f'rmdir /s /q "{dest}" >nul 2>&1',
     ]

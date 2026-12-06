@@ -202,6 +202,7 @@ KNOB = "#f4fbff"
 ACCENT_FG = "#061018"
 RADIUS = 14
 CARD_LINE = "#1a3344"
+UPDATE_FULL_WINDOW_MARK = "cascade-update-full-window"
 
 
 class Switch(tk.Canvas):
@@ -468,10 +469,14 @@ class CascadeUI:
                 import update as update_mod
 
                 def on_stage(name: str, done: int, total: int) -> None:
-                    self.root.after(0, lambda n=name, d=done, t=total: self._show_update_progress(n, d, t))
+                    def tick(n=name, d=done, t=total) -> None:
+                        self._show_update_progress(n, d, t)
+                        if n == "restart":
+                            self._update_apply_takeover()
+
+                    self.root.after(0, tick)
 
                 update_mod.apply_update(offer, self._install_dir(), on_stage=on_stage)
-                self.root.after(0, self._update_apply_takeover)
             except Exception:
                 self.root.after(0, lambda: self._update_apply_failed(manual))
 
@@ -497,22 +502,54 @@ class CascadeUI:
         text = labels.get(stage, t("update_stage_download"))
         overlay = getattr(self, "_update_overlay", None)
         if overlay is None or not overlay.winfo_exists():
-            overlay = tk.Frame(self.root, bg=BG)
+            overlay = tk.Frame(self.root, bg=BG, name="update_full_window")
             overlay.place(relx=0, rely=0, relwidth=1, relheight=1)
-            inner = SoftCard(overlay)
-            inner.place(relx=0.5, rely=0.5, anchor="center", relwidth=0.82)
+            overlay.lift()
+            inner = tk.Frame(overlay, bg=BG)
+            inner.pack(fill="both", expand=True, padx=28, pady=40)
+            tk.Label(
+                inner,
+                text=t("update_title"),
+                bg=BG,
+                fg=TEXT,
+                font=("Segoe UI Semibold", 20),
+            ).pack(anchor="w", pady=(8, 4))
+            tk.Label(
+                inner,
+                text=UPDATE_FULL_WINDOW_MARK,
+                bg=BG,
+                fg=BG,
+                font=("Segoe UI", 1),
+            ).pack()
             self._update_stage_var = tk.StringVar(value=text)
             tk.Label(
-                inner.inner,
+                inner,
                 textvariable=self._update_stage_var,
-                bg=CARD,
-                fg=TEXT,
-                font=("Segoe UI Semibold", 13),
-                wraplength=280,
-                justify="center",
-            ).pack(padx=8, pady=(8, 12))
-            bar = tk.Canvas(inner.inner, width=260, height=14, bg=CARD, highlightthickness=0)
-            bar.pack(padx=8, pady=(0, 12))
+                bg=BG,
+                fg=CYAN,
+                font=("Segoe UI Semibold", 15),
+                wraplength=360,
+                justify="left",
+                anchor="w",
+            ).pack(fill="x", pady=(28, 16))
+            bar = tk.Canvas(inner, height=16, bg=BG, highlightthickness=0)
+            bar.pack(fill="x", pady=(0, 28))
+            steps = tk.Frame(inner, bg=BG)
+            steps.pack(fill="x")
+            self._update_step_labels = {}
+            for key in ("download", "verify", "install", "restart"):
+                lbl = tk.Label(
+                    steps,
+                    text=labels[key],
+                    bg=BG,
+                    fg=MUTED,
+                    font=("Segoe UI", 10),
+                    wraplength=80,
+                    justify="left",
+                    anchor="w",
+                )
+                lbl.pack(side="left", expand=True, fill="x")
+                self._update_step_labels[key] = lbl
             self._update_overlay = overlay
             self._update_bar = bar
             self._update_progress_anim += 1
@@ -522,6 +559,8 @@ class CascadeUI:
         self._update_stage = stage
         self._update_done = max(0, int(done))
         self._update_total = max(0, int(total))
+        for key, lbl in getattr(self, "_update_step_labels", {}).items():
+            lbl.configure(fg=CYAN if key == stage else MUTED)
         self._paint_update_bar()
 
     def _hide_update_progress(self) -> None:
@@ -549,8 +588,8 @@ class CascadeUI:
         if bar is None:
             return
         bar.delete("all")
-        width = max(int(bar.winfo_width()), 260)
-        height = 14
+        width = max(int(bar.winfo_width()), 360)
+        height = 16
         _poly_round(bar, 0, 0, width - 1, height - 1, 7, fill=OFF, outline=OFF)
         total = int(getattr(self, "_update_total", 0) or 0)
         done = int(getattr(self, "_update_done", 0) or 0)

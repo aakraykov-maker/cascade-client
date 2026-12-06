@@ -35,6 +35,19 @@ def main() -> int:
     expect(denied.get("ok") is False, "ping without auth")
     unknown = handle_message(session, {"op": "nope", "auth": AUTH_TOKEN})
     expect(unknown.get("ok") is False, "unknown op")
+    orig_stop = EngineSession._stop_locked
+
+    def _fake_stop(self) -> None:
+        self.proc = None
+
+    EngineSession._stop_locked = _fake_stop
+    try:
+        quitting = EngineSession()
+        quit_reply = handle_message(quitting, {"op": "quit", "auth": AUTH_TOKEN})
+        expect(quit_reply.get("ok") is True, "quit ok")
+        expect(quitting.exit_serve is True, "quit ends helper process")
+    finally:
+        EngineSession._stop_locked = orig_stop
     args = _task_create_args()
     expect("/IT" not in args, "task is not interactive")
     expect("/RL" not in args and "HIGHEST" not in args, "not interactive-highest")
@@ -90,6 +103,25 @@ def main() -> int:
     quit_src = _method(app_src, "_request_stop_and_destroy")
     expect("join(" in quit_src, "quit waits for teardown")
     expect("teardown_vpn_session" in app_src, "controller uses teardown API")
+    expect("stop_helper_process" in app_src, "GUI shutdown stops helper process")
+    shutdown_src = _method(app_src, "_shutdown_helper_and_tunnel")
+    expect("teardown_vpn_session" in shutdown_src, "shutdown drops tunnel first")
+    expect("stop_helper_process" in shutdown_src, "shutdown requests helper exit")
+    expect(
+        shutdown_src.find("teardown_vpn_session") < shutdown_src.find("stop_helper_process"),
+        "tunnel stop before helper exit",
+    )
+    expect(quit_src.find("_shutdown_helper_and_tunnel") >= 0, "window close uses helper stop")
+    expect('op == "quit"' in helper_src, "helper quit op")
+    reap = _method(helper_src, "_reap_dead_gui")
+    expect("request_exit" in reap, "dead GUI exits helper process")
+    req = _method(helper_src, "request_exit")
+    expect("exit_serve" in req, "request_exit ends serve loop")
+    expect("listen_sock" in req, "request_exit unblocks accept")
+    expect("self.stop()" in req, "request_exit drops tunnel")
+    expect("end_helper_task" in _method(helper_src, "stop_helper_process"), "GUI stop ends task")
+    expect("_terminate_pid" in _method(helper_src, "stop_helper_process"), "leftover helper process is ended")
+    expect("--stop-helper" in app_src, "CLI helper stop for uninstall")
     ui_src = ROOT.joinpath("ui.py").read_text(encoding="utf-8")
     expect("_tick_connect" in ui_src, "connect button animation")
     print("engine helper tests ok")

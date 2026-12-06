@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -246,14 +247,28 @@ def _reap_dead_gui(session: EngineSession, pid: int) -> None:
         if _pid_alive(pid):
             return
         session.watch_pid = None
-        session._stop_locked()
+    session.request_exit()
 
 
 class EngineSession:
     def __init__(self) -> None:
         self.proc: subprocess.Popen | None = None
         self.watch_pid: int | None = None
+        self.exit_serve = False
+        self.listen_sock: socket.socket | None = None
         self._lock = threading.Lock()
+
+    def request_exit(self) -> None:
+        with self._lock:
+            self.exit_serve = True
+            sock = self.listen_sock
+            self.listen_sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self.stop()
 
     def start(self, config_path: Path) -> str:
         with self._lock:
@@ -394,6 +409,9 @@ def handle_message(session: EngineSession, message: object) -> dict:
     if op == "stop":
         session.stop()
         return {"ok": True}
+    if op == "quit":
+        session.request_exit()
+        return {"ok": True}
     if op == "recover":
         session.recover()
         return {"ok": True}
@@ -426,14 +444,23 @@ def serve() -> int:
         return 0 if ping_helper() else 1
     sock.listen(8)
     sock.settimeout(1.0)
+    session.listen_sock = sock
     drop_leftover_tun(apply=True)
     try:
         while True:
+            with session._lock:
+                if session.exit_serve:
+                    break
             try:
                 conn, addr = sock.accept()
             except socket.timeout:
                 _watch_gui(session)
                 continue
+            except OSError:
+                with session._lock:
+                    if session.exit_serve:
+                        break
+                raise
             if addr[0] != "127.0.0.1":
                 conn.close()
                 _watch_gui(session)
@@ -450,6 +477,62 @@ def serve() -> int:
 def teardown_vpn_session(*, timeout: float = 20.0) -> dict:
     """Stop the engine through the helper and drop leftover TUN routes."""
     return helper_call({"op": "stop"}, timeout=timeout, retry=False)
+
+
+def _helper_pids() -> list[int]:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    script = (
+        "Get-CimInstance Win32_Process | "
+        "Where-Object { $_.CommandLine -and $_.CommandLine -match '--engine-helper' } | "
+        "ForEach-Object { $_.ProcessId }"
+    )
+    completed = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=flags,
+    )
+    pids: list[int] = []
+    for line in (completed.stdout or "").splitlines():
+        text = line.strip()
+        if text.isdigit():
+            pids.append(int(text))
+    return pids
+
+
+def _terminate_pid(pid: int) -> None:
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x0001, False, int(pid))
+    if not handle:
+        return
+    try:
+        kernel32.TerminateProcess(handle, 1)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def stop_helper_process(*, timeout: float = 12.0) -> dict:
+    """Stop the tunnel, then exit the helper process so install files are not held."""
+    reply = helper_call({"op": "quit"}, timeout=timeout, retry=False)
+    if not reply.get("ok"):
+        helper_call({"op": "stop"}, timeout=min(8.0, timeout), retry=False)
+    end_helper_task()
+    me = os.getpid()
+    for pid in _helper_pids():
+        if pid != me:
+            _terminate_pid(pid)
+    wait_for_helper_gone(min(3.0, timeout))
+    return reply
+
+
+def wait_for_helper_gone(timeout: float) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not ping_helper():
+            return True
+        time.sleep(0.2)
+    return not ping_helper()
 
 
 def recover_stale_path(*, timeout: float = 8.0) -> dict:

@@ -30,6 +30,7 @@ from engine_helper import (
     recover_stale_path,
     request_install_helper,
     serve as serve_engine_helper,
+    stop_helper_process,
     teardown_vpn_session,
     try_run_existing_task,
     wait_for_helper,
@@ -595,13 +596,17 @@ class Controller:
         self._quitting = True
         self._request_stop_and_destroy()
 
+    def _shutdown_helper_and_tunnel(self) -> None:
+        teardown_vpn_session(timeout=20.0)
+        stop_helper_process(timeout=12.0)
+
     def _request_stop_and_destroy(self) -> None:
         self._probe_token += 1
         self._run_id += 1
         self.process = None
-        stopper = threading.Thread(target=self._stop_engine, daemon=True)
+        stopper = threading.Thread(target=self._shutdown_helper_and_tunnel, daemon=True)
         stopper.start()
-        stopper.join(20.0)
+        stopper.join(32.0)
         cfg = runtime_config_path()
         if cfg.is_file():
             try:
@@ -1034,8 +1039,16 @@ def main() -> int:
         from updater import main as apply_main
 
         return apply_main(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "--apply-extracted":
+        from updater import main as apply_main
+
+        return apply_main(["--apply-extracted", *sys.argv[2:]])
     if "--engine-helper" in sys.argv:
         return serve_engine_helper()
+    if "--stop-helper" in sys.argv:
+        teardown_vpn_session(timeout=20.0)
+        stop_helper_process(timeout=12.0)
+        return 0
     if "--install-helper" in sys.argv:
         return install_helper_elevated()
     if "--selftest" in sys.argv:
