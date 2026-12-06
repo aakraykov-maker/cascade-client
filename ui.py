@@ -228,6 +228,7 @@ class CascadeUI:
         self.controller = controller
         self.page = "home"
         self._connected = False
+        self._connect_state = "off"
         self._update_checked = False
         root.title(f"{APP_NAME}  {version_text()}")
         root.geometry("420x760")
@@ -404,7 +405,7 @@ class CascadeUI:
         return bool(result["yes"])
 
     def rebuild(self) -> None:
-        connected = bool(getattr(self, "_connected", False))
+        connected = getattr(self, "_connect_state", "off")
         auto = bool(self.autostart_var.get()) if hasattr(self, "autostart_var") else True
         ac = bool(self.autoconnect_var.get()) if hasattr(self, "autoconnect_var") else True
         page = self.page
@@ -630,21 +631,39 @@ class CascadeUI:
             self.nav_home.configure(fg=MUTED)
             self.nav_settings.configure(fg=CYAN)
 
-    def draw_connect(self, connected: bool) -> None:
-        self._connected = connected
+    def draw_connect(self, connected: bool | str) -> None:
+        if isinstance(connected, bool):
+            state = "on" if connected else "off"
+        else:
+            state = connected
+        if state not in {"on", "off", "connecting"}:
+            state = "off"
+        self._connect_state = state
+        self._connected = state == "on"
         c = self.connect_canvas
         c.delete("all")
         cx, cy, r = 98, 98, 62
-        if connected:
+        if state == "on":
             halos = (("#07222e", 92), ("#0a3348", 80), ("#0e4a66", 70))
             ring = CYAN
             fill = "#071820"
             icon = CYAN
+            status = t("status_on")
+            status_fg = CYAN
+        elif state == "connecting":
+            halos = (("#101820", 88), ("#0a3348", 76))
+            ring = CYAN_DIM
+            fill = CARD
+            icon = CYAN_DIM
+            status = t("status_connecting")
+            status_fg = CYAN_DIM
         else:
             halos = (("#101820", 88), ("#15202c", 76))
             ring = "#2a4d66"
             fill = CARD
             icon = BLUE
+            status = t("status_off")
+            status_fg = TEXT
         for color, radius in halos:
             c.create_oval(cx - radius, cy - radius, cx + radius, cy + radius, fill=color, outline="")
         c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=ring, width=3, fill=fill)
@@ -660,8 +679,8 @@ class CascadeUI:
             width=6,
         )
         c.create_line(cx, cy - 36, cx, cy + 2, fill=icon, width=6, capstyle=tk.ROUND)
-        self.status_var.set(t("status_on") if connected else t("status_off"))
-        self.status_label.configure(fg=CYAN if connected else TEXT)
+        self.status_var.set(status)
+        self.status_label.configure(fg=status_fg)
 
     def render_profiles(self, profiles: list[dict], active_id: str) -> None:
         for child in self.list_box.winfo_children():

@@ -16,10 +16,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 from urllib.parse import parse_qs, unquote, urlparse
 
 from i18n import t
@@ -191,7 +194,100 @@ def _tun_inet() -> str:
     return "%d.%d.%d.%d/30" % tuple(raw)
 
 
-def build_singbox_config(profile: VlessProfile, bypass_paths: list[str] | None = None) -> dict:
+TUN_INTERFACE_NAME = "cascade"
+READY_LOG = "sing-box started"
+TUN_READY_LOG = "inbound/tun"
+
+
+def may_steal_default_route(*, path_ready: bool) -> bool:
+    """Default path is taken only after the outbound path is known to exist."""
+    return bool(path_ready)
+
+
+def connect_sequence(*, path_ready: bool) -> tuple[str, ...]:
+    if not path_ready:
+        return ("abort",)
+    return ("start_tun", "wait_started", "mark_connected")
+
+
+def failure_cleanup_sequence() -> tuple[str, ...]:
+    return ("stop_engine", "drop_leftover_tun")
+
+
+def leftover_tun_commands() -> tuple[tuple[str, ...], ...]:
+    name = TUN_INTERFACE_NAME
+    return (
+        ("netsh", "interface", "set", "interface", f"name={name}", "admin=disabled"),
+    )
+
+
+def log_shows_engine_ready(text: str) -> bool:
+    lower = text.lower()
+    if READY_LOG in lower:
+        return True
+    return TUN_READY_LOG in lower and "started" in lower
+
+
+def wait_for_engine_ready(stream: IO[bytes], timeout: float = 20.0) -> None:
+    ready = threading.Event()
+    errors: list[BaseException] = []
+
+    def reader() -> None:
+        buf = ""
+        try:
+            while not ready.is_set():
+                line = stream.readline()
+                if not line:
+                    time.sleep(0.05)
+                    continue
+                piece = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
+                buf += piece
+                if log_shows_engine_ready(buf):
+                    ready.set()
+                    return
+        except BaseException as exc:
+            errors.append(exc)
+            ready.set()
+
+    worker = threading.Thread(target=reader, daemon=True)
+    worker.start()
+    if not ready.wait(timeout):
+        raise RuntimeError("engine did not become ready")
+    if errors:
+        raise RuntimeError("engine log closed") from errors[0]
+
+
+def stop_engine(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+
+
+def drop_leftover_tun(*, apply: bool) -> tuple[tuple[str, ...], ...]:
+    commands = leftover_tun_commands()
+    if not apply:
+        return commands
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    for cmd in commands:
+        subprocess.run(list(cmd), capture_output=True, check=False, creationflags=flags)
+    return commands
+
+
+def build_singbox_config(
+    profile: VlessProfile,
+    bypass_paths: list[str] | None = None,
+    *,
+    steal_default: bool = False,
+) -> dict:
     server_cidr = f"{profile.host}/32"
     rules: list[dict] = [
         {
@@ -207,17 +303,17 @@ def build_singbox_config(profile: VlessProfile, bypass_paths: list[str] | None =
         # These exe names leave through the physical NIC. Everything else stays on proxy.
         rules.append({"process_name": names, "outbound": "direct"})
     return {
-        "log": {"level": "warn", "timestamp": True},
+        "log": {"level": "info", "timestamp": True},
         "dns": {"servers": [{"type": "local", "tag": "local"}]},
         "inbounds": [
             {
                 "type": "tun",
                 "tag": "tun-in",
-                "interface_name": "cascade",
+                "interface_name": TUN_INTERFACE_NAME,
                 "address": [_tun_inet()],
                 "mtu": 1280,
-                "auto_route": True,
-                "strict_route": True,
+                "auto_route": bool(steal_default),
+                "strict_route": False,
                 "dns_mode": "disabled",
             }
         ],
@@ -309,9 +405,11 @@ def write_runtime_config(
     profile: VlessProfile,
     dest: Path,
     bypass_paths: list[str] | None = None,
+    *,
+    steal_default: bool = False,
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    payload = build_singbox_config(profile, bypass_paths)
+    payload = build_singbox_config(profile, bypass_paths, steal_default=steal_default)
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     try:
         os.chmod(dest, 0o600)
@@ -329,3 +427,25 @@ def start_engine(config_path: Path) -> subprocess.Popen:
         stderr=subprocess.PIPE,
         creationflags=flags,
     )
+
+
+def start_engine_when_ready(
+    config_path: Path,
+    *,
+    path_ready: bool,
+    apply_cleanup: bool = True,
+) -> subprocess.Popen:
+    if not may_steal_default_route(path_ready=path_ready):
+        raise RuntimeError("path is not ready")
+    proc = start_engine(config_path)
+    try:
+        if proc.stderr is None:
+            raise RuntimeError("engine has no log")
+        wait_for_engine_ready(proc.stderr)
+        if proc.poll() is not None:
+            raise RuntimeError("engine exited before ready")
+    except Exception:
+        stop_engine(proc)
+        drop_leftover_tun(apply=apply_cleanup)
+        raise
+    return proc

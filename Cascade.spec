@@ -20,6 +20,7 @@ a = Analysis(
         'update',
         'updater',
         'payload_security',
+        'engine_helper',
         'nacl',
         'nacl.signing',
         'nacl.exceptions',

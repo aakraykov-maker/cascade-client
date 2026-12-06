@@ -2,7 +2,7 @@
 
 [Download CascadeSetup.exe](https://github.com/aakraykov-maker/cascade-client/releases/latest/download/CascadeSetup.exe)
 
-Windows desktop app named DarkM cascade-client, version 0.0.2.
+Windows desktop app named DarkM cascade-client, version 0.0.2fix.
 
 `CascadeSetup.exe` is the installer. It fetches the signed zip from this release.
 

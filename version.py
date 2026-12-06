@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-APP_VERSION = "0.0.2"
+APP_VERSION = "0.0.2fix"
 _TOKEN = re.compile(r"(\d+|[A-Za-z]+)")
 
 

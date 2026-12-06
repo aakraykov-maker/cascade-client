@@ -17,8 +17,16 @@ from engine import (
     ensure_engine,
     icon_path,
     parse_profile_text,
-    start_engine,
     write_runtime_config,
+)
+from engine_helper import (
+    helper_call,
+    install_helper_elevated,
+    ping_helper,
+    request_install_helper,
+    serve as serve_engine_helper,
+    try_run_existing_task,
+    wait_for_helper,
 )
 from i18n import t
 from store import (
@@ -153,6 +161,8 @@ class Controller:
         self.connect()
 
     def toggle_connection(self) -> None:
+        if self._busy:
+            return
         if self.process is not None:
             self.disconnect()
             return
@@ -168,12 +178,15 @@ class Controller:
         if skip_live_tun():
             self.ui.info(t("skip_tun", get_language()))
             return
-        if not is_admin():
-            if self.ui.ask_yes(t("tun_admin", get_language())):
-                relaunch_as_admin()
-                self.root.destroy()
-            return
+        if not ping_helper() and not try_run_existing_task():
+            if not self.ui.ask_yes(t("tun_admin", get_language())):
+                return
+            request_install_helper()
+            if not wait_for_helper():
+                self.ui.error(t("tun_admin", get_language()))
+                return
         self._busy = True
+        self.ui.draw_connect("connecting")
         bypass = list(self.settings.get("bypass_exes") or [])
         threading.Thread(target=self._connect_worker, args=(item, bypass), daemon=True).start()
 
@@ -182,49 +195,36 @@ class Controller:
             profile = parse_profile_text(str(item.get("body") or ""))
             ensure_engine()
             cfg = runtime_config_path()
-            write_runtime_config(profile, cfg, bypass)
+            write_runtime_config(profile, cfg, bypass, steal_default=False)
             check_config(cfg)
-            proc = start_engine(cfg)
+            reply = helper_call({"op": "start", "config": str(cfg)})
+            if not reply.get("ok"):
+                raise RuntimeError(str(reply.get("error") or "helper start failed"))
         except Exception as exc:
             self.root.after(0, lambda: self._connect_failed(exc))
             return
-        self.process = proc
-        self.root.after(0, lambda: self.ui.draw_connect(True))
+        self.process = True
+        self.root.after(0, lambda: self.ui.draw_connect("on"))
         self._busy = False
-        threading.Thread(target=self._watch, args=(proc,), daemon=True).start()
 
     def _connect_failed(self, exc: Exception) -> None:
         self._busy = False
         self.process = None
-        self.ui.draw_connect(False)
+        helper_call({"op": "stop"})
+        self.ui.draw_connect("off")
         self.ui.error(str(exc)[:400])
 
-    def _watch(self, proc) -> None:
-        proc.wait()
-        self.root.after(0, self._engine_stopped)
-
-    def _engine_stopped(self) -> None:
-        if self.process is None:
-            return
-        self.process = None
-        self.ui.draw_connect(False)
-
     def disconnect(self) -> None:
-        proc = self.process
         self.process = None
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                proc.kill()
+        if ping_helper():
+            helper_call({"op": "stop"}, timeout=15.0)
         cfg = runtime_config_path()
         if cfg.is_file():
             try:
                 cfg.unlink()
             except OSError:
                 pass
-        self.ui.draw_connect(False)
+        self.ui.draw_connect("off")
 
     def on_close(self) -> None:
         self.disconnect()
@@ -323,6 +323,10 @@ def main() -> int:
         from updater import main as apply_main
 
         return apply_main(sys.argv[2:])
+    if "--engine-helper" in sys.argv:
+        return serve_engine_helper()
+    if "--install-helper" in sys.argv:
+        return install_helper_elevated()
     if "--selftest" in sys.argv:
         return run_selftest()
     enable_taskbar_icon()
