@@ -14,6 +14,10 @@ Do **not** start the tunnel on this PC. The running `dist\Cascade\Cascade.exe` h
 
 Old stop point (crash on connect, admin every launch, Not responding) was this PC on older builds. Do not treat that as the laptop result. The 0.0.2fix4 update button failed because the frozen exe imported nacl and missed `_cffi_backend`. From **0.0.2fix6** the check does not import nacl until a signature verify, and cffi is packed. fix7 includes that.
 
+## Updater
+
+On the user's main PC the installed client stays 0.0.2fix7 and does not update itself to 0.0.2fix8. fix8 was built and copied onto the laptop by hand (`%LOCALAPPDATA%\Programs\Cascade`). The in-app updater did not move this PC from fix7 to fix8. The cause was not investigated.
+
 ## Decisions already made
 
 - Windows per-user app. Not an Amnezia build. Do not start the tunnel on this PC during tests. Amnezia must stay.
