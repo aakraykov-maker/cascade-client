@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -238,7 +239,7 @@ class CascadeUI:
         root.bind("<Map>", lambda _event: disable_always_on_top(root))
         self._build()
         if "--selftest" not in sys.argv:
-            root.after(500, self._check_update_on_startup)
+            root.after(2500, self._check_update_on_startup)
 
     def _build(self) -> None:
         self.header = tk.Frame(self.root, bg=BG)
@@ -323,22 +324,57 @@ class CascadeUI:
     def _check_update_on_startup(self) -> None:
         if self._update_checked:
             return
-        self._update_checked = True
-        try:
-            import update as update_mod
+        self._run_update_check(manual=False)
 
-            offer = update_mod.check_for_update(version.APP_VERSION)
-        except Exception:
-            return
+    def _on_check_updates(self) -> None:
+        self._run_update_check(manual=True)
+
+    def _run_update_check(self, manual: bool) -> None:
+        def work() -> None:
+            offer = None
+            failed = False
+            try:
+                import update as update_mod
+
+                status = update_mod.check_for_update_status(version.APP_VERSION)
+                offer = status.offer
+                failed = bool(status.failed)
+            except Exception:
+                failed = True
+            self.root.after(
+                0,
+                lambda o=offer, f=failed, m=manual: self._finish_update_check(o, f, m),
+            )
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_update_check(self, offer: object, failed: bool, manual: bool) -> None:
         if offer is None:
+            if not manual:
+                self._update_checked = True
+                return
+            if failed:
+                self.info(t("update_check_failed"))
+            else:
+                self.info(t("update_none"))
             return
-        if not self._ask_update_offer(offer):
+        try:
+            accepted = self._ask_update_offer(offer)
+        except tk.TclError:
+            if not manual:
+                self.root.after(800, self._check_update_on_startup)
+            return
+        if not manual:
+            self._update_checked = True
+        if not accepted:
             return
         try:
             import update as update_mod
 
             update_mod.apply_update(offer, self._install_dir())
         except Exception:
+            if manual:
+                self.info(t("update_check_failed"))
             return
 
     def _ask_update_offer(self, offer: object) -> bool:
@@ -352,7 +388,11 @@ class CascadeUI:
         dialog.configure(bg=BG)
         dialog.resizable(False, False)
         dialog.transient(self.root)
-        dialog.grab_set()
+        try:
+            dialog.grab_set()
+        except tk.TclError as exc:
+            dialog.destroy()
+            raise exc
         disable_always_on_top(dialog)
         tk.Label(
             dialog,
@@ -551,6 +591,14 @@ class CascadeUI:
         ).pack(fill="x")
         self.english_var = tk.BooleanVar(value=get_language() == "en")
         Switch(row3, self.english_var, command=self._on_language).pack(side="right")
+
+        tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=16)
+        row4 = tk.Frame(card, bg=CARD)
+        row4.pack(fill="x", padx=16, pady=(8, 16))
+        self.check_updates_btn = self._ghost_button(
+            row4, t("check_updates"), self._on_check_updates
+        )
+        self.check_updates_btn.pack(fill="x")
 
         tk.Label(
             self.settings,

@@ -40,6 +40,12 @@ class UpdateOffer:
     signature_url: str
 
 
+@dataclass
+class UpdateCheckStatus:
+    offer: UpdateOffer | None
+    failed: bool
+
+
 def offer_from_release(payload: object, local_version: str) -> UpdateOffer | None:
     if not isinstance(payload, dict):
         return None
@@ -68,12 +74,16 @@ def offer_from_release(payload: object, local_version: str) -> UpdateOffer | Non
     )
 
 
-def check_for_update(local_version: str) -> UpdateOffer | None:
+def check_for_update_status(local_version: str) -> UpdateCheckStatus:
     try:
         payload = api_json(LATEST_URL)
-        return offer_from_release(payload, local_version)
+        return UpdateCheckStatus(offer_from_release(payload, local_version), failed=False)
     except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError, TypeError, PayloadError):
-        return None
+        return UpdateCheckStatus(None, failed=True)
+
+
+def check_for_update(local_version: str) -> UpdateOffer | None:
+    return check_for_update_status(local_version).offer
 
 
 def _updater_script() -> Path:
@@ -174,8 +184,11 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if args[:1] == ["--check"]:
         local = args[1] if len(args) > 1 else "0.0.2"
-        offer = check_for_update(local)
-        print("none" if offer is None else f"{offer.version} {offer.asset_name}")
+        status = check_for_update_status(local)
+        if status.failed:
+            print("failed")
+            raise SystemExit(1)
+        print("none" if status.offer is None else f"{status.offer.version} {status.offer.asset_name}")
         raise SystemExit(0)
     print("usage: update.py --self-test | --check [local_version]", file=sys.stderr)
     raise SystemExit(2)
