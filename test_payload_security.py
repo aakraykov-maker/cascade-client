@@ -110,6 +110,14 @@ def test_urls() -> None:
         raise SystemExit("fail: http must be refused")
 
 
+def test_check_import_does_not_need_nacl() -> None:
+    src = Path(__file__).resolve().parent.joinpath("payload_security.py").read_text(encoding="utf-8")
+    head = src.split("class PayloadError", 1)[0]
+    expect("from nacl" not in head and "import nacl" not in head, "nacl not imported at module load")
+    spec = Path(__file__).resolve().parent.joinpath("Cascade-laptop.spec").read_text(encoding="utf-8")
+    expect("_cffi_backend" in spec, "frozen collect includes _cffi_backend")
+
+
 def test_dialog_strings() -> None:
     expect(i18n.t("update_body", "ru") == RU_UPDATE, "ru update_body")
     expect(i18n.t("update_body", "en") == EN_UPDATE, "en update_body")
@@ -124,6 +132,7 @@ def main() -> int:
     test_good_and_bad_signature()
     test_zip_slip()
     test_urls()
+    test_check_import_does_not_need_nacl()
     test_dialog_strings()
     print("payload security tests ok")
     return 0

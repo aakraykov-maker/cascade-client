@@ -6,7 +6,7 @@ DEFAULT_LANG = "ru"
 
 STRINGS: dict[str, dict[str, str]] = {
     "ru": {
-        "subtitle": "личный каскад",
+        "subtitle": "VPN подключение",
         "nav_home": "⌂  Главная",
         "nav_settings": "⚙  Настройки",
         "status_off": "Отключено",
@@ -19,18 +19,23 @@ STRINGS: dict[str, dict[str, str]] = {
         "autostart_hint": "Открывать Каскад вместе с Windows",
         "autoconnect": "Автоподключение",
         "autoconnect_hint": "Подключаться к каскаду при запуске программы",
-        "dns_note": "DNS в Windows менять не нужно. Каскад идёт через Tun и смотрит имя сайта сам.",
         "bypass_title": "Напрямую, без каскада",
         "bypass_hint": (
-            "Программы из списка выходят в интернет напрямую, "
-            "через обычное подключение компьютера. "
-            "Весь остальной трафик идёт через каскад."
+            "Только выбранные программы идут в интернет напрямую, "
+            "через обычную сеть компьютера. "
+            "Все остальные программы идут через VPN."
         ),
-        "bypass_empty": "Список пуст — всё идёт через каскад.",
+        "bypass_empty": "Список пуст — все программы идут через VPN.",
         "lan_direct": "Локальная сеть напрямую",
-        "lan_direct_hint": "Адреса 10.x, 172.16–31.x и 192.168 идут мимо каскада.",
+        "lan_direct_hint": (
+            "Адреса 10.0.0.0/8, 172.16.0.0/12 и 192.168.0.0/16 идут напрямую "
+            "для всех программ. Остальные адреса идут через VPN. "
+            "Адрес сервера каскада и подсеть TUN в это правило не входят."
+        ),
         "add_program": "Добавить программу",
         "remove": "Убрать",
+        "delete_config": "Удалить",
+        "delete_wait": "Дождитесь окончания подключения.",
         "add_server": "Добавить сервер",
         "paste_link": "Вставьте ссылку vless://",
         "cancel": "Отмена",
@@ -74,7 +79,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "err_singbox_get": "не удалось получить sing-box.exe",
     },
     "en": {
-        "subtitle": "personal cascade",
+        "subtitle": "VPN connection",
         "nav_home": "⌂  Home",
         "nav_settings": "⚙  Settings",
         "status_off": "Disconnected",
@@ -87,17 +92,22 @@ STRINGS: dict[str, dict[str, str]] = {
         "autostart_hint": "Open Cascade when Windows starts",
         "autoconnect": "Connect on start",
         "autoconnect_hint": "Connect to cascade when the program starts",
-        "dns_note": "You do not need to change Windows DNS. Cascade uses Tun and reads the site name itself.",
-        "bypass_title": "Direct, without cascade",
+        "bypass_title": "Direct, without the VPN",
         "bypass_hint": (
-            "Programs in this list go to the internet through the computer's usual connection. "
-            "All other traffic goes through cascade."
+            "Only the listed programs use the computer's usual network. "
+            "Every other program uses the VPN."
         ),
-        "bypass_empty": "The list is empty — everything goes through cascade.",
+        "bypass_empty": "The list is empty — every program uses the VPN.",
         "lan_direct": "Local network direct",
-        "lan_direct_hint": "Addresses in 10.x, 172.16–31.x, and 192.168 skip the cascade.",
+        "lan_direct_hint": (
+            "Destinations in 10.0.0.0/8, 172.16.0.0/12, and 192.168.0.0/16 go direct "
+            "for every program. Other destinations use the VPN. "
+            "The cascade server host and the TUN subnet are not in this rule."
+        ),
         "add_program": "Add program",
         "remove": "Remove",
+        "delete_config": "Delete",
+        "delete_wait": "Wait until the connection finishes.",
         "add_server": "Add server",
         "paste_link": "Paste the vless:// line",
         "cancel": "Cancel",

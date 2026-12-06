@@ -134,16 +134,27 @@ def test_decide_actions() -> None:
     expect(setup.decide_install_action(True, "0.0.2fix", "0.0.2fix") == "repair", "same")
     expect(setup.decide_install_action(True, "0.0.3", "0.0.2fix") == "abort_newer", "newer")
     expect(setup.strip_release_tag("v0.0.2fix") == "0.0.2fix", "incoming tag")
-    expect(APP_VERSION == "0.0.2fix4", "APP_VERSION")
+    expect(APP_VERSION == "0.0.2fix7", "APP_VERSION")
     expect("stop_cascade_pids" in Path(setup.__file__).read_text(encoding="utf-8"), "stop helper exists")
+    expect("github_only" in Path(setup.__file__).read_text(encoding="utf-8"), "gui install is GitHub-only")
+    expect("start_installed_client" in Path(setup.__file__).read_text(encoding="utf-8"), "can launch after setup")
+    expect(
+        "Открыть клиент, когда установка будет завершена"
+        in Path(setup.__file__).read_text(encoding="utf-8"),
+        "launch checkbox label",
+    )
     src = Path(setup.__file__).read_text(encoding="utf-8")
     expect("CASCADE_SETUP_TEST" in src, "tests skip process stop")
     expect("Amnezia" not in src, "installer must not name Amnezia")
     expect("CascadePanel" not in src, "installer must not name CascadePanel")
+    expect("write_uninstall_registry" in src, "HKCU uninstall key")
+    expect("DisplayName" in src and "UninstallString" in src, "uninstall fields")
+    expect("dest_var" in src and "askdirectory" in src, "folder picker")
+    expect("github_only=True" in src, "gui github_only")
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.2fix4", "APP_VERSION")
+    expect(APP_VERSION == "0.0.2fix7", "APP_VERSION")
     test_decide_actions()
     test_older_002_replaced()
     test_newer_003_left_in_place()

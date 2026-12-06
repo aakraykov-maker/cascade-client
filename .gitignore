@@ -1,6 +1,11 @@
 bin/
 dist/
 build/
+build-laptop/
+build-laptop-fix4/
+build-setup/
+build-setup-fix4/
+release-out/
 Output/
 *.spec
 !Cascade.spec

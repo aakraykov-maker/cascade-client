@@ -17,6 +17,7 @@ from engine import (
     ensure_engine,
     icon_path,
     parse_profile_text,
+    probe_server,
     write_runtime_config,
 )
 from engine_helper import (
@@ -38,6 +39,7 @@ from store import (
     get_language,
     load_settings,
     remove_bypass_exe,
+    remove_profile,
     runtime_config_path,
     save_settings,
 )
@@ -86,7 +88,9 @@ class Controller:
             apply_autostart(bool(self.settings.get("autostart", True)))
         self.refresh_list()
         self.refresh_bypass()
+        self._probe_token = 0
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(500, self._tick_probe)
         if self.settings.get("autoconnect") and active_profile(self.settings):
             root.after(400, self.connect)
 
@@ -95,6 +99,39 @@ class Controller:
 
     def refresh_bypass(self) -> None:
         self.ui.render_bypass(self.settings.get("bypass_exes") or [])
+
+    def _tick_probe(self) -> None:
+        self._probe_token += 1
+        token = self._probe_token
+        if self._busy or self.process is not None:
+            self.root.after(4000, self._tick_probe)
+            return
+        item = active_profile(self.settings)
+        if item is None:
+            self.ui.set_reach_lamp(False)
+            self.root.after(4000, self._tick_probe)
+            return
+        try:
+            profile = parse_profile_text(str(item.get("body") or ""))
+        except Exception:
+            self.ui.set_reach_lamp(False)
+            self.root.after(4000, self._tick_probe)
+            return
+        host, port = profile.host, profile.port
+
+        def work() -> None:
+            ok = probe_server(host, port)
+            self.root.after(0, lambda: self._probe_done(token, ok))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(4000, self._tick_probe)
+
+    def _probe_done(self, token: int, ok: bool) -> None:
+        if token != self._probe_token:
+            return
+        if self._busy or self.process is not None:
+            return
+        self.ui.set_reach_lamp(ok)
 
     def on_autostart(self) -> None:
         enabled = bool(self.ui.autostart_var.get())
@@ -114,6 +151,26 @@ class Controller:
     def select_profile(self, pid: str) -> None:
         self.settings["active_id"] = pid
         save_settings(self.settings)
+        self.refresh_list()
+
+    def delete_profile(self, pid: str) -> None:
+        pid = str(pid or "")
+        if not pid:
+            return
+        if not any(str(item.get("id") or "") == pid for item in (self.settings.get("profiles") or [])):
+            return
+        if self._busy:
+            self.ui.info(t("delete_wait", get_language()))
+            return
+        if self.process is not None and str(self.settings.get("active_id") or "") == pid:
+            self._after_disconnect = lambda: self._delete_profile_now(pid)
+            self.disconnect()
+            return
+        self._delete_profile_now(pid)
+
+    def _delete_profile_now(self, pid: str) -> None:
+        remove_profile(self.settings, pid)
+        self.settings = load_settings()
         self.refresh_list()
 
     def import_link(self) -> None:
@@ -289,6 +346,7 @@ class Controller:
             follow()
 
     def on_close(self) -> None:
+        self._probe_token += 1
         self._run_id += 1
         helper_call({"op": "stop"}, timeout=2.0, retry=False)
         cfg = runtime_config_path()

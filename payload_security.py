@@ -10,9 +10,6 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from nacl.exceptions import BadSignatureError
-from nacl.signing import VerifyKey
-
 GITHUB_OWNER = "aakraykov-maker"
 GITHUB_REPO = "cascade-client"
 PINNED_REPO = f"{GITHUB_OWNER}/{GITHUB_REPO}"
@@ -32,7 +29,7 @@ ALLOWED_HOSTS = frozenset(
     }
 )
 REPO_PATH_HOSTS = frozenset({"api.github.com", "github.com", "codeload.github.com"})
-USER_AGENT = "DarkM-cascade-client/0.0.2fix4"
+USER_AGENT = "DarkM-cascade-client/0.0.2fix7"
 CTX = ssl.create_default_context()
 
 
@@ -40,7 +37,9 @@ class PayloadError(RuntimeError):
     """Refused payload, URL, or signature."""
 
 
-def public_verify_key() -> VerifyKey:
+def public_verify_key():
+    from nacl.signing import VerifyKey
+
     return VerifyKey(bytes.fromhex(UPDATE_PUBLIC_KEY_HEX))
 
 
@@ -66,6 +65,8 @@ def assert_safe_zip(zip_path: Path) -> None:
 
 
 def verify_detached_signature(payload: bytes, signature: bytes) -> None:
+    from nacl.exceptions import BadSignatureError
+
     if len(signature) != 64:
         raise PayloadError("invalid signature")
     try:

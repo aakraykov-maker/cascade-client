@@ -17,6 +17,7 @@ from engine import (
     failure_cleanup_sequence,
     lan_direct_cidrs,
     log_shows_engine_ready,
+    probe_server,
     may_steal_default_route,
     tun_network,
     wait_for_engine_ready,
@@ -41,8 +42,8 @@ def _sample() -> VlessProfile:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.2fix4", "APP_VERSION")
-    expect(version_text() == "ver. 0.0.2fix4", "version_text")
+    expect(APP_VERSION == "0.0.2fix7", "APP_VERSION")
+    expect(version_text() == "ver. 0.0.2fix7", "version_text")
     expect(is_newer("0.0.2fix", "0.0.2"), "0.0.2fix newer than 0.0.2")
     expect(t("update_body", "ru") == "Вам доступно обновление клиента. Хотите обновиться сейчас?", "ru update")
     expect(not may_steal_default_route(path_ready=False), "no steal before path")
@@ -132,8 +133,18 @@ def main() -> int:
         "server still has its own direct rule",
     )
     expect("10.0.0.0/8" in lan_direct_cidrs("example.invalid"), "hostname server still gets LAN cidrs")
+    expect(not probe_server("127.0.0.1", 1, timeout=0.2), "closed port is red")
     ui_src = Path(__file__).with_name("ui.py").read_text(encoding="utf-8")
     expect('t("nav_home")' in ui_src and "show(\"home\")" in ui_src, "settings can return home")
+    expect("dns_note" not in ui_src, "dns sentence removed from ui")
+    expect("add_program_btn" in ui_src, "exe add control")
+    expect("set_reach_lamp" in ui_src, "signal lamp")
+    expect(t("subtitle", "ru") == "VPN подключение", "home subtitle")
+    expect("личный каскад" not in t("subtitle", "ru"), "old subtitle gone")
+    expect("10.0.0.0/8" in t("lan_direct_hint", "ru"), "lan explanation")
+    expect("Все остальные программы идут через VPN" in t("bypass_hint", "ru"), "app bypass explanation")
+    app_src = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
+    expect("probe_server" in app_src and "_tick_probe" in app_src, "idle probe")
     print("connect order tests ok")
     return 0
 

@@ -194,6 +194,8 @@ MUTED = "#7b8aa0"
 CYAN = "#00e5ff"
 CYAN_DIM = "#1494b8"
 BLUE = "#3d8bfd"
+LAMP_OK = "#3ecf8e"
+LAMP_BAD = "#e05c5c"
 OFF = "#2a3440"
 KNOB = "#f4fbff"
 ACCENT_FG = "#061018"
@@ -234,6 +236,7 @@ class CascadeUI:
         self._connect_pulse = 0
         self._connect_anim = 0
         self._update_checked = False
+        self._lamp_ok = False
         root.title(f"{APP_NAME}  {version_text()}")
         root.geometry("420x760")
         root.configure(bg=BG)
@@ -467,11 +470,17 @@ class CascadeUI:
             self.controller.refresh_bypass()
 
     def _build_home(self) -> None:
+        power = tk.Frame(self.home, bg=BG, width=196, height=196)
+        power.pack(pady=(10, 4))
+        power.pack_propagate(False)
         self.connect_canvas = tk.Canvas(
-            self.home, width=196, height=196, bg=BG, highlightthickness=0, cursor="hand2"
+            power, width=196, height=196, bg=BG, highlightthickness=0, cursor="hand2"
         )
-        self.connect_canvas.pack(pady=(10, 4))
+        self.connect_canvas.pack()
         self.connect_canvas.bind("<Button-1>", lambda _e: self.controller.toggle_connection())
+        self.lamp_canvas = tk.Canvas(power, width=16, height=16, bg=BG, highlightthickness=0)
+        self.lamp_canvas.place(relx=1.0, x=-6, y=22, anchor="ne")
+        self.set_reach_lamp(self._lamp_ok)
         self.status_var = tk.StringVar(value=t("status_off"))
         self.status_label = tk.Label(
             self.home,
@@ -512,6 +521,15 @@ class CascadeUI:
         self.list_box = tk.Frame(list_wrap, bg=CARD)
         self.list_box.pack(fill="both", expand=True, padx=8, pady=8)
         self.draw_connect(False)
+
+    def set_reach_lamp(self, ok: bool) -> None:
+        self._lamp_ok = bool(ok)
+        lamp = getattr(self, "lamp_canvas", None)
+        if lamp is None:
+            return
+        lamp.delete("all")
+        color = LAMP_OK if self._lamp_ok else LAMP_BAD
+        lamp.create_oval(2, 2, 14, 14, fill=color, outline=color)
 
     def _ghost_button(self, master, text, command) -> tk.Button:
         return tk.Button(
@@ -609,23 +627,12 @@ class CascadeUI:
 
         tk.Label(
             self.settings,
-            text=t("dns_note"),
-            bg=BG,
-            fg=MUTED,
-            font=("Segoe UI", 9),
-            wraplength=360,
-            justify="left",
-            anchor="w",
-        ).pack(fill="x", pady=(16, 8))
-
-        tk.Label(
-            self.settings,
             text=t("bypass_title"),
             bg=BG,
             fg=TEXT,
             font=("Segoe UI Semibold", 12),
             anchor="w",
-        ).pack(fill="x", pady=(12, 4))
+        ).pack(fill="x", pady=(16, 4))
         tk.Label(
             self.settings,
             text=t("bypass_hint"),
@@ -636,32 +643,18 @@ class CascadeUI:
             justify="left",
             anchor="w",
         ).pack(fill="x")
-
-        lan_row = tk.Frame(self.settings, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
-        lan_row.pack(fill="x", pady=(8, 0))
-        lan_inner = tk.Frame(lan_row, bg=CARD)
-        lan_inner.pack(fill="x", padx=16, pady=12)
-        lan_texts = tk.Frame(lan_inner, bg=CARD)
-        lan_texts.pack(side="left", fill="x", expand=True)
-        tk.Label(
-            lan_texts, text=t("lan_direct"), bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w"
-        ).pack(fill="x")
-        tk.Label(
-            lan_texts,
-            text=t("lan_direct_hint"),
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 9),
-            anchor="w",
-            wraplength=280,
-            justify="left",
-        ).pack(fill="x")
-        self.lan_direct_var = tk.BooleanVar(value=False)
-        Switch(lan_inner, self.lan_direct_var, command=self.controller.on_lan_direct).pack(side="right")
-
+        actions = tk.Frame(self.settings, bg=BG)
+        actions.pack(fill="x", pady=(8, 4))
+        self.add_program_btn = self._ghost_button(
+            actions, t("add_program"), self.controller.add_bypass
+        )
+        self.add_program_btn.pack(side="left", expand=True, fill="x", padx=(0, 6))
+        self._ghost_button(actions, t("remove"), self.controller.remove_bypass).pack(
+            side="left", expand=True, fill="x", padx=(6, 0)
+        )
         self._bypass_paths: list[str] = []
         self.bypass_host = tk.Frame(self.settings, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
-        self.bypass_host.pack(fill="x", pady=(8, 8))
+        self.bypass_host.pack(fill="x", pady=(4, 8))
         self.bypass_empty = tk.Label(
             self.bypass_host,
             text=t("bypass_empty"),
@@ -685,15 +678,29 @@ class CascadeUI:
             font=("Segoe UI", 10),
             exportselection=False,
         )
-        actions = tk.Frame(self.settings, bg=BG)
-        actions.pack(fill="x")
-        self._ghost_button(actions, t("add_program"), self.controller.add_bypass).pack(
-            side="left", expand=True, fill="x", padx=(0, 6)
-        )
-        self._ghost_button(actions, t("remove"), self.controller.remove_bypass).pack(
-            side="left", expand=True, fill="x", padx=(6, 0)
-        )
         self.render_bypass([])
+
+        lan_row = tk.Frame(self.settings, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
+        lan_row.pack(fill="x", pady=(8, 8))
+        lan_inner = tk.Frame(lan_row, bg=CARD)
+        lan_inner.pack(fill="x", padx=16, pady=12)
+        lan_texts = tk.Frame(lan_inner, bg=CARD)
+        lan_texts.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            lan_texts, text=t("lan_direct"), bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w"
+        ).pack(fill="x")
+        tk.Label(
+            lan_texts,
+            text=t("lan_direct_hint"),
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+            anchor="w",
+            wraplength=260,
+            justify="left",
+        ).pack(fill="x")
+        self.lan_direct_var = tk.BooleanVar(value=False)
+        Switch(lan_inner, self.lan_direct_var, command=self.controller.on_lan_direct).pack(side="right")
 
     def show(self, page: str) -> None:
         self.page = page
@@ -821,6 +828,21 @@ class CascadeUI:
                 anchor="w",
             )
             label.pack(side="left", fill="x", expand=True, padx=10, pady=10)
+            delete_btn = tk.Button(
+                row,
+                text=t("delete_config"),
+                command=lambda i=pid: self.controller.delete_profile(i),
+                bg=row["bg"],
+                fg=MUTED,
+                bd=0,
+                font=("Segoe UI", 10),
+                padx=8,
+                pady=6,
+                activebackground=LINE,
+                activeforeground=CYAN,
+                cursor="hand2",
+            )
+            delete_btn.pack(side="right", padx=(0, 8))
             for widget in (row, label, mark):
                 widget.bind("<Button-1>", lambda _e, i=pid: self.controller.select_profile(i))
         active = next((p for p in profiles if p.get("id") == active_id), profiles[0])

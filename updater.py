@@ -39,6 +39,29 @@ def _is_inside(path: Path, root: Path) -> bool:
         return False
 
 
+UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\CascadeClient"
+
+
+def _write_uninstall_registry(install_dir: Path, version: str) -> None:
+    if sys.platform != "win32":
+        return
+    import winreg
+
+    dest = Path(install_dir).resolve()
+    stub = dest / "Uninstall.cmd"
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
+            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "DarkM cascade-client")
+            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, version)
+            winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "DarkM")
+            winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(dest))
+            winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, str(stub))
+            winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
+    except OSError:
+        return
+
+
 def refuse_settings_target(install_dir: Path) -> None:
     settings = settings_dir()
     if not settings.exists():
@@ -157,6 +180,7 @@ def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path
         extract_zip(zip_path, staging)
         copy_files(payload_root(staging), install_dir)
         write_program_version(install_dir, APP_VERSION)
+        _write_uninstall_registry(install_dir, APP_VERSION)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         return 1

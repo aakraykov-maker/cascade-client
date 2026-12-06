@@ -64,6 +64,9 @@ MSG = {
         "already_newer": "Уже установлена более новая версия.",
         "close_running": "Программа запущена. Закрыть её и продолжить установку?",
         "running_cli": "Программа запущена. Закройте её и повторите установку.",
+        "launch_after": "Открыть клиент, когда установка будет завершена",
+        "folder": "Папка установки",
+        "browse": "Обзор…",
     },
     "en": {
         "title": "Install DarkM cascade-client",
@@ -77,6 +80,9 @@ MSG = {
         "already_newer": "A newer version is already installed.",
         "close_running": "The program is running. Close it and continue setup?",
         "running_cli": "The program is running. Close it and run setup again.",
+        "launch_after": "Open the client when setup finishes",
+        "folder": "Install folder",
+        "browse": "Browse…",
     },
 }
 
@@ -395,6 +401,42 @@ def create_user_shortcuts(dest: Path) -> None:
     create_desktop_shortcut(dest)
 
 
+UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\CascadeClient"
+
+
+def write_uninstall_stub(dest: Path) -> None:
+    stub = dest / "Uninstall.cmd"
+    desktop = desktop_shortcut_path()
+    start_dir = start_menu_shortcut_path().parent
+    lines = [
+        "@echo off",
+        r"reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v CascadeClient /f >nul 2>&1",
+        rf"reg delete HKCU\{UNINSTALL_KEY} /f >nul 2>&1",
+        f'del /f /q "{desktop}" >nul 2>&1',
+        f'rmdir /s /q "{start_dir}" >nul 2>&1',
+        "cd /d %TEMP%",
+        f'rmdir /s /q "{dest}" >nul 2>&1',
+    ]
+    stub.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+
+
+def write_uninstall_registry(dest: Path, version: str) -> None:
+    if setup_test_mode() or sys.platform != "win32":
+        return
+    import winreg
+
+    dest = dest.resolve()
+    stub = dest / "Uninstall.cmd"
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
+        winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
+        winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, strip_release_tag(version))
+        winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "DarkM")
+        winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(dest))
+        winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, str(stub))
+        winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
+        winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
+
+
 def _verify_or_delete(zip_path: Path, sig_path: Path) -> None:
     try:
         verify_files(zip_path, sig_path)
@@ -426,12 +468,29 @@ def replace_program_files(dest: Path, unpack, incoming: str, ask_close=None) -> 
         remove_program_dir(dest)
     unpack(dest)
     write_program_version(dest, incoming)
+    write_uninstall_stub(dest)
+    write_uninstall_registry(dest, incoming)
 
 
-def run_install(ask_close=None) -> None:
-    dest = install_dir()
+def start_installed_client(dest: Path | None = None) -> None:
+    target = (dest or install_dir()) / EXE_NAME
+    if not target.is_file():
+        return
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+    )
+    subprocess.Popen(
+        [str(target)],
+        cwd=str(target.parent),
+        close_fds=True,
+        creationflags=flags,
+    )
+
+
+def run_install(ask_close=None, *, github_only: bool = False, dest: Path | None = None) -> None:
+    dest = Path(dest) if dest is not None else install_dir()
     refuse_settings_target(dest)
-    payload = local_payload()
+    payload = None if github_only else local_payload()
     release = None
     if payload is None:
         release = fetch_latest_release()
@@ -498,33 +557,74 @@ def run_gui() -> int:
         padx=20, pady=(16, 4)
     )
     tk.Label(root, text=tr("body"), wraplength=420, justify="left").pack(padx=20)
+    dest_var = tk.StringVar(value=str(default_install_dir()))
+    folder = tk.Frame(root)
+    folder.pack(fill="x", padx=20, pady=(12, 0))
+    tk.Label(folder, text=tr("folder"), anchor="w").pack(fill="x")
+    dest_row = tk.Frame(folder)
+    dest_row.pack(fill="x", pady=(4, 0))
+    tk.Entry(dest_row, textvariable=dest_var, width=42).pack(side="left", fill="x", expand=True)
+
+    def browse() -> None:
+        from tkinter import filedialog
+
+        chosen = filedialog.askdirectory(
+            parent=root,
+            initialdir=dest_var.get() or str(default_install_dir()),
+            mustexist=False,
+        )
+        if chosen:
+            dest_var.set(chosen)
+
+    tk.Button(dest_row, text=tr("browse"), command=browse).pack(side="left", padx=(8, 0))
     status = tk.StringVar(value="")
     tk.Label(root, textvariable=status, wraplength=420, justify="left").pack(
         padx=20, pady=8
     )
+    launch_after = tk.BooleanVar(value=True)
+    tk.Checkbutton(
+        root,
+        text=tr("launch_after"),
+        variable=launch_after,
+        wraplength=400,
+        justify="left",
+        anchor="w",
+    ).pack(fill="x", padx=20, pady=(0, 8))
 
     def go() -> None:
         status.set(tr("working"))
         root.update_idletasks()
+        chosen = Path(dest_var.get().strip() or default_install_dir())
         try:
-            run_install(ask_close=lambda: messagebox.askyesno(APP_NAME, tr("close_running"), parent=root))
-            status.set(tr("done"))
-            messagebox.showinfo(APP_NAME, tr("done"), parent=root)
+            run_install(
+                ask_close=lambda: messagebox.askyesno(APP_NAME, tr("close_running"), parent=root),
+                github_only=True,
+                dest=chosen,
+            )
         except NewerInstalledError as exc:
             text = str(exc)[:240] or tr("already_newer")
             status.set(text)
             messagebox.showerror(APP_NAME, text, parent=root)
+            return
         except InstallAborted as exc:
             text = str(exc)[:240] or tr("running_cli")
             status.set(text)
             messagebox.showerror(APP_NAME, text, parent=root)
+            return
         except PayloadError as exc:
             text = str(exc)[:240] or tr("bad_sig")
             status.set(text)
             messagebox.showerror(APP_NAME, text, parent=root)
+            return
         except Exception as exc:
             status.set(tr("fail", error=str(exc)[:240]))
             messagebox.showerror(APP_NAME, tr("fail", error=str(exc)[:240]), parent=root)
+            return
+        open_client = bool(launch_after.get())
+        dest = chosen
+        root.destroy()
+        if open_client:
+            start_installed_client(dest)
 
     tk.Button(root, text=tr("go"), command=go).pack(pady=(0, 16))
     root.mainloop()

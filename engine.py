@@ -14,6 +14,7 @@ import ipaddress
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -230,6 +231,18 @@ def lan_direct_cidrs(server_host: str) -> list[str]:
             pieces = nxt
         result.extend(str(piece) for piece in pieces)
     return result
+
+
+def probe_server(host: str, port: int, timeout: float = 2.0) -> bool:
+    """TCP reachability only. Does not start TUN or change routes."""
+    target = (str(host or "").strip(), int(port))
+    if not target[0] or target[1] <= 0 or target[1] > 65535:
+        return False
+    try:
+        with socket.create_connection(target, timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 TUN_INTERFACE_NAME = "cascade"

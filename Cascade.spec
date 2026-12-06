@@ -1,14 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
+# Do not run this spec on the live PC: COLLECT name Cascade would replace dist/Cascade.
 
+from PyInstaller.utils.hooks import collect_all
+
+nacl_datas, nacl_binaries, nacl_hidden = collect_all("nacl")
+cffi_datas, cffi_binaries, cffi_hidden = collect_all("cffi")
 
 a = Analysis(
     ['app.py'],
     pathex=[],
-    binaries=[],
+    binaries=nacl_binaries + cffi_binaries,
     datas=[
         ('bin/sing-box.exe', 'bin'),
         ('assets/cascade.ico', 'assets'),
         ('updater.py', '.'),
+        *nacl_datas,
+        *cffi_datas,
     ],
     hiddenimports=[
         'app',
@@ -24,6 +31,10 @@ a = Analysis(
         'nacl',
         'nacl.signing',
         'nacl.exceptions',
+        '_cffi_backend',
+        'cffi',
+        *nacl_hidden,
+        *cffi_hidden,
     ],
     hookspath=[],
     hooksconfig={},
