@@ -13,20 +13,31 @@ from pathlib import Path
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from payload_security import (
-    ASSET_NAME,
-    GITHUB_OWNER,
-    GITHUB_REPO,
-    PayloadError,
-    SIG_NAME,
-    api_json,
-    asset_download_url,
-    download_url,
-    find_named_asset,
-    sibling_sig_path,
-    verify_files,
-    zip_entry_unsafe,
-)
+_IMPORT_ERROR: BaseException | None = None
+try:
+    from payload_security import (
+        ASSET_NAME,
+        GITHUB_OWNER,
+        GITHUB_REPO,
+        PayloadError,
+        SIG_NAME,
+        api_json,
+        asset_download_url,
+        download_url,
+        find_named_asset,
+        sibling_sig_path,
+        verify_files,
+        zip_entry_unsafe,
+    )
+except Exception as exc:  # noqa: BLE001 — must surface a window, not a console flash
+    _IMPORT_ERROR = exc
+    ASSET_NAME = "Cascade-payload.zip"
+    GITHUB_OWNER = "aakraykov-maker"
+    GITHUB_REPO = "cascade-client"
+    SIG_NAME = "Cascade-payload.zip.sig"
+
+    class PayloadError(RuntimeError):
+        """Placeholder if payload_security failed to import."""
 
 APP_NAME = "DarkM cascade-client"
 EXE_NAME = "Cascade.exe"
@@ -40,6 +51,8 @@ MSG = {
         "working": "Установка…",
         "done": "Готово.",
         "fail": "Не удалось установить: {error}",
+        "bad_sig": "Подпись файла не подтвердилась. Установка остановлена.",
+        "import_fail": "Не удалось запустить установщик: {error}",
     },
     "en": {
         "title": "Install DarkM cascade-client",
@@ -48,6 +61,8 @@ MSG = {
         "working": "Installing…",
         "done": "Done.",
         "fail": "Install failed: {error}",
+        "bad_sig": "The file signature could not be verified. Setup stopped.",
+        "import_fail": "Setup could not start: {error}",
     },
 }
 
@@ -202,7 +217,7 @@ def _verify_or_delete(zip_path: Path, sig_path: Path) -> None:
                     path.unlink()
             except OSError:
                 pass
-        raise
+        raise PayloadError(tr("bad_sig")) from None
 
 
 def run_install() -> None:
@@ -230,9 +245,23 @@ def run_install() -> None:
         create_start_menu_shortcut(dest)
 
 
+def _show_fatal(message: str) -> None:
+    import tkinter as tk
+    from tkinter import messagebox
+
+    root = tk.Tk()
+    root.withdraw()
+    messagebox.showerror(APP_NAME, message)
+    root.destroy()
+
+
 def run_gui() -> int:
     import tkinter as tk
     from tkinter import messagebox
+
+    if _IMPORT_ERROR is not None:
+        _show_fatal(tr("import_fail", error=str(_IMPORT_ERROR)[:240]))
+        return 1
 
     root = tk.Tk()
     root.title(tr("title"))
@@ -253,6 +282,10 @@ def run_gui() -> int:
             run_install()
             status.set(tr("done"))
             messagebox.showinfo(APP_NAME, tr("done"), parent=root)
+        except PayloadError as exc:
+            text = str(exc)[:240] or tr("bad_sig")
+            status.set(text)
+            messagebox.showerror(APP_NAME, text, parent=root)
         except Exception as exc:
             status.set(tr("fail", error=str(exc)[:240]))
             messagebox.showerror(APP_NAME, tr("fail", error=str(exc)[:240]), parent=root)
@@ -263,18 +296,19 @@ def run_gui() -> int:
 
 
 def main() -> int:
+    if _IMPORT_ERROR is not None and not (
+        local_payload() is not None or os.environ.get("CASCADE_INSTALL_DIR", "").strip()
+    ):
+        return run_gui()
+    if _IMPORT_ERROR is not None:
+        print(tr("import_fail", error=str(_IMPORT_ERROR)), file=sys.stderr)
+        return 1
     if local_payload() is not None or os.environ.get("CASCADE_INSTALL_DIR", "").strip():
         try:
             run_install()
-        except Exception as exc:
-            print(tr("fail", error=str(exc)), file=sys.stderr)
+        except PayloadError as exc:
+            print(str(exc) or tr("bad_sig"), file=sys.stderr)
             return 1
-        print(tr("done"))
-        print(str(install_dir()))
-        return 0
-    if sys.stdout.isatty() and not os.environ.get("CASCADE_SETUP_GUI"):
-        try:
-            run_install()
         except Exception as exc:
             print(tr("fail", error=str(exc)), file=sys.stderr)
             return 1
