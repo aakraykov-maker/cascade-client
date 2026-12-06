@@ -3,9 +3,36 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 APP_VERSION = "0.0.2fix"
+VERSION_FILENAME = "cascade.version"
 _TOKEN = re.compile(r"(\d+|[A-Za-z]+)")
+
+
+def strip_release_tag(value: str) -> str:
+    text = value.strip()
+    if text[:1] in "vV":
+        return text[1:]
+    return text
+
+
+def program_version_path(install_dir: Path) -> Path:
+    return Path(install_dir) / VERSION_FILENAME
+
+
+def read_program_version(install_dir: Path) -> str | None:
+    path = program_version_path(install_dir)
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8").strip()
+    return text or None
+
+
+def write_program_version(install_dir: Path, version: str) -> None:
+    dest = Path(install_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    program_version_path(dest).write_text(strip_release_tag(version) + "\n", encoding="utf-8")
 
 
 def parse_version(value: str) -> tuple:

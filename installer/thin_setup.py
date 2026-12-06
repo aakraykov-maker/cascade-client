@@ -13,6 +13,14 @@ from pathlib import Path
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from version import (
+    APP_VERSION,
+    compare,
+    read_program_version,
+    strip_release_tag,
+    write_program_version,
+)
+
 _IMPORT_ERROR: BaseException | None = None
 try:
     from payload_security import (
@@ -53,6 +61,9 @@ MSG = {
         "fail": "Не удалось установить: {error}",
         "bad_sig": "Подпись файла не подтвердилась. Установка остановлена.",
         "import_fail": "Не удалось запустить установщик: {error}",
+        "already_newer": "Уже установлена более новая версия.",
+        "close_running": "Программа запущена. Закрыть её и продолжить установку?",
+        "running_cli": "Программа запущена. Закройте её и повторите установку.",
     },
     "en": {
         "title": "Install DarkM cascade-client",
@@ -63,6 +74,9 @@ MSG = {
         "fail": "Install failed: {error}",
         "bad_sig": "The file signature could not be verified. Setup stopped.",
         "import_fail": "Setup could not start: {error}",
+        "already_newer": "A newer version is already installed.",
+        "close_running": "The program is running. Close it and continue setup?",
+        "running_cli": "The program is running. Close it and run setup again.",
     },
 }
 
@@ -96,6 +110,166 @@ def local_payload() -> Path | None:
     if override:
         return Path(override)
     return None
+
+
+class NewerInstalledError(RuntimeError):
+    """Installed program is newer than the payload being installed."""
+
+
+class InstallAborted(RuntimeError):
+    """Setup stopped without changing the program directory."""
+
+
+def setup_test_mode() -> bool:
+    return os.environ.get("CASCADE_SETUP_TEST", "").strip().lower() in {"1", "true", "yes"}
+
+
+def settings_dir() -> Path:
+    root = Path(os.environ.get("LOCALAPPDATA") or str(Path.home()))
+    return root / "CascadeClient"
+
+
+def _is_inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def incoming_setup_version(release: dict | None = None) -> str:
+    env = os.environ.get("CASCADE_SETUP_VERSION", "").strip()
+    if env:
+        return strip_release_tag(env)
+    if release is not None:
+        tag = str(release.get("tag_name") or "").strip()
+        if tag:
+            return strip_release_tag(tag)
+    return APP_VERSION
+
+
+def decide_install_action(exe_exists: bool, installed_version: str | None, incoming: str) -> str:
+    if not exe_exists:
+        return "fresh"
+    if installed_version is None:
+        return "replace"
+    order = compare(incoming, installed_version)
+    if order > 0:
+        return "replace"
+    if order == 0:
+        return "repair"
+    return "abort_newer"
+
+
+def refuse_settings_target(dest: Path) -> None:
+    settings = settings_dir().resolve()
+    target = dest.resolve()
+    if target == settings or _is_inside(target, settings):
+        raise RuntimeError("refusing to change the settings directory")
+
+
+def remove_program_dir(dest: Path) -> None:
+    refuse_settings_target(dest)
+    target = dest.resolve()
+    if target == target.anchor or len(target.parts) < 2:
+        raise RuntimeError("refusing to remove a root path")
+    if target.name.lower() == "cascadeclient":
+        raise RuntimeError("refusing to remove the settings directory")
+    if dest.exists():
+        shutil.rmtree(dest)
+
+
+def list_cascade_exe_pids(install_dir: Path) -> list[int]:
+    if sys.platform != "win32":
+        return []
+    exe = (install_dir / EXE_NAME).resolve()
+    if not exe.is_file():
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snapshot == INVALID_HANDLE_VALUE:
+        return []
+    pids: list[int] = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            return []
+        while True:
+            name = entry.szExeFile
+            if name.lower() == EXE_NAME.lower():
+                handle = kernel32.OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION, False, entry.th32ProcessID
+                )
+                if handle:
+                    try:
+                        buf = ctypes.create_unicode_buffer(32768)
+                        size = wintypes.DWORD(len(buf))
+                        ok = kernel32.QueryFullProcessImageNameW(
+                            handle, 0, buf, ctypes.byref(size)
+                        )
+                        if ok:
+                            image = Path(buf.value).resolve()
+                            if image == exe:
+                                pids.append(int(entry.th32ProcessID))
+                    finally:
+                        kernel32.CloseHandle(handle)
+            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                break
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return pids
+
+
+def stop_cascade_pids(pids: list[int]) -> None:
+    if not pids or sys.platform != "win32":
+        return
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    PROCESS_TERMINATE = 0x0001
+    for pid in pids:
+        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+        if not handle:
+            continue
+        try:
+            kernel32.TerminateProcess(handle, 1)
+        finally:
+            kernel32.CloseHandle(handle)
+
+
+def ensure_program_not_running(dest: Path, ask_close=None) -> None:
+    if setup_test_mode():
+        return
+    pids = list_cascade_exe_pids(dest)
+    if not pids:
+        return
+    if ask_close is None:
+        raise InstallAborted(tr("running_cli"))
+    if not ask_close():
+        raise InstallAborted(tr("running_cli"))
+    stop_cascade_pids(pids)
 
 
 def shortcuts_enabled() -> bool:
@@ -234,23 +408,63 @@ def _verify_or_delete(zip_path: Path, sig_path: Path) -> None:
         raise PayloadError(tr("bad_sig")) from None
 
 
-def run_install() -> None:
+def planned_install_action(dest: Path, incoming: str) -> str:
+    refuse_settings_target(dest)
+    exe_exists = (dest / EXE_NAME).is_file()
+    installed = read_program_version(dest)
+    action = decide_install_action(exe_exists, installed, incoming)
+    if action == "abort_newer":
+        raise NewerInstalledError(tr("already_newer"))
+    return action
+
+
+def replace_program_files(dest: Path, unpack, incoming: str, ask_close=None) -> None:
+    refuse_settings_target(dest)
+    action = planned_install_action(dest, incoming)
+    ensure_program_not_running(dest, ask_close=ask_close)
+    if action in {"replace", "repair"}:
+        remove_program_dir(dest)
+    unpack(dest)
+    write_program_version(dest, incoming)
+
+
+def run_install(ask_close=None) -> None:
     dest = install_dir()
+    refuse_settings_target(dest)
     payload = local_payload()
+    release = None
+    if payload is None:
+        release = fetch_latest_release()
+    incoming = incoming_setup_version(release)
+    planned_install_action(dest, incoming)
     if payload is not None:
         if not payload.is_file():
             raise RuntimeError(f"missing payload: {payload}")
         sig_path = sibling_sig_path(payload)
         _verify_or_delete(payload, sig_path)
-        unpack_zip(payload, dest)
+
+        def unpack(target: Path) -> None:
+            unpack_zip(payload, target)
+
+        replace_program_files(dest, unpack, incoming, ask_close=ask_close)
     else:
         tmp = Path(tempfile.mkdtemp(prefix="cascade-setup-dl-"))
         zip_path = tmp / ASSET_NAME
         sig_path = tmp / SIG_NAME
         try:
-            download_payload_zip(zip_path, sig_path)
+            zip_asset = find_named_asset(release, ASSET_NAME)
+            sig_asset = find_named_asset(release, SIG_NAME)
+            if zip_asset is None or sig_asset is None:
+                raise RuntimeError(f"latest release has no {ASSET_NAME} and {SIG_NAME}")
+            zip_path.parent.mkdir(parents=True, exist_ok=True)
+            zip_path.write_bytes(download_url(asset_download_url(zip_asset)))
+            sig_path.write_bytes(download_url(asset_download_url(sig_asset)))
             _verify_or_delete(zip_path, sig_path)
-            unpack_zip(zip_path, dest)
+
+            def unpack(target: Path, z=zip_path) -> None:
+                unpack_zip(z, target)
+
+            replace_program_files(dest, unpack, incoming, ask_close=ask_close)
         except Exception:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
@@ -293,9 +507,17 @@ def run_gui() -> int:
         status.set(tr("working"))
         root.update_idletasks()
         try:
-            run_install()
+            run_install(ask_close=lambda: messagebox.askyesno(APP_NAME, tr("close_running"), parent=root))
             status.set(tr("done"))
             messagebox.showinfo(APP_NAME, tr("done"), parent=root)
+        except NewerInstalledError as exc:
+            text = str(exc)[:240] or tr("already_newer")
+            status.set(text)
+            messagebox.showerror(APP_NAME, text, parent=root)
+        except InstallAborted as exc:
+            text = str(exc)[:240] or tr("running_cli")
+            status.set(text)
+            messagebox.showerror(APP_NAME, text, parent=root)
         except PayloadError as exc:
             text = str(exc)[:240] or tr("bad_sig")
             status.set(text)
@@ -320,6 +542,12 @@ def main() -> int:
     if local_payload() is not None or os.environ.get("CASCADE_INSTALL_DIR", "").strip():
         try:
             run_install()
+        except NewerInstalledError as exc:
+            print(str(exc) or tr("already_newer"), file=sys.stderr)
+            return 1
+        except InstallAborted as exc:
+            print(str(exc) or tr("running_cli"), file=sys.stderr)
+            return 1
         except PayloadError as exc:
             print(str(exc) or tr("bad_sig"), file=sys.stderr)
             return 1

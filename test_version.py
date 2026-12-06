@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
-from version import APP_VERSION, compare, is_newer, parse_version
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from version import (
+    APP_VERSION,
+    compare,
+    is_newer,
+    parse_version,
+    read_program_version,
+    strip_release_tag,
+    write_program_version,
+)
 
 
 def expect(cond: bool, msg: str) -> None:
@@ -28,6 +39,13 @@ def main() -> int:
     expect(is_newer("0.0.2fix", "0.0.2"), "suffix newer remote")
     expect(is_newer("0.0.3", "0.0.2fix2"), "0.0.3 newer remote")
     expect(compare("0.0.2FIX", "0.0.2fix") == 0, "casefold letters")
+    expect(strip_release_tag("v0.0.2fix") == "0.0.2fix", "strip one v")
+    expect(strip_release_tag("0.0.2fix") == "0.0.2fix", "already stripped")
+    with TemporaryDirectory() as raw:
+        dest = Path(raw)
+        expect(read_program_version(dest) is None, "missing version file")
+        write_program_version(dest, "v0.0.2fix")
+        expect(read_program_version(dest) == "0.0.2fix", "wrote stripped tag")
     print("version tests ok")
     return 0
 

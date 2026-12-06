@@ -21,6 +21,7 @@ from payload_security import (
     verify_files,
     zip_entry_unsafe,
 )
+from version import APP_VERSION, write_program_version
 
 WAIT_TIMEOUT_SEC = 60.0
 
@@ -155,6 +156,7 @@ def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path
         assert_safe_zip(zip_path)
         extract_zip(zip_path, staging)
         copy_files(payload_root(staging), install_dir)
+        write_program_version(install_dir, APP_VERSION)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         return 1
