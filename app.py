@@ -6,6 +6,7 @@ import ctypes
 import os
 import sys
 import threading
+from ctypes import wintypes
 from pathlib import Path
 
 import tkinter as tk
@@ -22,6 +23,7 @@ from engine import (
 )
 from engine_helper import (
     helper_call,
+    helper_task_exists,
     install_helper_elevated,
     ping_helper,
     request_install_helper,
@@ -31,6 +33,7 @@ from engine_helper import (
 )
 from i18n import t
 from store import (
+    APP_NAME,
     active_profile,
     add_bypass_exe,
     add_profile,
@@ -44,6 +47,44 @@ from store import (
     save_settings,
 )
 from ui import CascadeUI, paste_into_text
+
+_NIM_ADD = 0
+_NIM_DELETE = 2
+_NIF_MESSAGE = 1
+_NIF_ICON = 2
+_NIF_TIP = 4
+_WM_TRAY = 0x8001
+_WM_LBUTTONUP = 0x0202
+_WM_LBUTTONDBLCLK = 0x0203
+_WM_RBUTTONUP = 0x0205
+_IMAGE_ICON = 1
+_LR_LOADFROMFILE = 0x0010
+_LR_DEFAULTSIZE = 0x0040
+_GWL_WNDPROC = -4
+_LRESULT = ctypes.c_ssize_t
+_WNDPROC = ctypes.WINFUNCTYPE(
+    _LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+)
+
+
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", ctypes.c_ubyte * 16),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
 
 
 class ConnectCancelled(Exception):
@@ -89,16 +130,36 @@ class Controller:
         self.refresh_list()
         self.refresh_bypass()
         self._probe_token = 0
+        self._tray_added = False
+        self._tray_hooked = False
+        self._tray_hicon = None
+        self._old_wndproc = None
+        self._wndproc_ref = None
+        self._in_tray = False
+        if hasattr(self.ui, "minimize_on_close_var"):
+            self.ui.minimize_on_close_var.set(bool(self.settings.get("minimize_on_close", False)))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(500, self._tick_probe)
         if self.settings.get("autoconnect") and active_profile(self.settings):
             root.after(400, self.connect)
 
+    def on_minimize_on_close(self) -> None:
+        self.settings["minimize_on_close"] = bool(self.ui.minimize_on_close_var.get())
+        save_settings(self.settings)
+
     def refresh_list(self) -> None:
         self.ui.render_profiles(self.settings.get("profiles") or [], self.settings.get("active_id") or "")
 
     def refresh_bypass(self) -> None:
-        self.ui.render_bypass(self.settings.get("bypass_exes") or [])
+        paths: list[str] = []
+        for item in self.settings.get("bypass_exes") or []:
+            if isinstance(item, dict):
+                path = str(item.get("path") or "").strip()
+            else:
+                path = str(item or "").strip()
+            if path:
+                paths.append(path)
+        self.ui.render_bypass(paths)
 
     def _tick_probe(self) -> None:
         self._probe_token += 1
@@ -108,13 +169,13 @@ class Controller:
             return
         item = active_profile(self.settings)
         if item is None:
-            self.ui.set_reach_lamp(False)
+            self.ui.set_reach_lamp(False, connecting=False)
             self.root.after(4000, self._tick_probe)
             return
         try:
             profile = parse_profile_text(str(item.get("body") or ""))
         except Exception:
-            self.ui.set_reach_lamp(False)
+            self.ui.set_reach_lamp(False, connecting=False)
             self.root.after(4000, self._tick_probe)
             return
         host, port = profile.host, profile.port
@@ -131,7 +192,7 @@ class Controller:
             return
         if self._busy or self.process is not None:
             return
-        self.ui.set_reach_lamp(ok)
+        self.ui.set_reach_lamp(ok, connecting=False)
 
     def on_autostart(self) -> None:
         enabled = bool(self.ui.autostart_var.get())
@@ -235,17 +296,31 @@ class Controller:
         done.wait()
         return box[0] if box else None
 
+    def _scheduled_task_present(self) -> bool:
+        return helper_task_exists()
+
+    def _watch_gui(self) -> None:
+        helper_call({"op": "watch", "pid": os.getpid()}, timeout=3.0, retry=False)
+
     def _ensure_helper(self) -> None:
         if ping_helper():
+            self._watch_gui()
             return
         if try_run_existing_task():
+            self._watch_gui()
             return
+        if self._scheduled_task_present():
+            raise RuntimeError(t("tun_helper_failed", get_language()))
         accepted = self._ask_on_main(lambda: self.ui.ask_yes(t("tun_admin", get_language())))
         if not accepted:
             raise ConnectCancelled()
         request_install_helper()
         if not wait_for_helper():
             raise RuntimeError(t("tun_helper_failed", get_language()))
+        self._watch_gui()
+
+    def _lamp_busy(self) -> None:
+        self.ui.set_reach_lamp(False, connecting=True)
 
     def connect(self) -> None:
         if self._busy or self.process is not None:
@@ -261,6 +336,7 @@ class Controller:
         self._run_id += 1
         run_id = self._run_id
         self.ui.draw_connect("connecting")
+        self._lamp_busy()
         bypass = list(self.settings.get("bypass_exes") or [])
         lan_direct = bool(self.settings.get("lan_direct", False))
         threading.Thread(
@@ -269,33 +345,109 @@ class Controller:
             daemon=True,
         ).start()
 
+    def _reply_state(self, reply: dict) -> str:
+        if reply.get("ok"):
+            return "ready"
+        state = str(reply.get("state") or "")
+        if state in {"starting", "dead", "unreachable"}:
+            return state
+        return "dead"
+
+    def _notify_retry(self) -> None:
+        self.root.after(0, self.ui.show_retry_notice)
+
+    def _start_engine(self, cfg: Path) -> dict:
+        return helper_call({"op": "start", "config": str(cfg)})
+
+    def _wait_engine(self) -> dict:
+        return helper_call({"op": "wait"}, timeout=45.0)
+
+    def _stop_engine(self) -> None:
+        helper_call({"op": "stop"}, timeout=8.0, retry=False)
+
+    def _fresh_start(self, cfg: Path, run_id: int) -> dict:
+        self._stop_engine()
+        if run_id != self._run_id:
+            return {"ok": False, "error": "cancelled"}
+        reply = self._start_engine(cfg)
+        state = self._reply_state(reply)
+        if state == "ready":
+            self._watch_gui()
+            return reply
+        if state == "starting":
+            self._notify_retry()
+            waited = self._wait_engine()
+            if self._reply_state(waited) == "ready":
+                self._watch_gui()
+                return waited
+            self._stop_engine()
+            return waited
+        self._stop_engine()
+        return reply
+
+    def _connect_start(self, cfg: Path, run_id: int) -> dict:
+        reply = self._start_engine(cfg)
+        state = self._reply_state(reply)
+        if state == "ready":
+            self._watch_gui()
+            return reply
+        if state == "unreachable":
+            self._stop_engine()
+            return reply
+        if state == "starting":
+            self._notify_retry()
+            waited = self._wait_engine()
+            if self._reply_state(waited) == "ready":
+                self._watch_gui()
+                return waited
+            return self._fresh_start(cfg, run_id)
+        return self._fresh_start(cfg, run_id)
+
     def _connect_worker(
         self, item: dict, bypass: list[str], lan_direct: bool, run_id: int
     ) -> None:
+        engine_err: list[BaseException] = []
+
+        def pull_engine() -> None:
+            try:
+                ensure_engine()
+            except Exception as exc:
+                engine_err.append(exc)
+
+        engine_thread = threading.Thread(target=pull_engine, daemon=True)
+        engine_thread.start()
         try:
             self._ensure_helper()
+            engine_thread.join()
+            if engine_err:
+                raise engine_err[0]
             if run_id != self._run_id:
+                self._stop_engine()
                 return
             profile = parse_profile_text(str(item.get("body") or ""))
-            ensure_engine()
             cfg = runtime_config_path()
             write_runtime_config(
                 profile, cfg, bypass, steal_default=False, lan_direct=lan_direct
             )
             check_config(cfg)
-            reply = helper_call({"op": "start", "config": str(cfg)})
-            if not reply.get("ok"):
+            reply = self._connect_start(cfg, run_id)
+            if run_id != self._run_id:
+                self._stop_engine()
+                return
+            if self._reply_state(reply) != "ready":
                 raise RuntimeError(str(reply.get("error") or "helper start failed"))
         except ConnectCancelled:
-            helper_call({"op": "stop"}, timeout=8.0, retry=False)
+            engine_thread.join()
+            self._stop_engine()
             self.root.after(0, lambda rid=run_id: self._connect_failed(None, rid))
             return
         except Exception as exc:
-            helper_call({"op": "stop"}, timeout=8.0, retry=False)
+            engine_thread.join()
+            self._stop_engine()
             self.root.after(0, lambda e=exc, rid=run_id: self._connect_failed(e, rid))
             return
         if run_id != self._run_id:
-            helper_call({"op": "stop"}, timeout=8.0, retry=False)
+            self._stop_engine()
             return
         self.root.after(0, lambda rid=run_id: self._connect_ok(rid))
 
@@ -305,6 +457,7 @@ class Controller:
         self.process = True
         self._busy = False
         self.ui.draw_connect("on")
+        self.ui.set_reach_lamp(True, connecting=False)
 
     def _connect_failed(self, exc: Exception | None, run_id: int) -> None:
         if run_id != self._run_id:
@@ -312,6 +465,7 @@ class Controller:
         self._busy = False
         self.process = None
         self.ui.draw_connect("off")
+        self.ui.set_reach_lamp(False, connecting=False)
         if exc is not None:
             self.ui.error(str(exc)[:400])
 
@@ -340,22 +494,190 @@ class Controller:
         self.process = None
         self._busy = False
         self.ui.draw_connect("off")
+        self.ui.set_reach_lamp(False, connecting=False)
         follow = self._after_disconnect
         self._after_disconnect = None
         if follow is not None:
             follow()
 
+    def _tunnel_up(self) -> bool:
+        return self.process is not None
+
     def on_close(self) -> None:
+        if bool(self.settings.get("minimize_on_close", False)):
+            self._go_to_tray()
+            return
+        choice = self.ui.ask_close_choice()
+        if choice == "cancel":
+            return
+        if choice == "tray":
+            self._go_to_tray()
+            return
+        if choice == "quit":
+            self._quit_app()
+
+    def _quit_app(self) -> None:
+        if self._tunnel_up():
+            if not self.ui.confirm_vpn_off():
+                return
+        self._request_stop_and_destroy()
+
+    def _request_stop_and_destroy(self) -> None:
         self._probe_token += 1
         self._run_id += 1
-        helper_call({"op": "stop"}, timeout=2.0, retry=False)
+        self.process = None
+        threading.Thread(target=self._stop_engine, daemon=True).start()
         cfg = runtime_config_path()
         if cfg.is_file():
             try:
                 cfg.unlink()
             except OSError:
                 pass
+        self._remove_tray()
+        self._restore_wndproc()
         self.root.destroy()
+
+    def _go_to_tray(self) -> None:
+        if not self._add_tray():
+            return
+        self._in_tray = True
+        self.root.withdraw()
+
+    def _show_from_tray(self) -> None:
+        self._in_tray = False
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+        self._remove_tray()
+
+    def _tray_menu(self) -> None:
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label=t("nav_home", get_language()), command=self._show_from_tray)
+        menu.add_command(label=t("close_quit", get_language()), command=self._quit_app)
+        try:
+            x = int(self.root.winfo_pointerx())
+            y = int(self.root.winfo_pointery())
+        except tk.TclError:
+            x, y = 0, 0
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _toplevel_hwnd(self) -> int:
+        self.root.update_idletasks()
+        frame = self.root.wm_frame()
+        if frame:
+            return int(frame, 16)
+        return int(self.root.winfo_id())
+
+    def _set_window_long_ptr(self, hwnd: int, index: int, value: int) -> int:
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            fn = ctypes.windll.user32.SetWindowLongPtrW
+        else:
+            fn = ctypes.windll.user32.SetWindowLongW
+        fn.restype = ctypes.c_void_p
+        fn.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        return int(fn(hwnd, index, value) or 0)
+
+    def _hook_tray_wndproc(self, hwnd: int) -> bool:
+        if self._tray_hooked:
+            return True
+
+        def wndproc(h, msg, wparam, lparam):
+            if msg == _WM_TRAY:
+                notify = int(lparam) & 0xFFFF
+                if notify in {_WM_LBUTTONUP, _WM_LBUTTONDBLCLK}:
+                    self.root.after(0, self._show_from_tray)
+                elif notify == _WM_RBUTTONUP:
+                    self.root.after(0, self._tray_menu)
+            call = ctypes.windll.user32.CallWindowProcW
+            call.restype = _LRESULT
+            call.argtypes = [
+                ctypes.c_void_p,
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            ]
+            return call(self._old_wndproc, h, msg, wparam, lparam)
+
+        self._wndproc_ref = _WNDPROC(wndproc)
+        previous = self._set_window_long_ptr(hwnd, _GWL_WNDPROC, ctypes.cast(self._wndproc_ref, ctypes.c_void_p).value)
+        if not previous:
+            self._wndproc_ref = None
+            return False
+        self._old_wndproc = previous
+        self._tray_hooked = True
+        return True
+
+    def _restore_wndproc(self) -> None:
+        if not self._tray_hooked or not self._old_wndproc:
+            return
+        try:
+            hwnd = self._toplevel_hwnd()
+            self._set_window_long_ptr(hwnd, _GWL_WNDPROC, self._old_wndproc)
+        except (tk.TclError, OSError, ValueError):
+            pass
+        self._tray_hooked = False
+        self._old_wndproc = None
+        self._wndproc_ref = None
+
+    def _load_tray_icon(self) -> int:
+        if self._tray_hicon:
+            return int(self._tray_hicon)
+        path = icon_path()
+        handle = 0
+        if path is not None:
+            handle = int(
+                ctypes.windll.user32.LoadImageW(
+                    None, str(path), _IMAGE_ICON, 0, 0, _LR_LOADFROMFILE | _LR_DEFAULTSIZE
+                )
+                or 0
+            )
+        if not handle:
+            handle = int(ctypes.windll.shell32.ExtractIconW(None, sys.executable, 0) or 0)
+        self._tray_hicon = handle
+        return handle
+
+    def _notify_icon(self, action: int) -> bool:
+        hwnd = self._toplevel_hwnd()
+        if action == _NIM_ADD and not self._hook_tray_wndproc(hwnd):
+            return False
+        data = _NOTIFYICONDATAW()
+        data.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+        data.hWnd = hwnd
+        data.uID = 1
+        data.uFlags = _NIF_MESSAGE | _NIF_ICON | _NIF_TIP
+        data.uCallbackMessage = _WM_TRAY
+        data.hIcon = self._load_tray_icon()
+        tip = APP_NAME
+        data.szTip = tip[:127]
+        ok = bool(ctypes.windll.shell32.Shell_NotifyIconW(action, ctypes.byref(data)))
+        return ok
+
+    def _add_tray(self) -> bool:
+        if self._tray_added:
+            return True
+        if not self._notify_icon(_NIM_ADD):
+            return False
+        self._tray_added = True
+        return True
+
+    def _remove_tray(self) -> None:
+        if not self._tray_added:
+            return
+        try:
+            self._notify_icon(_NIM_DELETE)
+        except (tk.TclError, OSError):
+            pass
+        self._tray_added = False
+        if self._tray_hicon:
+            try:
+                ctypes.windll.user32.DestroyIcon(self._tray_hicon)
+            except OSError:
+                pass
+            self._tray_hicon = None
 
 
 def run_selftest() -> int:

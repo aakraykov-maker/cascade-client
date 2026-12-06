@@ -39,6 +39,7 @@ def default_settings() -> dict:
         "bypass_exes": [],
         "language": "ru",
         "lan_direct": False,
+        "minimize_on_close": False,
     }
 
 
@@ -64,6 +65,7 @@ def load_settings() -> dict:
     data["bypass_exes"] = _clean_bypass(loaded.get("bypass_exes"))
     data["language"] = _parse_language(loaded.get("language"))
     data["lan_direct"] = bool(loaded.get("lan_direct", False))
+    data["minimize_on_close"] = bool(loaded.get("minimize_on_close", False))
     for key, value in loaded.items():
         if key not in data:
             data[key] = value
@@ -95,20 +97,32 @@ def set_language(code: str) -> None:
     save_settings(data)
 
 
-def _clean_bypass(raw: object) -> list[str]:
+def _bypass_path_of(item: object) -> str:
+    if isinstance(item, dict):
+        return str(item.get("path") or "").strip()
+    if isinstance(item, str):
+        return item.strip()
+    return ""
+
+
+def _clean_bypass(raw: object) -> list[dict]:
+    """Normalize bypass_exes. Legacy strings and dicts load; children is always false."""
     if not isinstance(raw, list):
         return []
-    cleaned: list[str] = []
+    cleaned: list[dict] = []
     seen: set[str] = set()
     for item in raw:
-        if not isinstance(item, str):
+        if isinstance(item, dict):
+            path = _bypass_path_of(item)
+        elif isinstance(item, str):
+            path = item.strip()
+        else:
             continue
-        path = item.strip()
         key = Path(path).name.casefold()
         if not key.endswith(".exe") or key in {".exe"} or key in seen:
             continue
         seen.add(key)
-        cleaned.append(path)
+        cleaned.append({"path": path, "children": False})
     return cleaned
 
 
@@ -124,6 +138,8 @@ def save_settings(data: dict) -> None:
             pass
     merged.update(data)
     merged["language"] = _parse_language(merged.get("language"))
+    if "bypass_exes" in merged:
+        merged["bypass_exes"] = _clean_bypass(merged.get("bypass_exes"))
     path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
         os.chmod(path, 0o600)
@@ -179,10 +195,20 @@ def add_bypass_exe(data: dict, path: str) -> None:
     lang = get_language()
     if not name.lower().endswith(".exe") or name.lower() == ".exe":
         raise ValueError(t("need_exe", lang))
-    items = [str(item) for item in data.get("bypass_exes") or []]
-    if any(Path(item).name.lower() == name.lower() for item in items):
+    items = _clean_bypass(data.get("bypass_exes"))
+    if any(Path(item["path"]).name.lower() == name.lower() for item in items):
         raise ValueError(t("exe_exists", lang))
-    items.append(chosen)
+    items.append({"path": chosen, "children": False})
+    data["bypass_exes"] = items
+    save_settings(data)
+
+
+def set_bypass_children(data: dict, path: str, children: bool) -> None:
+    name = Path(str(path)).name.lower()
+    items = _clean_bypass(data.get("bypass_exes"))
+    for item in items:
+        if Path(item["path"]).name.lower() == name:
+            item["children"] = False
     data["bypass_exes"] = items
     save_settings(data)
 
@@ -191,8 +217,8 @@ def remove_bypass_exe(data: dict, path: str) -> None:
     name = Path(str(path)).name.lower()
     data["bypass_exes"] = [
         item
-        for item in data.get("bypass_exes") or []
-        if Path(str(item)).name.lower() != name
+        for item in _clean_bypass(data.get("bypass_exes"))
+        if Path(item["path"]).name.lower() != name
     ]
     save_settings(data)
 

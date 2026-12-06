@@ -42,8 +42,8 @@ def _sample() -> VlessProfile:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.2fix7", "APP_VERSION")
-    expect(version_text() == "ver. 0.0.2fix7", "version_text")
+    expect(APP_VERSION == "0.0.2fix8", "APP_VERSION")
+    expect(version_text() == "ver. 0.0.2fix8", "version_text")
     expect(is_newer("0.0.2fix", "0.0.2"), "0.0.2fix newer than 0.0.2")
     expect(t("update_body", "ru") == "Вам доступно обновление клиента. Хотите обновиться сейчас?", "ru update")
     expect(not may_steal_default_route(path_ready=False), "no steal before path")

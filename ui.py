@@ -196,6 +196,7 @@ CYAN_DIM = "#1494b8"
 BLUE = "#3d8bfd"
 LAMP_OK = "#3ecf8e"
 LAMP_BAD = "#e05c5c"
+LAMP_WAIT = "#c9a227"
 OFF = "#2a3440"
 KNOB = "#f4fbff"
 ACCENT_FG = "#061018"
@@ -231,6 +232,7 @@ class CascadeUI:
         self.root = root
         self.controller = controller
         self.page = "home"
+        self._settings_section = "home"
         self._connected = False
         self._connect_state = "off"
         self._connect_pulse = 0
@@ -298,7 +300,7 @@ class CascadeUI:
         self.nav_settings = tk.Button(
             nav,
             text=t("nav_settings"),
-            command=lambda: self.show("settings"),
+            command=self._open_settings,
             bg=CARD,
             fg=MUTED,
             bd=0,
@@ -454,16 +456,21 @@ class CascadeUI:
         auto = bool(self.autostart_var.get()) if hasattr(self, "autostart_var") else True
         ac = bool(self.autoconnect_var.get()) if hasattr(self, "autoconnect_var") else True
         lan = bool(self.lan_direct_var.get()) if hasattr(self, "lan_direct_var") else False
+        mini = bool(self.minimize_on_close_var.get()) if hasattr(self, "minimize_on_close_var") else False
         page = self.page
+        section = getattr(self, "_settings_section", "home")
         for child in self.root.winfo_children():
             child.destroy()
         self._build()
         self.autostart_var.set(auto)
         self.autoconnect_var.set(ac)
         self.lan_direct_var.set(lan)
+        self.minimize_on_close_var.set(mini)
         self.english_var.set(get_language() == "en")
         self.draw_connect(connected)
         self.show(page)
+        if page != "home":
+            self._show_settings_section(section)
         if hasattr(self.controller, "refresh_list"):
             self.controller.refresh_list()
         if hasattr(self.controller, "refresh_bypass"):
@@ -522,13 +529,23 @@ class CascadeUI:
         self.list_box.pack(fill="both", expand=True, padx=8, pady=8)
         self.draw_connect(False)
 
-    def set_reach_lamp(self, ok: bool) -> None:
+    def set_reach_lamp(self, ok: bool, connecting: bool | None = None) -> None:
         self._lamp_ok = bool(ok)
+        if connecting is None:
+            connecting = self._connect_state == "connecting"
+        self._paint_lamp(bool(connecting))
+
+    def _paint_lamp(self, connecting: bool | None = None) -> None:
         lamp = getattr(self, "lamp_canvas", None)
         if lamp is None:
             return
+        if connecting is None:
+            connecting = self._connect_state == "connecting"
         lamp.delete("all")
-        color = LAMP_OK if self._lamp_ok else LAMP_BAD
+        if connecting:
+            color = LAMP_WAIT
+        else:
+            color = LAMP_OK if self._lamp_ok else LAMP_BAD
         lamp.create_oval(2, 2, 14, 14, fill=color, outline=color)
 
     def _ghost_button(self, master, text, command) -> tk.Button:
@@ -547,94 +564,125 @@ class CascadeUI:
             cursor="hand2",
         )
 
-    def _build_settings(self) -> None:
-        self._ghost_button(
-            self.settings, t("nav_home"), lambda: self.show("home")
-        ).pack(fill="x", pady=(8, 0))
-        card = tk.Frame(self.settings, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
-        card.pack(fill="x", pady=(16, 8))
-        row1 = tk.Frame(card, bg=CARD)
-        row1.pack(fill="x", padx=16, pady=(16, 8))
-        texts1 = tk.Frame(row1, bg=CARD)
-        texts1.pack(side="left", fill="x", expand=True)
-        tk.Label(texts1, text=t("autostart"), bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w").pack(
+    def _settings_section_row(self, parent: tk.Misc, title: str, command) -> None:
+        card = tk.Frame(parent, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
+        card.pack(fill="x", pady=(0, 8))
+        row = tk.Frame(card, bg=CARD, cursor="hand2")
+        row.pack(fill="x", padx=16, pady=14)
+        label = tk.Label(
+            row,
+            text=title,
+            bg=CARD,
+            fg=TEXT,
+            font=("Segoe UI Semibold", 12),
+            anchor="w",
+            cursor="hand2",
+        )
+        label.pack(side="left", fill="x", expand=True)
+        chevron = tk.Label(row, text="›", bg=CARD, fg=MUTED, font=("Segoe UI", 16), cursor="hand2")
+        chevron.pack(side="right")
+        for widget in (card, row, label, chevron):
+            widget.bind("<Button-1>", lambda _e, fn=command: fn())
+
+    def _setting_switch_row(
+        self,
+        parent: tk.Misc,
+        title: str,
+        hint: str,
+        variable: tk.BooleanVar,
+        command,
+        wraplength: int = 280,
+        first: bool = False,
+        last: bool = False,
+    ) -> None:
+        if not first:
+            tk.Frame(parent, bg=LINE, height=1).pack(fill="x", padx=16)
+        row = tk.Frame(parent, bg=CARD)
+        top = 16 if first else 8
+        bottom = 16 if last else 8
+        row.pack(fill="x", padx=16, pady=(top, bottom))
+        texts = tk.Frame(row, bg=CARD)
+        texts.pack(side="left", fill="x", expand=True)
+        tk.Label(texts, text=title, bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w").pack(
             fill="x"
         )
-        tk.Label(
-            texts1,
-            text=t("autostart_hint"),
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 9),
-            anchor="w",
-            wraplength=280,
-            justify="left",
-        ).pack(fill="x")
-        self.autostart_var = tk.BooleanVar(value=True)
-        Switch(row1, self.autostart_var, command=self.controller.on_autostart).pack(side="right")
+        if hint:
+            tk.Label(
+                texts,
+                text=hint,
+                bg=CARD,
+                fg=MUTED,
+                font=("Segoe UI", 9),
+                anchor="w",
+                wraplength=wraplength,
+                justify="left",
+            ).pack(fill="x")
+        Switch(row, variable, command=command).pack(side="right")
 
-        tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=16)
+    def _open_settings(self) -> None:
+        self._settings_section = "home"
+        self.show("settings")
 
-        row2 = tk.Frame(card, bg=CARD)
-        row2.pack(fill="x", padx=16, pady=(8, 16))
-        texts2 = tk.Frame(row2, bg=CARD)
-        texts2.pack(side="left", fill="x", expand=True)
-        tk.Label(
-            texts2, text=t("autoconnect"), bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w"
-        ).pack(fill="x")
-        tk.Label(
-            texts2,
-            text=t("autoconnect_hint"),
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 9),
-            anchor="w",
-            wraplength=280,
-            justify="left",
-        ).pack(fill="x")
-        self.autoconnect_var = tk.BooleanVar(value=True)
-        Switch(row2, self.autoconnect_var, command=self.controller.on_autoconnect).pack(side="right")
+    def _show_settings_section(self, name: str) -> None:
+        if name not in {"home", "exceptions", "application", "other"}:
+            name = "home"
+        self._settings_section = name
+        for frame in (
+            self.settings_nav,
+            self.settings_home,
+            self.settings_exceptions,
+            self.settings_application,
+            self.settings_other,
+        ):
+            frame.pack_forget()
+        if name != "home":
+            self.settings_nav.pack(fill="x", pady=(8, 0))
+        target = {
+            "home": self.settings_home,
+            "exceptions": self.settings_exceptions,
+            "application": self.settings_application,
+            "other": self.settings_other,
+        }[name]
+        target.pack(fill="both", expand=True)
 
-        tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=16)
-
-        row3 = tk.Frame(card, bg=CARD)
-        row3.pack(fill="x", padx=16, pady=(8, 16))
-        texts3 = tk.Frame(row3, bg=CARD)
-        texts3.pack(side="left", fill="x", expand=True)
-        tk.Label(
-            texts3, text=t("language_label"), bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w"
+    def _build_settings(self) -> None:
+        self._settings_section = "home"
+        self.settings_nav = tk.Frame(self.settings, bg=BG)
+        self._ghost_button(
+            self.settings_nav, t("settings_back"), lambda: self._show_settings_section("home")
         ).pack(fill="x")
-        tk.Label(
-            texts3,
-            text=t("language_hint"),
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 9),
-            anchor="w",
-            wraplength=280,
-            justify="left",
-        ).pack(fill="x")
-        self.english_var = tk.BooleanVar(value=get_language() == "en")
-        Switch(row3, self.english_var, command=self._on_language).pack(side="right")
 
-        tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=16)
-        row4 = tk.Frame(card, bg=CARD)
-        row4.pack(fill="x", padx=16, pady=(8, 16))
-        self.check_updates_btn = self._ghost_button(
-            row4, t("check_updates"), self._on_check_updates
+        self.settings_home = tk.Frame(self.settings, bg=BG)
+        self.settings_exceptions = tk.Frame(self.settings, bg=BG)
+        self.settings_application = tk.Frame(self.settings, bg=BG)
+        self.settings_other = tk.Frame(self.settings, bg=BG)
+
+        self._settings_section_row(
+            self.settings_home,
+            t("settings_exceptions"),
+            lambda: self._show_settings_section("exceptions"),
         )
-        self.check_updates_btn.pack(fill="x")
+        self._settings_section_row(
+            self.settings_home,
+            t("settings_application"),
+            lambda: self._show_settings_section("application"),
+        )
+        self._settings_section_row(
+            self.settings_home,
+            t("settings_other"),
+            lambda: self._show_settings_section("other"),
+        )
 
         tk.Label(
-            self.settings,
+            self.settings_exceptions,
             text=t("bypass_title"),
             bg=BG,
             fg=TEXT,
             font=("Segoe UI Semibold", 12),
             anchor="w",
-        ).pack(fill="x", pady=(16, 4))
+        ).pack(fill="x", pady=(12, 4))
         tk.Label(
-            self.settings,
+            self.settings_exceptions,
             text=t("bypass_hint"),
             bg=BG,
             fg=MUTED,
@@ -643,7 +691,7 @@ class CascadeUI:
             justify="left",
             anchor="w",
         ).pack(fill="x")
-        actions = tk.Frame(self.settings, bg=BG)
+        actions = tk.Frame(self.settings_exceptions, bg=BG)
         actions.pack(fill="x", pady=(8, 4))
         self.add_program_btn = self._ghost_button(
             actions, t("add_program"), self.controller.add_bypass
@@ -653,8 +701,10 @@ class CascadeUI:
             side="left", expand=True, fill="x", padx=(6, 0)
         )
         self._bypass_paths: list[str] = []
-        self.bypass_host = tk.Frame(self.settings, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
-        self.bypass_host.pack(fill="x", pady=(4, 8))
+        self.bypass_host = tk.Frame(
+            self.settings_exceptions, bg=CARD, highlightbackground="#1a3344", highlightthickness=1
+        )
+        self.bypass_host.pack(fill="both", expand=True, pady=(4, 8))
         self.bypass_empty = tk.Label(
             self.bypass_host,
             text=t("bypass_empty"),
@@ -667,7 +717,7 @@ class CascadeUI:
         )
         self.bypass_list = tk.Listbox(
             self.bypass_host,
-            height=4,
+            height=12,
             bg=CARD,
             fg=TEXT,
             bd=0,
@@ -680,7 +730,61 @@ class CascadeUI:
         )
         self.render_bypass([])
 
-        lan_row = tk.Frame(self.settings, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
+        app_card = tk.Frame(
+            self.settings_application, bg=CARD, highlightbackground="#1a3344", highlightthickness=1
+        )
+        app_card.pack(fill="x", pady=(12, 8))
+        self.autostart_var = tk.BooleanVar(value=True)
+        self._setting_switch_row(
+            app_card,
+            t("autostart"),
+            t("autostart_hint"),
+            self.autostart_var,
+            self.controller.on_autostart,
+            first=True,
+        )
+        self.autoconnect_var = tk.BooleanVar(value=True)
+        self._setting_switch_row(
+            app_card,
+            t("autoconnect"),
+            t("autoconnect_hint"),
+            self.autoconnect_var,
+            self.controller.on_autoconnect,
+        )
+        self.minimize_on_close_var = tk.BooleanVar(value=False)
+        self._setting_switch_row(
+            app_card,
+            t("minimize_on_close"),
+            "",
+            self.minimize_on_close_var,
+            self.controller.on_minimize_on_close,
+            last=True,
+        )
+
+        other_card = tk.Frame(
+            self.settings_other, bg=CARD, highlightbackground="#1a3344", highlightthickness=1
+        )
+        other_card.pack(fill="x", pady=(12, 8))
+        self.english_var = tk.BooleanVar(value=get_language() == "en")
+        self._setting_switch_row(
+            other_card,
+            t("language_label"),
+            t("language_hint"),
+            self.english_var,
+            self._on_language,
+            first=True,
+        )
+        tk.Frame(other_card, bg=LINE, height=1).pack(fill="x", padx=16)
+        row4 = tk.Frame(other_card, bg=CARD)
+        row4.pack(fill="x", padx=16, pady=(8, 16))
+        self.check_updates_btn = self._ghost_button(
+            row4, t("check_updates"), self._on_check_updates
+        )
+        self.check_updates_btn.pack(fill="x")
+
+        lan_row = tk.Frame(
+            self.settings_other, bg=CARD, highlightbackground="#1a3344", highlightthickness=1
+        )
         lan_row.pack(fill="x", pady=(8, 8))
         lan_inner = tk.Frame(lan_row, bg=CARD)
         lan_inner.pack(fill="x", padx=16, pady=12)
@@ -701,12 +805,13 @@ class CascadeUI:
         ).pack(fill="x")
         self.lan_direct_var = tk.BooleanVar(value=False)
         Switch(lan_inner, self.lan_direct_var, command=self.controller.on_lan_direct).pack(side="right")
+        self._show_settings_section("home")
 
     def show(self, page: str) -> None:
-        self.page = page
+        self.page = page if page == "home" else "settings"
         self.home.pack_forget()
         self.settings.pack_forget()
-        if page == "home":
+        if self.page == "home":
             self.home.pack(fill="both", expand=True)
             self.nav_home.configure(fg=CYAN)
             self.nav_settings.configure(fg=MUTED)
@@ -714,6 +819,7 @@ class CascadeUI:
             self.settings.pack(fill="both", expand=True)
             self.nav_home.configure(fg=MUTED)
             self.nav_settings.configure(fg=CYAN)
+            self._show_settings_section(getattr(self, "_settings_section", "home"))
 
     def draw_connect(self, connected: bool | str) -> None:
         if isinstance(connected, bool):
@@ -724,6 +830,7 @@ class CascadeUI:
             state = "off"
         self._connect_state = state
         self._connected = state == "on"
+        self._paint_lamp(state == "connecting")
         if state == "connecting":
             self._connect_pulse = 0
             self._connect_anim += 1
@@ -951,11 +1058,11 @@ class CascadeUI:
         self.bypass_empty.pack_forget()
         self.bypass_list.pack_forget()
         if not self._bypass_paths:
-            self.bypass_empty.pack(fill="x", padx=12, pady=12)
+            self.bypass_empty.pack(fill="both", expand=True, padx=12, pady=12)
             return
         for path in self._bypass_paths:
             self.bypass_list.insert("end", Path(path).name)
-        self.bypass_list.pack(fill="x", padx=8, pady=8)
+        self.bypass_list.pack(fill="both", expand=True, padx=8, pady=8)
 
     def selected_bypass(self) -> str:
         if not self._bypass_paths:
@@ -967,6 +1074,120 @@ class CascadeUI:
         if index < 0 or index >= len(self._bypass_paths):
             return ""
         return self._bypass_paths[index]
+
+    def _place_dialog(self, dialog: tk.Toplevel) -> None:
+        dialog.update_idletasks()
+        width = dialog.winfo_width()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - width) // 2)
+        y = self.root.winfo_rooty() + 80
+        dialog.geometry(f"+{x}+{y}")
+        disable_always_on_top(dialog)
+
+    def _make_dialog(self, title: str, grab: bool) -> tk.Toplevel:
+        dialog = tk.Toplevel(self.root)
+        dialog.title(title)
+        dialog.configure(bg=BG)
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        if grab:
+            dialog.grab_set()
+        disable_always_on_top(dialog)
+        dialog.bind("<Map>", lambda _event: disable_always_on_top(dialog))
+        return dialog
+
+    def _dialog_label(self, dialog: tk.Toplevel, text: str) -> None:
+        tk.Label(
+            dialog,
+            text=text,
+            bg=BG,
+            fg=TEXT,
+            font=("Segoe UI", 11),
+            wraplength=360,
+            justify="left",
+        ).pack(fill="x", padx=16, pady=(16, 8))
+
+    def _dialog_button(self, parent: tk.Misc, text: str, command, accent: bool = False) -> tk.Button:
+        if accent:
+            return tk.Button(
+                parent,
+                text=text,
+                command=command,
+                bg=CYAN,
+                fg=ACCENT_FG,
+                bd=0,
+                font=("Segoe UI Semibold", 11),
+                padx=12,
+                pady=8,
+                activebackground=CYAN_DIM,
+                activeforeground=ACCENT_FG,
+                cursor="hand2",
+            )
+        return tk.Button(
+            parent,
+            text=text,
+            command=command,
+            bg=CARD,
+            fg=TEXT,
+            bd=0,
+            font=("Segoe UI", 11),
+            padx=12,
+            pady=8,
+            activebackground=LINE,
+            activeforeground=TEXT,
+            cursor="hand2",
+        )
+
+    def show_retry_notice(self) -> None:
+        dialog = self._make_dialog(APP_NAME, grab=False)
+        self._dialog_label(dialog, t("retry_notice"))
+        tk.Frame(dialog, bg=BG, height=12).pack()
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        self._place_dialog(dialog)
+
+    def ask_close_choice(self) -> str:
+        dialog = self._make_dialog(APP_NAME, grab=True)
+        self._dialog_label(dialog, t("close_choice"))
+        result = {"value": "cancel"}
+
+        def choose(value: str) -> None:
+            result["value"] = value
+            dialog.destroy()
+
+        def dismiss() -> None:
+            result["value"] = "cancel"
+            dialog.destroy()
+
+        row = tk.Frame(dialog, bg=BG)
+        row.pack(fill="x", padx=16, pady=16)
+        self._dialog_button(row, t("close_quit"), lambda: choose("quit"), accent=True).pack(side="right")
+        self._dialog_button(row, t("close_tray"), lambda: choose("tray")).pack(side="right", padx=(0, 8))
+        dialog.bind("<Escape>", lambda _event: dismiss())
+        dialog.protocol("WM_DELETE_WINDOW", dismiss)
+        self._place_dialog(dialog)
+        self.root.wait_window(dialog)
+        return str(result["value"])
+
+    def confirm_vpn_off(self) -> bool:
+        dialog = self._make_dialog(APP_NAME, grab=True)
+        self._dialog_label(dialog, t("vpn_off_confirm"))
+        result = {"yes": False}
+
+        def accept() -> None:
+            result["yes"] = True
+            dialog.destroy()
+
+        def cancel() -> None:
+            dialog.destroy()
+
+        row = tk.Frame(dialog, bg=BG)
+        row.pack(fill="x", padx=16, pady=16)
+        self._dialog_button(row, t("cancel"), cancel).pack(side="right")
+        self._dialog_button(row, t("close_quit"), accept, accent=True).pack(side="right", padx=(0, 8))
+        dialog.bind("<Escape>", lambda _event: cancel())
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        self._place_dialog(dialog)
+        self.root.wait_window(dialog)
+        return bool(result["yes"])
 
     def error(self, text: str) -> None:
         disable_always_on_top(self.root)

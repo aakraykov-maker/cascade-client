@@ -167,12 +167,18 @@ def parse_profile_file(path: Path) -> VlessProfile:
     return parse_profile_text(path.read_text(encoding="utf-8"))
 
 
-def process_names(paths: list[str] | None) -> list[str]:
+def _bypass_entry_path(raw: object) -> str:
+    if isinstance(raw, dict):
+        return str(raw.get("path") or "")
+    return str(raw or "")
+
+
+def process_names(paths: list | None) -> list[str]:
     """Exe file names for a sing-box process_name rule. Paths stay out of the rule."""
     names: list[str] = []
     seen: set[str] = set()
     for raw in paths or []:
-        name = Path(str(raw)).name.strip()
+        name = Path(_bypass_entry_path(raw)).name.strip()
         key = name.casefold()
         if not key.endswith(".exe") or key in {".exe"} or key in seen:
             continue
@@ -181,6 +187,18 @@ def process_names(paths: list[str] | None) -> list[str]:
         seen.add(key)
         names.append(name)
     return names
+
+
+# sing-box 1.14.7 schema matchers: process_name, process_path, process_path_regex.
+# No native descendant/process-tree matcher. Clash PUT /configs is a no-op;
+# SIGHUP recreates the instance and tears down TUN. Expanding to descendant
+# image names would either collide on basename or require a tunnel restart.
+CHILDREN_BYPASS_STATUS = "unsupported_no_native_descendant_matcher"
+
+
+def children_bypass_status() -> str:
+    """Helper-visible result: children=true is stored but not enforced in rules."""
+    return CHILDREN_BYPASS_STATUS
 
 
 def icon_path() -> Path | None:
@@ -279,49 +297,129 @@ def log_shows_engine_ready(text: str) -> bool:
     return TUN_READY_LOG in lower and "started" in lower
 
 
-def wait_for_engine_ready(
-    stream: IO[bytes],
-    timeout: float = 20.0,
-    *,
-    keep_draining: bool = False,
-) -> None:
-    """Block until the engine log shows it started.
+class _StderrDrain:
+    """One stderr reader per engine process. Later waits share this, not the pipe."""
 
-    When keep_draining is True, keep reading after that so the stderr pipe
-    cannot fill and stall the engine.
-    """
-    ready = threading.Event()
-    errors: list[BaseException] = []
+    def __init__(
+        self,
+        stream: IO[bytes],
+        proc: subprocess.Popen | None,
+        keep_draining: bool,
+    ) -> None:
+        self.stream = stream
+        self.proc = proc
+        self.keep_draining = keep_draining
+        self.ready = threading.Event()
+        self.errors: list[BaseException] = []
+        self._lock = threading.Lock()
+        self._reader_started = False
 
-    def reader() -> None:
+    def ensure_reader(self) -> None:
+        with self._lock:
+            if self._reader_started:
+                return
+            self._reader_started = True
+            threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
         buf = ""
         try:
             while True:
-                line = stream.readline()
+                line = self.stream.readline()
                 if not line:
-                    if ready.is_set():
+                    if self.ready.is_set():
+                        return
+                    if self.proc is not None and self.proc.poll() is not None:
                         return
                     time.sleep(0.05)
                     continue
                 piece = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
                 buf += piece
-                if not ready.is_set() and log_shows_engine_ready(buf):
-                    ready.set()
-                    if not keep_draining:
+                if not self.ready.is_set() and log_shows_engine_ready(buf):
+                    self.ready.set()
+                    if not self.keep_draining:
                         return
         except BaseException as exc:
-            errors.append(exc)
-            ready.set()
+            self.errors.append(exc)
+            self.ready.set()
 
-    worker = threading.Thread(target=reader, daemon=True)
-    worker.start()
-    if not ready.wait(timeout):
-        raise RuntimeError("engine did not become ready")
-    if errors:
-        raise RuntimeError("engine log closed") from errors[0]
+
+_drain_lock = threading.Lock()
+_drains: dict[int, _StderrDrain] = {}
+
+
+def _drain_for(
+    stream: IO[bytes],
+    proc: subprocess.Popen | None,
+    keep_draining: bool,
+) -> _StderrDrain:
+    if proc is None:
+        drain = _StderrDrain(stream, None, keep_draining)
+        drain.ensure_reader()
+        return drain
+    key = id(proc)
+    with _drain_lock:
+        drain = _drains.get(key)
+        if drain is None:
+            drain = _StderrDrain(stream, proc, keep_draining)
+            _drains[key] = drain
+        elif keep_draining:
+            drain.keep_draining = True
+    drain.ensure_reader()
+    return drain
+
+
+def _drop_drain(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    with _drain_lock:
+        _drains.pop(id(proc), None)
+
+
+def wait_for_engine_ready(
+    stream: IO[bytes],
+    timeout: float = 20.0,
+    *,
+    keep_draining: bool = False,
+    proc: subprocess.Popen | None = None,
+) -> str:
+    """Wait up to timeout for the engine log to show it started.
+
+    One reader owns stderr for a given process. A later wait on that process
+    does not open the pipe again: if the ready line was already seen, return
+    "ready" immediately; otherwise wait on the same signal.
+
+    Returns "ready" if the ready log appeared, "starting" if the process is
+    still running (or unknown) after timeout, "dead" if it has exited.
+    Does not kill the process.
+    """
+    drain = _drain_for(stream, proc, keep_draining)
+    if drain.ready.is_set():
+        if drain.errors:
+            raise RuntimeError("engine log closed") from drain.errors[0]
+        return "ready"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        slice_t = min(0.2, deadline - time.monotonic())
+        if slice_t <= 0:
+            break
+        if drain.ready.wait(slice_t):
+            break
+        if proc is not None and proc.poll() is not None:
+            drain.ready.wait(0.2)
+            break
+    if drain.errors:
+        raise RuntimeError("engine log closed") from drain.errors[0]
+    if drain.ready.is_set():
+        return "ready"
+    if proc is not None and proc.poll() is not None:
+        _drop_drain(proc)
+        return "dead"
+    return "starting"
 
 
 def stop_engine(proc: subprocess.Popen | None) -> None:
+    _drop_drain(proc)
     if proc is None:
         return
     if proc.poll() is None:
@@ -348,7 +446,7 @@ def drop_leftover_tun(*, apply: bool) -> tuple[tuple[str, ...], ...]:
 
 def build_singbox_config(
     profile: VlessProfile,
-    bypass_paths: list[str] | None = None,
+    bypass_paths: list | None = None,
     *,
     steal_default: bool = False,
     lan_direct: bool = False,
@@ -368,7 +466,7 @@ def build_singbox_config(
             rules.append({"ip_cidr": lan_cidrs, "outbound": "direct"})
     names = process_names(bypass_paths)
     if names:
-        # These exe names leave through the physical NIC. Everything else stays on proxy.
+        # Basename process_name only (children=false behavior). See CHILDREN_BYPASS_STATUS.
         rules.append({"process_name": names, "outbound": "direct"})
     return {
         "log": {"level": "info", "timestamp": True},
@@ -455,7 +553,14 @@ def ensure_engine() -> Path:
     return engine_exe()
 
 
+_last_ok_check_bytes: bytes | None = None
+
+
 def check_config(config_path: Path) -> None:
+    global _last_ok_check_bytes
+    payload = config_path.read_bytes()
+    if _last_ok_check_bytes is not None and payload == _last_ok_check_bytes:
+        return
     exe = ensure_engine()
     completed = subprocess.run(
         [str(exe), "check", "-c", str(config_path)],
@@ -467,12 +572,13 @@ def check_config(config_path: Path) -> None:
     if completed.returncode != 0:
         err = (completed.stderr or completed.stdout or "sing-box check failed").strip()
         raise RuntimeError(err.splitlines()[-1][:300])
+    _last_ok_check_bytes = payload
 
 
 def write_runtime_config(
     profile: VlessProfile,
     dest: Path,
-    bypass_paths: list[str] | None = None,
+    bypass_paths: list | None = None,
     *,
     steal_default: bool = False,
     lan_direct: bool = False,
@@ -500,23 +606,39 @@ def start_engine(config_path: Path) -> subprocess.Popen:
     )
 
 
+started_engine_proc: subprocess.Popen | None = None
+
+
 def start_engine_when_ready(
     config_path: Path,
     *,
     path_ready: bool,
     apply_cleanup: bool = True,
-) -> subprocess.Popen:
+) -> str:
+    """Start sing-box and wait up to 20s. Returns "ready" | "starting" | "dead".
+
+    The live Popen is left on started_engine_proc when the process is still alive.
+    A still-running engine is not killed after the wait.
+    """
+    global started_engine_proc
     if not may_steal_default_route(path_ready=path_ready):
         raise RuntimeError("path is not ready")
     proc = start_engine(config_path)
+    started_engine_proc = proc
     try:
         if proc.stderr is None:
             raise RuntimeError("engine has no log")
-        wait_for_engine_ready(proc.stderr, keep_draining=True)
-        if proc.poll() is not None:
-            raise RuntimeError("engine exited before ready")
+        status = wait_for_engine_ready(proc.stderr, keep_draining=True, proc=proc)
+        if status == "ready" and proc.poll() is not None:
+            status = "dead"
+        if status == "dead":
+            stop_engine(proc)
+            drop_leftover_tun(apply=apply_cleanup)
+            started_engine_proc = None
+            return "dead"
+        return status
     except Exception:
         stop_engine(proc)
         drop_leftover_tun(apply=apply_cleanup)
+        started_engine_proc = None
         raise
-    return proc

@@ -10,11 +10,13 @@ import sys
 import time
 from pathlib import Path
 
+import engine
 from engine import (
     drop_leftover_tun,
     may_steal_default_route,
     start_engine_when_ready,
     stop_engine,
+    wait_for_engine_ready,
 )
 
 HELPER_HOST = "127.0.0.1"
@@ -23,6 +25,10 @@ AUTH_TOKEN = "DarkMCascadeEngine"
 TASK_NAME = "DarkMCascadeEngine"
 READY_WAIT_SEC = 25.0
 MAX_MESSAGE_BYTES = 1_000_000
+PROBE_FAIL_TIMEOUT_SEC = 2.0
+_STILL_ACTIVE = 259
+_ERROR_ACCESS_DENIED = 5
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
 def helper_command() -> list[str]:
@@ -181,26 +187,92 @@ def _enable_default_route(config_path: Path) -> None:
 
 def _probe_path(host: str, port: int) -> bool:
     try:
-        with socket.create_connection((host, port), timeout=8.0):
+        with socket.create_connection((host, port), timeout=PROBE_FAIL_TIMEOUT_SEC):
             return True
     except OSError:
         return False
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return int(kernel32.GetLastError()) == _ERROR_ACCESS_DENIED
+    try:
+        code = ctypes.c_ulong(0)
+        if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) == 0:
+            return True
+        return int(code.value) == _STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _watch_gui(session: EngineSession) -> None:
+    pid = session.watch_pid
+    if pid is None:
+        return
+    if _pid_alive(pid):
+        return
+    session.watch_pid = None
+    session.stop()
+
+
 class EngineSession:
     def __init__(self) -> None:
         self.proc: subprocess.Popen | None = None
+        self.watch_pid: int | None = None
 
-    def start(self, config_path: Path) -> None:
+    def start(self, config_path: Path) -> str:
         self.stop()
         host, port = _outbound_endpoint(config_path)
         path_ready = _probe_path(host, port)
         if not may_steal_default_route(path_ready=path_ready):
-            raise RuntimeError("outbound path is not ready")
+            return "unreachable"
         _enable_default_route(config_path)
-        self.proc = start_engine_when_ready(
-            config_path, path_ready=True, apply_cleanup=True
-        )
+        try:
+            status = start_engine_when_ready(
+                config_path, path_ready=True, apply_cleanup=True
+            )
+        except Exception:
+            self.proc = None
+            raise
+        self.proc = engine.started_engine_proc
+        if status == "ready":
+            return "ready"
+        if status == "starting":
+            return "starting"
+        self.proc = None
+        return "dead"
+
+    def wait_ready(self) -> str:
+        proc = self.proc
+        if proc is None:
+            proc = engine.started_engine_proc
+        if proc is None or proc.poll() is not None:
+            self.proc = None
+            return "dead"
+        self.proc = proc
+        if proc.stderr is None:
+            return "starting"
+        try:
+            status = wait_for_engine_ready(
+                proc.stderr, keep_draining=True, proc=proc
+            )
+        except Exception:
+            if proc.poll() is None:
+                return "starting"
+            self.proc = None
+            raise
+        if status == "ready" and proc.poll() is not None:
+            status = "dead"
+        if status == "dead":
+            self.proc = None
+            return "dead"
+        if status == "ready":
+            return "ready"
+        return "starting"
 
     def stop(self) -> None:
         stop_engine(self.proc)
@@ -220,16 +292,53 @@ def handle_message(session: EngineSession, message: object) -> dict:
     op = str(message.get("op") or "")
     if op == "ping":
         return {"ok": True}
+    if op == "watch":
+        try:
+            pid = int(message.get("pid"))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "bad pid"}
+        if pid <= 0:
+            return {"ok": False, "error": "bad pid"}
+        session.watch_pid = pid
+        return {"ok": True}
     if op == "start":
         path = Path(str(message.get("config") or ""))
         if not path.is_file():
             return {"ok": False, "error": "config missing"}
         try:
-            session.start(path)
+            state = session.start(path)
         except Exception as exc:
             session.stop()
-            return {"ok": False, "error": str(exc)[:300]}
-        return {"ok": True}
+            return {"ok": False, "state": "dead", "error": str(exc)[:300]}
+        if state == "ready":
+            return {"ok": True, "state": "ready"}
+        if state == "starting":
+            return {
+                "ok": False,
+                "state": "starting",
+                "error": "engine did not become ready",
+            }
+        if state == "unreachable":
+            return {
+                "ok": False,
+                "state": "unreachable",
+                "error": "outbound path is not ready",
+            }
+        return {"ok": False, "state": "dead", "error": "engine exited before ready"}
+    if op == "wait":
+        try:
+            state = session.wait_ready()
+        except Exception as exc:
+            return {"ok": False, "state": "dead", "error": str(exc)[:300]}
+        if state == "ready":
+            return {"ok": True, "state": "ready"}
+        if state == "starting":
+            return {
+                "ok": False,
+                "state": "starting",
+                "error": "engine did not become ready",
+            }
+        return {"ok": False, "state": "dead", "error": "engine exited before ready"}
     if op == "stop":
         session.stop()
         return {"ok": True}
@@ -255,9 +364,11 @@ def serve() -> int:
             try:
                 conn, addr = sock.accept()
             except socket.timeout:
+                _watch_gui(session)
                 continue
             if addr[0] != "127.0.0.1":
                 conn.close()
+                _watch_gui(session)
                 continue
             try:
                 conn.settimeout(120.0)
@@ -267,6 +378,7 @@ def serve() -> int:
                 pass
             finally:
                 conn.close()
+            _watch_gui(session)
     finally:
         session.stop()
         sock.close()
@@ -293,6 +405,8 @@ def helper_call(payload: dict, timeout: float = 60.0, *, retry: bool = True) -> 
 
 
 def request_install_helper() -> None:
+    if helper_task_exists():
+        return
     if getattr(sys, "frozen", False):
         exe = str(Path(sys.executable).resolve())
         params = "--install-helper"
