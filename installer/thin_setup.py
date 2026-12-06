@@ -182,6 +182,11 @@ def start_menu_shortcut_path() -> Path:
     )
 
 
+def desktop_shortcut_path() -> Path:
+    home = Path(os.environ.get("USERPROFILE", str(Path.home())))
+    return home / "Desktop" / f"{APP_NAME}.lnk"
+
+
 def make_shortcut(path: Path, target: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     target_s = str(target).replace("'", "''")
@@ -205,6 +210,15 @@ def make_shortcut(path: Path, target: Path) -> None:
 
 def create_start_menu_shortcut(dest: Path) -> None:
     make_shortcut(start_menu_shortcut_path(), dest / EXE_NAME)
+
+
+def create_desktop_shortcut(dest: Path) -> None:
+    make_shortcut(desktop_shortcut_path(), dest / EXE_NAME)
+
+
+def create_user_shortcuts(dest: Path) -> None:
+    create_start_menu_shortcut(dest)
+    create_desktop_shortcut(dest)
 
 
 def _verify_or_delete(zip_path: Path, sig_path: Path) -> None:
@@ -242,7 +256,7 @@ def run_install() -> None:
             raise
         shutil.rmtree(tmp, ignore_errors=True)
     if shortcuts_enabled():
-        create_start_menu_shortcut(dest)
+        create_user_shortcuts(dest)
 
 
 def _show_fatal(message: str) -> None:
