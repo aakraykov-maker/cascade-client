@@ -44,20 +44,8 @@ from store import (
 from ui import CascadeUI, paste_into_text
 
 
-def is_admin() -> bool:
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except OSError:
-        return False
-
-
-def relaunch_as_admin() -> None:
-    if getattr(sys, "frozen", False):
-        params = " ".join(f'"{a}"' for a in sys.argv[1:])
-        ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
-        return
-    script = str(Path(__file__).resolve())
-    ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, f'"{script}"', None, 1)
+class ConnectCancelled(Exception):
+    pass
 
 
 def skip_live_tun() -> bool:
@@ -89,8 +77,11 @@ class Controller:
         apply_window_icon(root)
         self.process = None
         self._busy = False
+        self._run_id = 0
+        self._after_disconnect = None
         self.ui.autostart_var.set(bool(self.settings.get("autostart", True)))
         self.ui.autoconnect_var.set(bool(self.settings.get("autoconnect", True)))
+        self.ui.lan_direct_var.set(bool(self.settings.get("lan_direct", False)))
         if bool(self.settings.get("autostart", True)) != autostart_is_registered():
             apply_autostart(bool(self.settings.get("autostart", True)))
         self.refresh_list()
@@ -114,6 +105,11 @@ class Controller:
     def on_autoconnect(self) -> None:
         self.settings["autoconnect"] = bool(self.ui.autoconnect_var.get())
         save_settings(self.settings)
+
+    def on_lan_direct(self) -> None:
+        self.settings["lan_direct"] = bool(self.ui.lan_direct_var.get())
+        save_settings(self.settings)
+        self._reapply_if_connected()
 
     def select_profile(self, pid: str) -> None:
         self.settings["active_id"] = pid
@@ -157,8 +153,8 @@ class Controller:
     def _reapply_if_connected(self) -> None:
         if self.process is None or self._busy:
             return
+        self._after_disconnect = self.connect
         self.disconnect()
-        self.connect()
 
     def toggle_connection(self) -> None:
         if self._busy:
@@ -167,6 +163,32 @@ class Controller:
             self.disconnect()
             return
         self.connect()
+
+    def _ask_on_main(self, fn):
+        box: list = []
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                box.append(fn())
+            finally:
+                done.set()
+
+        self.root.after(0, run)
+        done.wait()
+        return box[0] if box else None
+
+    def _ensure_helper(self) -> None:
+        if ping_helper():
+            return
+        if try_run_existing_task():
+            return
+        accepted = self._ask_on_main(lambda: self.ui.ask_yes(t("tun_admin", get_language())))
+        if not accepted:
+            raise ConnectCancelled()
+        request_install_helper()
+        if not wait_for_helper():
+            raise RuntimeError(t("tun_helper_failed", get_language()))
 
     def connect(self) -> None:
         if self._busy or self.process is not None:
@@ -178,56 +200,103 @@ class Controller:
         if skip_live_tun():
             self.ui.info(t("skip_tun", get_language()))
             return
-        if not ping_helper() and not try_run_existing_task():
-            if not self.ui.ask_yes(t("tun_admin", get_language())):
-                return
-            request_install_helper()
-            if not wait_for_helper():
-                self.ui.error(t("tun_admin", get_language()))
-                return
         self._busy = True
+        self._run_id += 1
+        run_id = self._run_id
         self.ui.draw_connect("connecting")
         bypass = list(self.settings.get("bypass_exes") or [])
-        threading.Thread(target=self._connect_worker, args=(item, bypass), daemon=True).start()
+        lan_direct = bool(self.settings.get("lan_direct", False))
+        threading.Thread(
+            target=self._connect_worker,
+            args=(item, bypass, lan_direct, run_id),
+            daemon=True,
+        ).start()
 
-    def _connect_worker(self, item: dict, bypass: list[str]) -> None:
+    def _connect_worker(
+        self, item: dict, bypass: list[str], lan_direct: bool, run_id: int
+    ) -> None:
         try:
+            self._ensure_helper()
+            if run_id != self._run_id:
+                return
             profile = parse_profile_text(str(item.get("body") or ""))
             ensure_engine()
             cfg = runtime_config_path()
-            write_runtime_config(profile, cfg, bypass, steal_default=False)
+            write_runtime_config(
+                profile, cfg, bypass, steal_default=False, lan_direct=lan_direct
+            )
             check_config(cfg)
             reply = helper_call({"op": "start", "config": str(cfg)})
             if not reply.get("ok"):
                 raise RuntimeError(str(reply.get("error") or "helper start failed"))
+        except ConnectCancelled:
+            helper_call({"op": "stop"}, timeout=8.0, retry=False)
+            self.root.after(0, lambda rid=run_id: self._connect_failed(None, rid))
+            return
         except Exception as exc:
-            self.root.after(0, lambda: self._connect_failed(exc))
+            helper_call({"op": "stop"}, timeout=8.0, retry=False)
+            self.root.after(0, lambda e=exc, rid=run_id: self._connect_failed(e, rid))
+            return
+        if run_id != self._run_id:
+            helper_call({"op": "stop"}, timeout=8.0, retry=False)
+            return
+        self.root.after(0, lambda rid=run_id: self._connect_ok(rid))
+
+    def _connect_ok(self, run_id: int) -> None:
+        if run_id != self._run_id:
             return
         self.process = True
-        self.root.after(0, lambda: self.ui.draw_connect("on"))
         self._busy = False
+        self.ui.draw_connect("on")
 
-    def _connect_failed(self, exc: Exception) -> None:
+    def _connect_failed(self, exc: Exception | None, run_id: int) -> None:
+        if run_id != self._run_id:
+            return
         self._busy = False
         self.process = None
-        helper_call({"op": "stop"})
         self.ui.draw_connect("off")
-        self.ui.error(str(exc)[:400])
+        if exc is not None:
+            self.ui.error(str(exc)[:400])
 
     def disconnect(self) -> None:
+        self._run_id += 1
+        run_id = self._run_id
         self.process = None
-        if ping_helper():
-            helper_call({"op": "stop"}, timeout=15.0)
+        self._busy = True
+        if self._after_disconnect is None:
+            self.ui.draw_connect("off")
+        threading.Thread(target=self._disconnect_worker, args=(run_id,), daemon=True).start()
+
+    def _disconnect_worker(self, run_id: int) -> None:
+        helper_call({"op": "stop"}, timeout=15.0, retry=False)
         cfg = runtime_config_path()
         if cfg.is_file():
             try:
                 cfg.unlink()
             except OSError:
                 pass
+        self.root.after(0, lambda rid=run_id: self._disconnect_done(rid))
+
+    def _disconnect_done(self, run_id: int) -> None:
+        if run_id != self._run_id:
+            return
+        self.process = None
+        self._busy = False
         self.ui.draw_connect("off")
+        follow = self._after_disconnect
+        self._after_disconnect = None
+        if follow is not None:
+            follow()
 
     def on_close(self) -> None:
-        self.disconnect()
+        self._run_id += 1
+        helper_call({"op": "stop"}, timeout=2.0, retry=False)
+        cfg = runtime_config_path()
+        if cfg.is_file():
+            try:
+                cfg.unlink()
+            except OSError:
+                pass
         self.root.destroy()
 
 

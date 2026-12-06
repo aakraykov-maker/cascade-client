@@ -38,6 +38,7 @@ def default_settings() -> dict:
         "profiles": [],
         "bypass_exes": [],
         "language": "ru",
+        "lan_direct": False,
     }
 
 
@@ -62,6 +63,7 @@ def load_settings() -> dict:
         data["profiles"] = [p for p in profiles if isinstance(p, dict) and p.get("id") and p.get("body")]
     data["bypass_exes"] = _clean_bypass(loaded.get("bypass_exes"))
     data["language"] = _parse_language(loaded.get("language"))
+    data["lan_direct"] = bool(loaded.get("lan_direct", False))
     for key, value in loaded.items():
         if key not in data:
             data[key] = value

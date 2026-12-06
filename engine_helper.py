@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import socket
 import subprocess
 import sys
 import time
-from multiprocessing.connection import Client, Listener
 from pathlib import Path
 
 from engine import (
@@ -16,10 +17,12 @@ from engine import (
     stop_engine,
 )
 
-PIPE_NAME = r"\\.\pipe\DarkMCascadeEngine"
-AUTHKEY = b"DarkMCascadeEngine"
+HELPER_HOST = "127.0.0.1"
+HELPER_PORT = 41791
+AUTH_TOKEN = "DarkMCascadeEngine"
 TASK_NAME = "DarkMCascadeEngine"
 READY_WAIT_SEC = 25.0
+MAX_MESSAGE_BYTES = 1_000_000
 
 
 def helper_command() -> list[str]:
@@ -41,25 +44,65 @@ def _task_create_args() -> list[str]:
         quoted,
         "/SC",
         "ONLOGON",
-        "/RL",
-        "HIGHEST",
+        "/RU",
+        "SYSTEM",
         "/F",
     ]
 
 
-def ping_helper(timeout: float = 1.5) -> bool:
+def _schtasks(args: list[str]) -> subprocess.CompletedProcess:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(
+        ["schtasks", *args],
+        capture_output=True,
+        check=False,
+        creationflags=flags,
+    )
+
+
+def end_helper_task() -> None:
+    _schtasks(["/End", "/TN", TASK_NAME])
+
+
+def _send_json(sock: socket.socket, payload: dict) -> None:
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n"
+    sock.sendall(raw)
+
+
+def _recv_json(sock: socket.socket) -> dict:
+    buf = b""
+    while b"\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise OSError("helper closed")
+        buf += chunk
+        if len(buf) > MAX_MESSAGE_BYTES:
+            raise OSError("helper message too large")
+    line = buf.split(b"\n", 1)[0]
+    data = json.loads(line.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("helper reply is not an object")
+    return data
+
+
+def _call_once(payload: dict, timeout: float) -> dict:
+    sock = socket.create_connection((HELPER_HOST, HELPER_PORT), timeout=timeout)
     try:
-        conn = Client(PIPE_NAME, authkey=AUTHKEY)
+        sock.settimeout(timeout)
+        body = dict(payload)
+        body["auth"] = AUTH_TOKEN
+        _send_json(sock, body)
+        return _recv_json(sock)
+    finally:
+        sock.close()
+
+
+def ping_helper(timeout: float = 1.0) -> bool:
+    try:
+        reply = _call_once({"op": "ping"}, timeout=timeout)
     except OSError:
         return False
-    try:
-        conn.send({"op": "ping"})
-        reply = conn.recv()
-        return isinstance(reply, dict) and bool(reply.get("ok"))
-    except (OSError, EOFError):
-        return False
-    finally:
-        conn.close()
+    return isinstance(reply, dict) and bool(reply.get("ok"))
 
 
 def wait_for_helper(timeout: float = READY_WAIT_SEC) -> bool:
@@ -71,14 +114,15 @@ def wait_for_helper(timeout: float = READY_WAIT_SEC) -> bool:
     return False
 
 
+def helper_task_exists() -> bool:
+    return _schtasks(["/Query", "/TN", TASK_NAME]).returncode == 0
+
+
 def try_run_existing_task() -> bool:
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    completed = subprocess.run(
-        ["schtasks", "/Run", "/TN", TASK_NAME],
-        capture_output=True,
-        check=False,
-        creationflags=flags,
-    )
+    if not helper_task_exists():
+        return False
+    end_helper_task()
+    completed = _schtasks(["/Run", "/TN", TASK_NAME])
     if completed.returncode != 0:
         return False
     return wait_for_helper(12.0)
@@ -96,12 +140,7 @@ def install_helper_elevated() -> int:
         err = (created.stderr or created.stdout or b"").decode("utf-8", errors="replace")
         print(err[:400], file=sys.stderr)
         return 1
-    subprocess.run(
-        ["schtasks", "/Run", "/TN", TASK_NAME],
-        capture_output=True,
-        check=False,
-        creationflags=flags,
-    )
+    _schtasks(["/Run", "/TN", TASK_NAME])
     if wait_for_helper(12.0):
         return 0
     detached = getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -141,8 +180,6 @@ def _enable_default_route(config_path: Path) -> None:
 
 
 def _probe_path(host: str, port: int) -> bool:
-    import socket
-
     try:
         with socket.create_connection((host, port), timeout=8.0):
             return True
@@ -171,9 +208,15 @@ class EngineSession:
         drop_leftover_tun(apply=True)
 
 
-def _handle(session: EngineSession, message: object) -> dict:
+def _authorized(message: dict) -> bool:
+    return str(message.get("auth") or "") == AUTH_TOKEN
+
+
+def handle_message(session: EngineSession, message: object) -> dict:
     if not isinstance(message, dict):
         return {"ok": False, "error": "bad message"}
+    if not _authorized(message):
+        return {"ok": False, "error": "denied"}
     op = str(message.get("op") or "")
     if op == "ping":
         return {"ok": True}
@@ -198,38 +241,51 @@ def _handle(session: EngineSession, message: object) -> dict:
 
 def serve() -> int:
     session = EngineSession()
-    listener = Listener(PIPE_NAME, authkey=AUTHKEY)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((HELPER_HOST, HELPER_PORT))
+    except OSError:
+        sock.close()
+        return 0 if ping_helper() else 1
+    sock.listen(8)
+    sock.settimeout(1.0)
     try:
         while True:
-            conn = listener.accept()
             try:
-                message = conn.recv()
-                conn.send(_handle(session, message))
-            except (EOFError, OSError):
+                conn, addr = sock.accept()
+            except socket.timeout:
+                continue
+            if addr[0] != "127.0.0.1":
+                conn.close()
+                continue
+            try:
+                conn.settimeout(120.0)
+                message = _recv_json(conn)
+                _send_json(conn, handle_message(session, message))
+            except (OSError, ValueError, json.JSONDecodeError):
                 pass
             finally:
                 conn.close()
     finally:
         session.stop()
-        listener.close()
+        sock.close()
     return 0
 
 
-def helper_call(payload: dict, timeout: float = 40.0) -> dict:
+def helper_call(payload: dict, timeout: float = 60.0, *, retry: bool = True) -> dict:
     deadline = time.time() + timeout
     last_err = "helper missing"
     while time.time() < deadline:
+        remaining = max(0.5, deadline - time.time())
         try:
-            conn = Client(PIPE_NAME, authkey=AUTHKEY)
+            reply = _call_once(payload, timeout=remaining)
         except OSError as exc:
             last_err = str(exc)
+            if not retry:
+                return {"ok": False, "error": last_err}
             time.sleep(0.2)
             continue
-        try:
-            conn.send(payload)
-            reply = conn.recv()
-        finally:
-            conn.close()
         if isinstance(reply, dict):
             return reply
         return {"ok": False, "error": "bad helper reply"}
@@ -244,5 +300,4 @@ def request_install_helper() -> None:
         exe = sys.executable
         script = str(Path(__file__).resolve().parent / "app.py")
         params = f'"{script}" --install-helper'
-    ctypes_shell = __import__("ctypes").windll.shell32
-    ctypes_shell.ShellExecuteW(None, "runas", exe, params, None, 1)
+    ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)

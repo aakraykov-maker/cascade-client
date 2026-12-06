@@ -134,7 +134,7 @@ def test_decide_actions() -> None:
     expect(setup.decide_install_action(True, "0.0.2fix", "0.0.2fix") == "repair", "same")
     expect(setup.decide_install_action(True, "0.0.3", "0.0.2fix") == "abort_newer", "newer")
     expect(setup.strip_release_tag("v0.0.2fix") == "0.0.2fix", "incoming tag")
-    expect(APP_VERSION == "0.0.2fix", "APP_VERSION")
+    expect(APP_VERSION == "0.0.2fix4", "APP_VERSION")
     expect("stop_cascade_pids" in Path(setup.__file__).read_text(encoding="utf-8"), "stop helper exists")
     src = Path(setup.__file__).read_text(encoding="utf-8")
     expect("CASCADE_SETUP_TEST" in src, "tests skip process stop")
@@ -143,7 +143,7 @@ def test_decide_actions() -> None:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.2fix", "APP_VERSION")
+    expect(APP_VERSION == "0.0.2fix4", "APP_VERSION")
     test_decide_actions()
     test_older_002_replaced()
     test_newer_003_left_in_place()

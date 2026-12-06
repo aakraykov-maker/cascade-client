@@ -27,6 +27,8 @@ STRINGS: dict[str, dict[str, str]] = {
             "Весь остальной трафик идёт через каскад."
         ),
         "bypass_empty": "Список пуст — всё идёт через каскад.",
+        "lan_direct": "Локальная сеть напрямую",
+        "lan_direct_hint": "Адреса 10.x, 172.16–31.x и 192.168 идут мимо каскада.",
         "add_program": "Добавить программу",
         "remove": "Убрать",
         "add_server": "Добавить сервер",
@@ -45,6 +47,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "add_config_first": "Сначала добавьте конфигурацию.",
         "skip_tun": "Подключение Tun на этом запуске пропущено.",
         "tun_admin": "Нужно один раз разрешить службу подключения. После этого запрос больше не появится.",
+        "tun_helper_failed": "Служба подключения не запустилась.",
         "update_title": "Обновление",
         "update_body": "Вам доступно обновление клиента. Хотите обновиться сейчас?",
         "update_yes": "Да",
@@ -91,6 +94,8 @@ STRINGS: dict[str, dict[str, str]] = {
             "All other traffic goes through cascade."
         ),
         "bypass_empty": "The list is empty — everything goes through cascade.",
+        "lan_direct": "Local network direct",
+        "lan_direct_hint": "Addresses in 10.x, 172.16–31.x, and 192.168 skip the cascade.",
         "add_program": "Add program",
         "remove": "Remove",
         "add_server": "Add server",
@@ -109,6 +114,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "add_config_first": "Add a configuration first.",
         "skip_tun": "Tun connect is skipped for this launch.",
         "tun_admin": "Allow the connection helper once. After that, Windows will not ask again.",
+        "tun_helper_failed": "The connection helper did not start.",
         "update_title": "Update",
         "update_body": "A client update is available. Do you want to update now?",
         "update_yes": "Yes",

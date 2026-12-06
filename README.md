@@ -6,7 +6,7 @@
 
 Older and newer versions are on that page.
 
-Windows desktop app named DarkM cascade-client, version 0.0.2fix.
+Windows desktop app named DarkM cascade-client, version 0.0.2fix2.
 
 `CascadeSetup.exe` is the installer. It fetches the signed zip from this release.
 

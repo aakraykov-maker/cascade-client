@@ -10,6 +10,7 @@ Do not commit sing-box.exe.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import shutil
@@ -194,6 +195,43 @@ def _tun_inet() -> str:
     return "%d.%d.%d.%d/30" % tuple(raw)
 
 
+LAN_DIRECT_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+
+
+def tun_network() -> ipaddress.IPv4Network:
+    return ipaddress.ip_interface(_tun_inet()).network
+
+
+def lan_direct_cidrs(server_host: str) -> list[str]:
+    """RFC1918 destinations for LAN-direct. Omits the TUN subnet and the server host."""
+    skip: list[ipaddress.IPv4Network] = [tun_network()]
+    try:
+        host_ip = ipaddress.ip_address((server_host or "").strip())
+        if isinstance(host_ip, ipaddress.IPv4Address):
+            skip.append(ipaddress.ip_network(f"{host_ip}/32"))
+    except ValueError:
+        pass
+    result: list[str] = []
+    for net in LAN_DIRECT_NETS:
+        pieces: list[ipaddress.IPv4Network] = [net]
+        for excluded in skip:
+            nxt: list[ipaddress.IPv4Network] = []
+            for piece in pieces:
+                if excluded.subnet_of(piece):
+                    nxt.extend(piece.address_exclude(excluded))
+                elif piece.subnet_of(excluded):
+                    continue
+                else:
+                    nxt.append(piece)
+            pieces = nxt
+        result.extend(str(piece) for piece in pieces)
+    return result
+
+
 TUN_INTERFACE_NAME = "cascade"
 READY_LOG = "sing-box started"
 TUN_READY_LOG = "inbound/tun"
@@ -228,23 +266,36 @@ def log_shows_engine_ready(text: str) -> bool:
     return TUN_READY_LOG in lower and "started" in lower
 
 
-def wait_for_engine_ready(stream: IO[bytes], timeout: float = 20.0) -> None:
+def wait_for_engine_ready(
+    stream: IO[bytes],
+    timeout: float = 20.0,
+    *,
+    keep_draining: bool = False,
+) -> None:
+    """Block until the engine log shows it started.
+
+    When keep_draining is True, keep reading after that so the stderr pipe
+    cannot fill and stall the engine.
+    """
     ready = threading.Event()
     errors: list[BaseException] = []
 
     def reader() -> None:
         buf = ""
         try:
-            while not ready.is_set():
+            while True:
                 line = stream.readline()
                 if not line:
+                    if ready.is_set():
+                        return
                     time.sleep(0.05)
                     continue
                 piece = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
                 buf += piece
-                if log_shows_engine_ready(buf):
+                if not ready.is_set() and log_shows_engine_ready(buf):
                     ready.set()
-                    return
+                    if not keep_draining:
+                        return
         except BaseException as exc:
             errors.append(exc)
             ready.set()
@@ -287,6 +338,7 @@ def build_singbox_config(
     bypass_paths: list[str] | None = None,
     *,
     steal_default: bool = False,
+    lan_direct: bool = False,
 ) -> dict:
     server_cidr = f"{profile.host}/32"
     rules: list[dict] = [
@@ -296,8 +348,11 @@ def build_singbox_config(
             "sniffer": ["tls", "http", "quic"],
         },
         {"ip_cidr": [server_cidr], "outbound": "direct"},
-        {"ip_is_private": True, "outbound": "direct"},
     ]
+    if lan_direct:
+        lan_cidrs = lan_direct_cidrs(profile.host)
+        if lan_cidrs:
+            rules.append({"ip_cidr": lan_cidrs, "outbound": "direct"})
     names = process_names(bypass_paths)
     if names:
         # These exe names leave through the physical NIC. Everything else stays on proxy.
@@ -407,9 +462,12 @@ def write_runtime_config(
     bypass_paths: list[str] | None = None,
     *,
     steal_default: bool = False,
+    lan_direct: bool = False,
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    payload = build_singbox_config(profile, bypass_paths, steal_default=steal_default)
+    payload = build_singbox_config(
+        profile, bypass_paths, steal_default=steal_default, lan_direct=lan_direct
+    )
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     try:
         os.chmod(dest, 0o600)
@@ -441,7 +499,7 @@ def start_engine_when_ready(
     try:
         if proc.stderr is None:
             raise RuntimeError("engine has no log")
-        wait_for_engine_ready(proc.stderr)
+        wait_for_engine_ready(proc.stderr, keep_draining=True)
         if proc.poll() is not None:
             raise RuntimeError("engine exited before ready")
     except Exception:

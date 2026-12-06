@@ -32,7 +32,7 @@ ALLOWED_HOSTS = frozenset(
     }
 )
 REPO_PATH_HOSTS = frozenset({"api.github.com", "github.com", "codeload.github.com"})
-USER_AGENT = "DarkM-cascade-client/0.0.2fix"
+USER_AGENT = "DarkM-cascade-client/0.0.2fix4"
 CTX = ssl.create_default_context()
 
 

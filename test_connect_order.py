@@ -7,14 +7,18 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import time
+
 from engine import (
     VlessProfile,
     build_singbox_config,
     connect_sequence,
     drop_leftover_tun,
     failure_cleanup_sequence,
+    lan_direct_cidrs,
     log_shows_engine_ready,
     may_steal_default_route,
+    tun_network,
     wait_for_engine_ready,
 )
 from i18n import t
@@ -37,8 +41,8 @@ def _sample() -> VlessProfile:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.2fix", "APP_VERSION")
-    expect(version_text() == "ver. 0.0.2fix", "version_text")
+    expect(APP_VERSION == "0.0.2fix4", "APP_VERSION")
+    expect(version_text() == "ver. 0.0.2fix4", "version_text")
     expect(is_newer("0.0.2fix", "0.0.2"), "0.0.2fix newer than 0.0.2")
     expect(t("update_body", "ru") == "Вам доступно обновление клиента. Хотите обновиться сейчас?", "ru update")
     expect(not may_steal_default_route(path_ready=False), "no steal before path")
@@ -64,6 +68,27 @@ def main() -> int:
     expect(not log_shows_engine_ready("INFO something else"), "not ready")
     wait_for_engine_ready(io.BytesIO(b"INFO inbound/tun[tun-in]: started\n"))
     wait_for_engine_ready(io.BytesIO(b"INFO sing-box started (0.02s)\n"))
+
+    class CountStream:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self.chunks = list(chunks)
+            self.reads = 0
+
+        def readline(self) -> bytes:
+            self.reads += 1
+            if self.chunks:
+                return self.chunks.pop(0)
+            time.sleep(0.02)
+            return b""
+
+    drained = CountStream(
+        [b"INFO sing-box started (0.01s)\n", b"INFO leftover line that must be read\n"]
+    )
+    wait_for_engine_ready(drained, keep_draining=True)
+    deadline = time.time() + 1.0
+    while drained.reads < 3 and time.time() < deadline:
+        time.sleep(0.02)
+    expect(drained.reads >= 3, "stderr must keep draining after ready")
     with TemporaryDirectory() as raw:
         dest = Path(raw) / "run.json"
         from engine import write_runtime_config
@@ -71,6 +96,44 @@ def main() -> int:
         write_runtime_config(_sample(), dest, steal_default=False)
         loaded = json.loads(dest.read_text(encoding="utf-8"))
         expect(loaded["inbounds"][0]["auto_route"] is False, "written idle tun")
+    off = build_singbox_config(_sample(), [], lan_direct=False)
+    off_rules = off["route"]["rules"]
+    expect(not any(rule.get("ip_is_private") for rule in off_rules), "off has no ip_is_private")
+    expect(
+        not any("10.0.0.0/8" in (rule.get("ip_cidr") or []) for rule in off_rules),
+        "off has no LAN cidrs",
+    )
+    on = build_singbox_config(_sample(), [], lan_direct=True)
+    lan_rules = [
+        rule
+        for rule in on["route"]["rules"]
+        if "10.0.0.0/8" in (rule.get("ip_cidr") or [])
+    ]
+    expect(len(lan_rules) == 1, "on has one LAN rule")
+    lan_cidrs = lan_rules[0]["ip_cidr"]
+    expect("10.0.0.0/8" in lan_cidrs, "10/8")
+    expect("192.168.0.0/16" in lan_cidrs, "192.168/16")
+    tun = str(tun_network())
+    expect(tun not in lan_cidrs, "tun subnet not in LAN direct")
+    expect(not any(rule.get("ip_is_private") for rule in on["route"]["rules"]), "on uses cidrs not ip_is_private")
+    lan_host = VlessProfile(
+        host="192.168.1.10",
+        port=443,
+        uuid="00000000-0000-0000-0000-000000000000",
+        remark="t",
+    )
+    hosted = build_singbox_config(lan_host, [], lan_direct=True)
+    hosted_lan = next(
+        rule for rule in hosted["route"]["rules"] if "10.0.0.0/8" in (rule.get("ip_cidr") or [])
+    )
+    expect("192.168.1.10/32" not in hosted_lan["ip_cidr"], "server host omitted from LAN rule")
+    expect(
+        any(rule.get("ip_cidr") == ["192.168.1.10/32"] for rule in hosted["route"]["rules"]),
+        "server still has its own direct rule",
+    )
+    expect("10.0.0.0/8" in lan_direct_cidrs("example.invalid"), "hostname server still gets LAN cidrs")
+    ui_src = Path(__file__).with_name("ui.py").read_text(encoding="utf-8")
+    expect('t("nav_home")' in ui_src and "show(\"home\")" in ui_src, "settings can return home")
     print("connect order tests ok")
     return 0
 

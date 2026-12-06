@@ -22,7 +22,13 @@ def expect(cond: bool, msg: str) -> None:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.2fix", "APP_VERSION")
+    expect(APP_VERSION == "0.0.2fix4", "APP_VERSION")
+    expect(parse_version("0.0.2fix3") == (0, 0, 2, "fix", 3), "parse 0.0.2fix3")
+    expect(parse_version("0.0.2fix4") == (0, 0, 2, "fix", 4), "parse 0.0.2fix4")
+    expect(compare("0.0.2fix2", "0.0.2fix3") == -1, "0.0.2fix2 < 0.0.2fix3")
+    expect(compare("0.0.2fix3", "0.0.2fix4") == -1, "0.0.2fix3 < 0.0.2fix4")
+    expect(is_newer("0.0.2fix3", "0.0.2fix2"), "0.0.2fix3 newer remote")
+    expect(is_newer("0.0.2fix4", "0.0.2fix3"), "0.0.2fix4 newer remote")
     expect(parse_version("0.0.2") == (0, 0, 2), "parse 0.0.2")
     expect(parse_version("v0.0.2") == (0, 0, 2), "parse v0.0.2")
     expect(parse_version("0.0.2fix") == (0, 0, 2, "fix"), "parse 0.0.2fix")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import sys
 import threading
@@ -230,6 +231,8 @@ class CascadeUI:
         self.page = "home"
         self._connected = False
         self._connect_state = "off"
+        self._connect_pulse = 0
+        self._connect_anim = 0
         self._update_checked = False
         root.title(f"{APP_NAME}  {version_text()}")
         root.geometry("420x760")
@@ -271,14 +274,6 @@ class CascadeUI:
         )
         self.version_lbl.pack(pady=(2, 0))
 
-        self.body = tk.Frame(self.root, bg=BG)
-        self.body.pack(fill="both", expand=True, padx=20, pady=8)
-
-        self.home = tk.Frame(self.body, bg=BG)
-        self.settings = tk.Frame(self.body, bg=BG)
-        self._build_home()
-        self._build_settings()
-
         nav_wrap = tk.Frame(self.root, bg=LINE)
         nav_wrap.pack(fill="x", side="bottom")
         tk.Frame(nav_wrap, bg=CYAN_DIM, height=1).pack(fill="x")
@@ -311,6 +306,13 @@ class CascadeUI:
         )
         self.nav_home.pack(side="left", expand=True, fill="both")
         self.nav_settings.pack(side="left", expand=True, fill="both")
+
+        self.body = tk.Frame(self.root, bg=BG)
+        self.body.pack(fill="both", expand=True, padx=20, pady=8)
+        self.home = tk.Frame(self.body, bg=BG)
+        self.settings = tk.Frame(self.body, bg=BG)
+        self._build_home()
+        self._build_settings()
         self.show("home")
 
     def _on_language(self) -> None:
@@ -448,12 +450,14 @@ class CascadeUI:
         connected = getattr(self, "_connect_state", "off")
         auto = bool(self.autostart_var.get()) if hasattr(self, "autostart_var") else True
         ac = bool(self.autoconnect_var.get()) if hasattr(self, "autoconnect_var") else True
+        lan = bool(self.lan_direct_var.get()) if hasattr(self, "lan_direct_var") else False
         page = self.page
         for child in self.root.winfo_children():
             child.destroy()
         self._build()
         self.autostart_var.set(auto)
         self.autoconnect_var.set(ac)
+        self.lan_direct_var.set(lan)
         self.english_var.set(get_language() == "en")
         self.draw_connect(connected)
         self.show(page)
@@ -526,8 +530,11 @@ class CascadeUI:
         )
 
     def _build_settings(self) -> None:
+        self._ghost_button(
+            self.settings, t("nav_home"), lambda: self.show("home")
+        ).pack(fill="x", pady=(8, 0))
         card = tk.Frame(self.settings, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
-        card.pack(fill="x", pady=(24, 8))
+        card.pack(fill="x", pady=(16, 8))
         row1 = tk.Frame(card, bg=CARD)
         row1.pack(fill="x", padx=16, pady=(16, 8))
         texts1 = tk.Frame(row1, bg=CARD)
@@ -630,6 +637,28 @@ class CascadeUI:
             anchor="w",
         ).pack(fill="x")
 
+        lan_row = tk.Frame(self.settings, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
+        lan_row.pack(fill="x", pady=(8, 0))
+        lan_inner = tk.Frame(lan_row, bg=CARD)
+        lan_inner.pack(fill="x", padx=16, pady=12)
+        lan_texts = tk.Frame(lan_inner, bg=CARD)
+        lan_texts.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            lan_texts, text=t("lan_direct"), bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w"
+        ).pack(fill="x")
+        tk.Label(
+            lan_texts,
+            text=t("lan_direct_hint"),
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+            anchor="w",
+            wraplength=280,
+            justify="left",
+        ).pack(fill="x")
+        self.lan_direct_var = tk.BooleanVar(value=False)
+        Switch(lan_inner, self.lan_direct_var, command=self.controller.on_lan_direct).pack(side="right")
+
         self._bypass_paths: list[str] = []
         self.bypass_host = tk.Frame(self.settings, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
         self.bypass_host.pack(fill="x", pady=(8, 8))
@@ -688,6 +717,25 @@ class CascadeUI:
             state = "off"
         self._connect_state = state
         self._connected = state == "on"
+        if state == "connecting":
+            self._connect_pulse = 0
+            self._connect_anim += 1
+            token = self._connect_anim
+            self._paint_connect()
+            self.root.after(40, lambda: self._tick_connect(token))
+            return
+        self._connect_anim += 1
+        self._paint_connect()
+
+    def _tick_connect(self, token: int) -> None:
+        if token != self._connect_anim or self._connect_state != "connecting":
+            return
+        self._connect_pulse = (self._connect_pulse + 1) % 360
+        self._paint_connect()
+        self.root.after(40, lambda: self._tick_connect(token))
+
+    def _paint_connect(self) -> None:
+        state = self._connect_state
         c = self.connect_canvas
         c.delete("all")
         cx, cy, r = 98, 98, 62
@@ -698,13 +746,18 @@ class CascadeUI:
             icon = CYAN
             status = t("status_on")
             status_fg = CYAN
+            ring_width = 3
         elif state == "connecting":
-            halos = (("#101820", 88), ("#0a3348", 76))
-            ring = CYAN_DIM
+            wave = 0.5 + 0.5 * math.sin(self._connect_pulse * math.pi / 18)
+            outer = 82 + int(10 * wave)
+            mid = 72 + int(6 * wave)
+            halos = (("#101820", outer), ("#0a3348", mid))
+            ring = CYAN if wave > 0.45 else CYAN_DIM
             fill = CARD
-            icon = CYAN_DIM
+            icon = CYAN if wave > 0.45 else CYAN_DIM
             status = t("status_connecting")
-            status_fg = CYAN_DIM
+            status_fg = CYAN
+            ring_width = 3 + int(2 * wave)
         else:
             halos = (("#101820", 88), ("#15202c", 76))
             ring = "#2a4d66"
@@ -712,16 +765,22 @@ class CascadeUI:
             icon = BLUE
             status = t("status_off")
             status_fg = TEXT
+            ring_width = 3
         for color, radius in halos:
             c.create_oval(cx - radius, cy - radius, cx + radius, cy + radius, fill=color, outline="")
-        c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=ring, width=3, fill=fill)
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=ring, width=ring_width, fill=fill)
+        sweep = 280
+        start = 230
+        if state == "connecting":
+            start = (230 + self._connect_pulse * 8) % 360
+            sweep = 220
         c.create_arc(
             cx - 28,
             cy - 24,
             cx + 28,
             cy + 32,
-            start=230,
-            extent=280,
+            start=start,
+            extent=sweep,
             style=tk.ARC,
             outline=icon,
             width=6,
