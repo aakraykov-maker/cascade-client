@@ -284,9 +284,56 @@ def failure_cleanup_sequence() -> tuple[str, ...]:
 
 
 def leftover_tun_commands() -> tuple[tuple[str, ...], ...]:
+    """Remove split-default routes and the named TUN so the physical path works again."""
     name = TUN_INTERFACE_NAME
+    tun_net = str(tun_network())
     return (
-        ("netsh", "interface", "set", "interface", f"name={name}", "admin=disabled"),
+        (
+            "netsh",
+            "interface",
+            "ipv4",
+            "delete",
+            "route",
+            "prefix=0.0.0.0/1",
+            f"interface={name}",
+        ),
+        (
+            "netsh",
+            "interface",
+            "ipv4",
+            "delete",
+            "route",
+            "prefix=128.0.0.0/1",
+            f"interface={name}",
+        ),
+        (
+            "netsh",
+            "interface",
+            "ipv4",
+            "delete",
+            "route",
+            "prefix=0.0.0.0/0",
+            f"interface={name}",
+        ),
+        (
+            "netsh",
+            "interface",
+            "ipv4",
+            "delete",
+            "route",
+            f"prefix={tun_net}",
+            f"interface={name}",
+        ),
+        ("netsh", "interface", "set", "interface", f"name={name}", "admin=DISABLED"),
+        (
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            (
+                "Remove-NetAdapter -Name "
+                f"'{name}' -Confirm:$false -ErrorAction SilentlyContinue"
+            ),
+        ),
     )
 
 

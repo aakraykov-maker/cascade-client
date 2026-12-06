@@ -8,12 +8,15 @@ import sys
 import uuid
 import winreg
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from i18n import t
 
 APP_NAME = "DarkM cascade-client"
 RUN_VALUE = "CascadeClient"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+_APPROVED_ENABLED = bytes([0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
 
 
 def data_dir() -> Path:
@@ -39,7 +42,6 @@ def default_settings() -> dict:
         "bypass_exes": [],
         "language": "ru",
         "lan_direct": False,
-        "minimize_on_close": False,
     }
 
 
@@ -65,10 +67,10 @@ def load_settings() -> dict:
     data["bypass_exes"] = _clean_bypass(loaded.get("bypass_exes"))
     data["language"] = _parse_language(loaded.get("language"))
     data["lan_direct"] = bool(loaded.get("lan_direct", False))
-    data["minimize_on_close"] = bool(loaded.get("minimize_on_close", False))
     for key, value in loaded.items():
         if key not in data:
             data[key] = value
+    data.pop("minimize_on_close", None)
     return data
 
 
@@ -138,6 +140,7 @@ def save_settings(data: dict) -> None:
             pass
     merged.update(data)
     merged["language"] = _parse_language(merged.get("language"))
+    merged.pop("minimize_on_close", None)
     if "bypass_exes" in merged:
         merged["bypass_exes"] = _clean_bypass(merged.get("bypass_exes"))
     path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -147,15 +150,35 @@ def save_settings(data: dict) -> None:
         pass
 
 
+def launch_executable() -> str:
+    if getattr(sys, "frozen", False):
+        return sys.executable
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    if pythonw.is_file():
+        return str(pythonw)
+    return sys.executable
+
+
 def launch_command() -> str:
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
     script = Path(__file__).resolve().parent / "app.py"
-    return f'"{sys.executable}" "{script}"'
+    return f'"{launch_executable()}" "{script}"'
+
+
+def _set_startup_approved(enabled: bool) -> None:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, APPROVED_KEY) as key:
+        if enabled:
+            winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_BINARY, _APPROVED_ENABLED)
+            return
+        try:
+            winreg.DeleteValue(key, RUN_VALUE)
+        except FileNotFoundError:
+            pass
 
 
 def apply_autostart(enabled: bool) -> None:
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
         if enabled:
             winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, launch_command())
         else:
@@ -163,15 +186,40 @@ def apply_autostart(enabled: bool) -> None:
                 winreg.DeleteValue(key, RUN_VALUE)
             except FileNotFoundError:
                 pass
+    _set_startup_approved(enabled)
 
 
-def autostart_is_registered() -> bool:
+def autostart_run_command() -> str:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ) as key:
             value, _ = winreg.QueryValueEx(key, RUN_VALUE)
-            return bool(value)
+            return str(value or "")
     except OSError:
-        return False
+        return ""
+
+
+def set_autostart_run_command(command: str) -> None:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+        winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, command)
+
+
+def autostart_is_registered() -> bool:
+    return bool(autostart_run_command())
+
+
+def autostart_approved_first_byte() -> int | None:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPROVED_KEY, 0, winreg.KEY_READ) as key:
+            value, kind = winreg.QueryValueEx(key, RUN_VALUE)
+    except OSError:
+        return None
+    if kind != winreg.REG_BINARY or not value:
+        return None
+    return int(value[0])
+
+
+def autostart_is_approved() -> bool:
+    return autostart_approved_first_byte() == 0x02
 
 
 def add_profile(data: dict, name: str, body: str) -> str:
@@ -231,3 +279,20 @@ def active_profile(data: dict) -> dict | None:
     if data.get("profiles"):
         return data["profiles"][0]
     return None
+
+
+ADMIN_PROFILE_NAME = "admin"
+
+
+def is_admin_vpn_config(profile: dict | None) -> bool:
+    """True when this VPN config is the owner profile named admin (remark / stored name)."""
+    if not isinstance(profile, dict):
+        return False
+    name = str(profile.get("name") or "").strip()
+    if name.casefold() == ADMIN_PROFILE_NAME:
+        return True
+    body = str(profile.get("body") or "").strip()
+    if not body:
+        return False
+    remark = unquote(urlparse(body).fragment or "").strip()
+    return remark.casefold() == ADMIN_PROFILE_NAME

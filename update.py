@@ -12,20 +12,20 @@ import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
 
+from github_release import list_releases
 from payload_security import (
     ASSET_NAME,
     GITHUB_OWNER,
     GITHUB_REPO,
     PayloadError,
     SIG_NAME,
-    api_json,
     asset_download_url,
     download_url,
     find_named_asset,
     sibling_sig_path,
     verify_files,
 )
-from version import is_newer
+from version import is_newer, is_test_version
 
 REPO = f"{GITHUB_OWNER}/{GITHUB_REPO}"
 LATEST_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -74,34 +74,100 @@ def offer_from_release(payload: object, local_version: str) -> UpdateOffer | Non
     )
 
 
-def check_for_update_status(local_version: str) -> UpdateCheckStatus:
+def github_latest_payload(releases: list[object]) -> dict | None:
+    """Same selection old clients get from /releases/latest: newest non-draft, non-prerelease."""
+    best: dict | None = None
+    best_created = ""
+    for item in releases:
+        if not isinstance(item, dict):
+            continue
+        if item.get("draft") or item.get("prerelease"):
+            continue
+        created = str(item.get("published_at") or item.get("created_at") or "")
+        if best is None or created > best_created:
+            best = item
+            best_created = created
+    return best
+
+
+def release_eligible(item: dict, *, allow_test: bool) -> bool:
+    if item.get("draft"):
+        return False
+    tag = str(item.get("tag_name") or "")
+    if is_test_version(tag):
+        return bool(allow_test)
+    if item.get("prerelease"):
+        return False
+    return True
+
+
+def pick_offer(
+    releases: list[object],
+    local_version: str,
+    *,
+    allow_test: bool,
+) -> UpdateOffer | None:
+    best: UpdateOffer | None = None
+    for raw in releases:
+        if not isinstance(raw, dict):
+            continue
+        if not release_eligible(raw, allow_test=allow_test):
+            continue
+        offer = offer_from_release(raw, local_version)
+        if offer is None:
+            continue
+        if best is None or is_newer(offer.version, best.version):
+            best = offer
+    return best
+
+
+def check_for_update_status(
+    local_version: str,
+    *,
+    allow_test: bool = False,
+) -> UpdateCheckStatus:
     try:
-        payload = api_json(LATEST_URL)
-        return UpdateCheckStatus(offer_from_release(payload, local_version), failed=False)
+        releases = list_releases()
+        return UpdateCheckStatus(
+            pick_offer(releases, local_version, allow_test=allow_test),
+            failed=False,
+        )
     except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError, TypeError, PayloadError):
         return UpdateCheckStatus(None, failed=True)
 
 
-def check_for_update(local_version: str) -> UpdateOffer | None:
-    return check_for_update_status(local_version).offer
+def check_for_update(local_version: str, *, allow_test: bool = False) -> UpdateOffer | None:
+    return check_for_update_status(local_version, allow_test=allow_test).offer
 
 
 def _updater_script() -> Path:
     return Path(__file__).resolve().parent / "updater.py"
 
 
-def apply_update(offer: UpdateOffer, install_dir: str | Path) -> None:
+def apply_update(offer: UpdateOffer, install_dir: str | Path, on_stage=None) -> None:
+    def stage(name: str, done: int = 0, total: int = 0) -> None:
+        if on_stage is not None:
+            on_stage(name, done, total)
+
     dest = Path(install_dir)
     staging = Path(tempfile.mkdtemp(prefix="cascade-payload-"))
     zip_path = staging / ASSET_NAME
     sig_path = sibling_sig_path(zip_path)
     try:
-        zip_path.write_bytes(download_url(offer.download_url))
+        stage("download", 0, 0)
+        zip_path.write_bytes(
+            download_url(
+                offer.download_url,
+                progress=lambda done, total: stage("download", done, total),
+            )
+        )
         sig_path.write_bytes(download_url(offer.signature_url))
+        stage("verify", 0, 0)
         verify_files(zip_path, sig_path)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+    stage("install", 0, 0)
     if getattr(sys, "frozen", False):
         cmd = [
             sys.executable,
@@ -123,6 +189,7 @@ def apply_update(offer: UpdateOffer, install_dir: str | Path) -> None:
         close_fds=True,
         creationflags=CREATE_NO_WINDOW,
     )
+    stage("restart", 0, 0)
 
 
 def _self_test_parse() -> None:

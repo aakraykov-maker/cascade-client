@@ -20,7 +20,7 @@ def expect(cond: bool, msg: str) -> None:
 
 
 def _method(src: str, name: str) -> str:
-    token = f"def {name}"
+    token = f"def {name}("
     start = src.find(token)
     expect(start >= 0, f"missing {name}")
     rest = src[start + len(token) :]
@@ -42,6 +42,17 @@ def main() -> int:
     expect("/F" in args, "replace with /F")
     expect("--engine-helper" in " ".join(args), "helper flag")
     helper_src = ROOT.joinpath("engine_helper.py").read_text(encoding="utf-8")
+    install = _method(helper_src, "install_helper_elevated")
+    expect("_allow_helper_task_on_battery" in install, "battery flags after create")
+    expect(
+        install.find("returncode") < install.find("_allow_helper_task_on_battery"),
+        "flags only after successful create",
+    )
+    allow = _method(helper_src, "_allow_helper_task_on_battery")
+    expect("DisallowStartIfOnBatteries" in allow, "allow start on battery")
+    expect("StopIfGoingOnBatteries" in allow, "do not stop on battery")
+    expect("$false" in allow, "both battery settings are false")
+    expect("TASK_NAME" in allow, "same DarkMCascadeEngine task")
     expect("multiprocessing" not in helper_src, "no multiprocessing pipe")
     expect("127.0.0.1" in helper_src, "loopback helper")
     expect('"/End"' in helper_src, "dead helper is ended")
@@ -64,6 +75,21 @@ def main() -> int:
     expect("request_install_helper" in ensure, "dead task is replaced if /Run fails")
     expect("helper_task_exists" not in ensure, "existing task is not a hard stop")
     expect("start_engine" not in ensure, "GUI does not start sing-box")
+    expect("recover_stale_path" in ensure, "stale tun recovered before watch")
+    expect(ensure.find("recover_stale_path") < ensure.find("_watch_gui"), "recover before watch")
+    serve_src = _method(helper_src, "serve")
+    expect("threading.Thread" in serve_src, "helper accepts ping while start runs")
+    expect("drop_leftover_tun" in serve_src, "helper boot drops leftover tun")
+    expect("def teardown_vpn_session" in helper_src, "quit teardown API")
+    expect("def recover_stale_path" in helper_src, "crash recover API")
+    expect('op == "recover"' in helper_src, "recover helper op")
+    start_src = _method(helper_src, "_start_locked")
+    expect("_stop_locked" in start_src, "start tears down leftover first")
+    expect("_probe_path" in start_src, "probe after leftover drop")
+    expect(start_src.find("_stop_locked") < start_src.find("_probe_path"), "drop before probe")
+    quit_src = _method(app_src, "_request_stop_and_destroy")
+    expect("join(" in quit_src, "quit waits for teardown")
+    expect("teardown_vpn_session" in app_src, "controller uses teardown API")
     ui_src = ROOT.joinpath("ui.py").read_text(encoding="utf-8")
     expect("_tick_connect" in ui_src, "connect button animation")
     print("engine helper tests ok")

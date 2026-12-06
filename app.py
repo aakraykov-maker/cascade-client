@@ -6,6 +6,7 @@ import ctypes
 import os
 import sys
 import threading
+import time
 from ctypes import wintypes
 from pathlib import Path
 
@@ -26,8 +27,10 @@ from engine_helper import (
     helper_task_exists,
     install_helper_elevated,
     ping_helper,
+    recover_stale_path,
     request_install_helper,
     serve as serve_engine_helper,
+    teardown_vpn_session,
     try_run_existing_task,
     wait_for_helper,
 )
@@ -38,8 +41,13 @@ from store import (
     add_bypass_exe,
     add_profile,
     apply_autostart,
+    autostart_approved_first_byte,
+    autostart_is_approved,
     autostart_is_registered,
+    autostart_run_command,
     get_language,
+    launch_command,
+    set_autostart_run_command,
     load_settings,
     remove_bypass_exe,
     remove_profile,
@@ -57,6 +65,16 @@ _WM_TRAY = 0x8001
 _WM_LBUTTONUP = 0x0202
 _WM_LBUTTONDBLCLK = 0x0203
 _WM_RBUTTONUP = 0x0205
+_WM_NCLBUTTONDOWN = 0x00A1
+_WM_NCLBUTTONUP = 0x00A2
+_WM_SYSCOMMAND = 0x0112
+_WM_CLOSE = 0x0010
+_HTCLOSE = 20
+_SC_CLOSE = 0xF060
+_HWND_MESSAGE = -3
+_WM_DESTROY = 0x0002
+_ERROR_CLASS_ALREADY_EXISTS = 1410
+_TRAY_CLASS = "CascadeClientTrayWnd"
 _IMAGE_ICON = 1
 _LR_LOADFROMFILE = 0x0010
 _LR_DEFAULTSIZE = 0x0040
@@ -65,6 +83,22 @@ _LRESULT = ctypes.c_ssize_t
 _WNDPROC = ctypes.WINFUNCTYPE(
     _LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
 )
+CONNECT_CANCEL_LOCK_SEC = 2.0
+
+
+class _WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", _WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HCURSOR),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
 
 
 class _NOTIFYICONDATAW(ctypes.Structure):
@@ -125,27 +159,36 @@ class Controller:
         self.ui.autostart_var.set(bool(self.settings.get("autostart", True)))
         self.ui.autoconnect_var.set(bool(self.settings.get("autoconnect", True)))
         self.ui.lan_direct_var.set(bool(self.settings.get("lan_direct", False)))
-        if bool(self.settings.get("autostart", True)) != autostart_is_registered():
-            apply_autostart(bool(self.settings.get("autostart", True)))
+        if bool(self.settings.get("autostart", True)):
+            approved = autostart_approved_first_byte()
+            if approved is None:
+                apply_autostart(True)
+            elif approved == 0x02:
+                wanted = launch_command()
+                if autostart_run_command() != wanted:
+                    set_autostart_run_command(wanted)
+        elif autostart_is_registered():
+            apply_autostart(False)
         self.refresh_list()
         self.refresh_bypass()
         self._probe_token = 0
         self._tray_added = False
-        self._tray_hooked = False
+        self._tray_hwnd = 0
         self._tray_hicon = None
-        self._old_wndproc = None
-        self._wndproc_ref = None
+        self._tray_wndproc_ref = None
+        self._old_tray_wndproc = None
+        self._tray_wndclass = None
+        self._shell_hooked = False
+        self._old_shell_wndproc = None
+        self._shell_wndproc_ref = None
         self._in_tray = False
-        if hasattr(self.ui, "minimize_on_close_var"):
-            self.ui.minimize_on_close_var.set(bool(self.settings.get("minimize_on_close", False)))
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._connect_lock_until = 0.0
+        self._quitting = False
+        root.protocol("WM_DELETE_WINDOW", self._quit_app)
+        root.after(0, self._hook_shell_wndproc)
         root.after(500, self._tick_probe)
         if self.settings.get("autoconnect") and active_profile(self.settings):
             root.after(400, self.connect)
-
-    def on_minimize_on_close(self) -> None:
-        self.settings["minimize_on_close"] = bool(self.ui.minimize_on_close_var.get())
-        save_settings(self.settings)
 
     def refresh_list(self) -> None:
         self.ui.render_profiles(self.settings.get("profiles") or [], self.settings.get("active_id") or "")
@@ -274,6 +317,17 @@ class Controller:
         self._after_disconnect = self.connect
         self.disconnect()
 
+    def connect_lock_active(self) -> bool:
+        return self._busy and self.process is None and time.monotonic() < self._connect_lock_until
+
+    def on_connect_click(self) -> None:
+        if self._busy and self.process is None:
+            if self.connect_lock_active():
+                return
+            self.cancel_connect()
+            return
+        self.toggle_connection()
+
     def toggle_connection(self) -> None:
         if self._busy:
             return
@@ -281,6 +335,18 @@ class Controller:
             self.disconnect()
             return
         self.connect()
+
+    def cancel_connect(self) -> None:
+        if not self._busy or self.process is not None:
+            return
+        self._run_id += 1
+        run_id = self._run_id
+        self._connect_lock_until = 0.0
+        threading.Thread(target=self._cancel_connect_worker, args=(run_id,), daemon=True).start()
+
+    def _cancel_connect_worker(self, run_id: int) -> None:
+        self._stop_engine()
+        self.root.after(0, lambda rid=run_id: self._connect_failed(None, rid))
 
     def _ask_on_main(self, fn):
         box: list = []
@@ -304,9 +370,11 @@ class Controller:
 
     def _ensure_helper(self) -> None:
         if ping_helper():
+            recover_stale_path()
             self._watch_gui()
             return
         if try_run_existing_task():
+            recover_stale_path()
             self._watch_gui()
             return
         if self._scheduled_task_present():
@@ -317,6 +385,7 @@ class Controller:
         request_install_helper()
         if not wait_for_helper():
             raise RuntimeError(t("tun_helper_failed", get_language()))
+        recover_stale_path()
         self._watch_gui()
 
     def _lamp_busy(self) -> None:
@@ -335,6 +404,7 @@ class Controller:
         self._busy = True
         self._run_id += 1
         run_id = self._run_id
+        self._connect_lock_until = time.monotonic() + CONNECT_CANCEL_LOCK_SEC
         self.ui.draw_connect("connecting")
         self._lamp_busy()
         bypass = list(self.settings.get("bypass_exes") or [])
@@ -363,7 +433,7 @@ class Controller:
         return helper_call({"op": "wait"}, timeout=45.0)
 
     def _stop_engine(self) -> None:
-        helper_call({"op": "stop"}, timeout=8.0, retry=False)
+        teardown_vpn_session(timeout=20.0)
 
     def _fresh_start(self, cfg: Path, run_id: int) -> dict:
         self._stop_engine()
@@ -456,6 +526,7 @@ class Controller:
             return
         self.process = True
         self._busy = False
+        self._connect_lock_until = 0.0
         self.ui.draw_connect("on")
         self.ui.set_reach_lamp(True, connecting=False)
 
@@ -464,6 +535,7 @@ class Controller:
             return
         self._busy = False
         self.process = None
+        self._connect_lock_until = 0.0
         self.ui.draw_connect("off")
         self.ui.set_reach_lamp(False, connecting=False)
         if exc is not None:
@@ -479,7 +551,7 @@ class Controller:
         threading.Thread(target=self._disconnect_worker, args=(run_id,), daemon=True).start()
 
     def _disconnect_worker(self, run_id: int) -> None:
-        helper_call({"op": "stop"}, timeout=15.0, retry=False)
+        teardown_vpn_session(timeout=20.0)
         cfg = runtime_config_path()
         if cfg.is_file():
             try:
@@ -503,30 +575,33 @@ class Controller:
     def _tunnel_up(self) -> bool:
         return self.process is not None
 
-    def on_close(self) -> None:
-        if bool(self.settings.get("minimize_on_close", False)):
-            self._go_to_tray()
+    def hide_to_tray(self) -> None:
+        self._go_to_tray()
+
+    def _minimize_to_taskbar(self) -> None:
+        if self._in_tray:
             return
-        choice = self.ui.ask_close_choice()
-        if choice == "cancel":
-            return
-        if choice == "tray":
-            self._go_to_tray()
-            return
-        if choice == "quit":
-            self._quit_app()
+        try:
+            self.root.iconify()
+        except tk.TclError:
+            pass
 
     def _quit_app(self) -> None:
+        if self._quitting:
+            return
         if self._tunnel_up():
             if not self.ui.confirm_vpn_off():
                 return
+        self._quitting = True
         self._request_stop_and_destroy()
 
     def _request_stop_and_destroy(self) -> None:
         self._probe_token += 1
         self._run_id += 1
         self.process = None
-        threading.Thread(target=self._stop_engine, daemon=True).start()
+        stopper = threading.Thread(target=self._stop_engine, daemon=True)
+        stopper.start()
+        stopper.join(20.0)
         cfg = runtime_config_path()
         if cfg.is_file():
             try:
@@ -534,21 +609,33 @@ class Controller:
             except OSError:
                 pass
         self._remove_tray()
-        self._restore_wndproc()
+        self._destroy_tray_hwnd()
+        self._restore_shell_wndproc()
         self.root.destroy()
 
     def _go_to_tray(self) -> None:
         if not self._add_tray():
             return
+        self._restore_shell_wndproc()
         self._in_tray = True
-        self.root.withdraw()
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
 
     def _show_from_tray(self) -> None:
+        if not self._in_tray:
+            return
         self._in_tray = False
-        self.root.deiconify()
-        self.root.lift()
-        self.root.focus_force()
+        try:
+            self.root.deiconify()
+            self.root.update_idletasks()
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
         self._remove_tray()
+        self._hook_shell_wndproc()
 
     def _tray_menu(self) -> None:
         menu = tk.Menu(self.root, tearoff=0)
@@ -580,48 +667,162 @@ class Controller:
         fn.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
         return int(fn(hwnd, index, value) or 0)
 
-    def _hook_tray_wndproc(self, hwnd: int) -> bool:
-        if self._tray_hooked:
-            return True
+    def _call_window_proc(self, prev: int, h, msg, wparam, lparam):
+        call = ctypes.windll.user32.CallWindowProcW
+        call.restype = _LRESULT
+        call.argtypes = [
+            ctypes.c_void_p,
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        return call(prev, h, msg, wparam, lparam)
 
-        def wndproc(h, msg, wparam, lparam):
-            if msg == _WM_TRAY:
-                notify = int(lparam) & 0xFFFF
-                if notify in {_WM_LBUTTONUP, _WM_LBUTTONDBLCLK}:
-                    self.root.after(0, self._show_from_tray)
-                elif notify == _WM_RBUTTONUP:
-                    self.root.after(0, self._tray_menu)
-            call = ctypes.windll.user32.CallWindowProcW
-            call.restype = _LRESULT
-            call.argtypes = [
-                ctypes.c_void_p,
-                wintypes.HWND,
-                wintypes.UINT,
-                wintypes.WPARAM,
-                wintypes.LPARAM,
-            ]
-            return call(self._old_wndproc, h, msg, wparam, lparam)
+    def _def_window_proc(self, h, msg, wparam, lparam):
+        call = ctypes.windll.user32.DefWindowProcW
+        call.restype = _LRESULT
+        call.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        return call(h, msg, wparam, lparam)
 
-        self._wndproc_ref = _WNDPROC(wndproc)
-        previous = self._set_window_long_ptr(hwnd, _GWL_WNDPROC, ctypes.cast(self._wndproc_ref, ctypes.c_void_p).value)
-        if not previous:
-            self._wndproc_ref = None
-            return False
-        self._old_wndproc = previous
-        self._tray_hooked = True
-        return True
-
-    def _restore_wndproc(self) -> None:
-        if not self._tray_hooked or not self._old_wndproc:
+    def _hook_shell_wndproc(self) -> None:
+        if self._shell_hooked:
             return
         try:
             hwnd = self._toplevel_hwnd()
-            self._set_window_long_ptr(hwnd, _GWL_WNDPROC, self._old_wndproc)
+        except (tk.TclError, ValueError):
+            return
+        if not hwnd:
+            return
+
+        def wndproc(h, msg, wparam, lparam):
+            try:
+                if msg in {_WM_NCLBUTTONDOWN, _WM_NCLBUTTONUP} and int(wparam) == _HTCLOSE:
+                    self.root.after(0, self._minimize_to_taskbar)
+                    return 0
+                if msg == _WM_SYSCOMMAND and (int(wparam) & 0xFFF0) == _SC_CLOSE:
+                    self.root.after(0, self._quit_app)
+                    return 0
+                if msg == _WM_CLOSE:
+                    self.root.after(0, self._quit_app)
+                    return 0
+            except Exception:
+                pass
+            return self._call_window_proc(self._old_shell_wndproc, h, msg, wparam, lparam)
+
+        self._shell_wndproc_ref = _WNDPROC(wndproc)
+        previous = self._set_window_long_ptr(
+            hwnd, _GWL_WNDPROC, ctypes.cast(self._shell_wndproc_ref, ctypes.c_void_p).value
+        )
+        if not previous:
+            self._shell_wndproc_ref = None
+            return
+        self._old_shell_wndproc = previous
+        self._shell_hooked = True
+
+    def _restore_shell_wndproc(self) -> None:
+        if not self._shell_hooked or not self._old_shell_wndproc:
+            return
+        try:
+            hwnd = self._toplevel_hwnd()
+            self._set_window_long_ptr(hwnd, _GWL_WNDPROC, self._old_shell_wndproc)
         except (tk.TclError, OSError, ValueError):
             pass
-        self._tray_hooked = False
-        self._old_wndproc = None
-        self._wndproc_ref = None
+        self._shell_hooked = False
+        self._old_shell_wndproc = None
+        self._shell_wndproc_ref = None
+
+    def _ensure_tray_hwnd(self) -> int:
+        if self._tray_hwnd:
+            return int(self._tray_hwnd)
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        hinst = kernel32.GetModuleHandleW(None)
+
+        def wndproc(h, msg, wparam, lparam):
+            try:
+                if msg == _WM_TRAY:
+                    notify = int(lparam) & 0xFFFF
+                    if notify in {_WM_LBUTTONUP, _WM_LBUTTONDBLCLK}:
+                        self.root.after(0, self._show_from_tray)
+                    elif notify == _WM_RBUTTONUP:
+                        self.root.after(0, self._tray_menu)
+                    return 0
+            except Exception:
+                pass
+            return self._def_window_proc(h, msg, wparam, lparam)
+
+        self._tray_wndproc_ref = _WNDPROC(wndproc)
+        wndclass = _WNDCLASSW()
+        wndclass.lpfnWndProc = self._tray_wndproc_ref
+        wndclass.hInstance = hinst
+        wndclass.lpszClassName = _TRAY_CLASS
+        self._tray_wndclass = wndclass
+        kernel32.SetLastError(0)
+        atom = int(user32.RegisterClassW(ctypes.byref(wndclass)) or 0)
+        if not atom:
+            err = int(kernel32.GetLastError() or 0)
+            if err not in {0, _ERROR_CLASS_ALREADY_EXISTS}:
+                self._tray_wndproc_ref = None
+                self._tray_wndclass = None
+                return 0
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HWND,
+            wintypes.HMENU,
+            wintypes.HINSTANCE,
+            wintypes.LPVOID,
+        ]
+        hwnd = int(
+            user32.CreateWindowExW(
+                0,
+                _TRAY_CLASS,
+                "CascadeTray",
+                0,
+                0,
+                0,
+                0,
+                0,
+                wintypes.HWND(_HWND_MESSAGE),
+                None,
+                hinst,
+                None,
+            )
+            or 0
+        )
+        if not hwnd:
+            self._tray_wndproc_ref = None
+            self._tray_wndclass = None
+            return 0
+        self._tray_hwnd = hwnd
+        return hwnd
+
+    def _destroy_tray_hwnd(self) -> None:
+        hwnd = int(self._tray_hwnd or 0)
+        if hwnd:
+            try:
+                ctypes.windll.user32.DestroyWindow(hwnd)
+            except OSError:
+                pass
+        self._tray_hwnd = 0
+        self._old_tray_wndproc = None
+        self._tray_wndproc_ref = None
+        self._tray_wndclass = None
 
     def _load_tray_icon(self) -> int:
         if self._tray_hicon:
@@ -641,8 +842,8 @@ class Controller:
         return handle
 
     def _notify_icon(self, action: int) -> bool:
-        hwnd = self._toplevel_hwnd()
-        if action == _NIM_ADD and not self._hook_tray_wndproc(hwnd):
+        hwnd = self._ensure_tray_hwnd()
+        if not hwnd:
             return False
         data = _NOTIFYICONDATAW()
         data.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
@@ -651,10 +852,8 @@ class Controller:
         data.uFlags = _NIF_MESSAGE | _NIF_ICON | _NIF_TIP
         data.uCallbackMessage = _WM_TRAY
         data.hIcon = self._load_tray_icon()
-        tip = APP_NAME
-        data.szTip = tip[:127]
-        ok = bool(ctypes.windll.shell32.Shell_NotifyIconW(action, ctypes.byref(data)))
-        return ok
+        data.szTip = APP_NAME[:127]
+        return bool(ctypes.windll.shell32.Shell_NotifyIconW(action, ctypes.byref(data)))
 
     def _add_tray(self) -> bool:
         if self._tray_added:
@@ -692,7 +891,7 @@ def run_selftest() -> int:
     app = Controller(root)
     root.update_idletasks()
     root.update()
-    expected_title = f"DarkM cascade-client  ver. {version.APP_VERSION}"
+    expected_title = f"{APP_NAME}  ver. {version.APP_VERSION}"
     if root.title() != expected_title:
         root.destroy()
         print("selftest window mismatch")
@@ -717,10 +916,73 @@ def run_selftest() -> int:
     app.on_autoconnect()
     app.ui.autoconnect_var.set(True)
     app.on_autoconnect()
-    if not autostart_is_registered():
+    if not autostart_is_registered() or not autostart_is_approved():
         root.destroy()
         print("selftest autostart not registered")
         return 1
+    if autostart_run_command() != launch_command():
+        root.destroy()
+        print("selftest autostart command mismatch")
+        return 1
+    app.hide_to_tray()
+    root.update_idletasks()
+    root.update()
+    if not app._in_tray or not app._tray_hwnd or app._tray_wndproc_ref is None:
+        root.destroy()
+        print("selftest tray hide failed")
+        return 1
+    app._tray_wndproc_ref(app._tray_hwnd, _WM_TRAY, 1, _WM_LBUTTONUP)
+    root.update_idletasks()
+    root.update()
+    if app._in_tray:
+        root.destroy()
+        print("selftest tray restore from callback failed")
+        return 1
+    if hasattr(app.ui, "minimize_on_close_var") or hasattr(app, "on_minimize_on_close"):
+        root.destroy()
+        print("selftest minimize_on_close still present")
+        return 1
+    app.settings["minimize_on_close"] = True
+    tray_hits: list[int] = []
+    real_go = app._go_to_tray
+
+    def trap_go() -> None:
+        tray_hits.append(1)
+        real_go()
+
+    app._go_to_tray = trap_go  # type: ignore[method-assign]
+    app._minimize_to_taskbar()
+    root.update_idletasks()
+    app._go_to_tray = real_go  # type: ignore[method-assign]
+    if tray_hits:
+        root.destroy()
+        print("selftest X hid to tray")
+        return 1
+    if app.root.state() not in {"iconic", "icon"}:
+        root.destroy()
+        print("selftest minimize failed")
+        return 1
+    app.root.deiconify()
+    root.update_idletasks()
+    app._connect_lock_until = time.monotonic() + CONNECT_CANCEL_LOCK_SEC
+    app._busy = True
+    if not app.connect_lock_active():
+        root.destroy()
+        print("selftest connect lock inactive")
+        return 1
+    app.on_connect_click()
+    if not app._busy:
+        root.destroy()
+        print("selftest lockout allowed cancel")
+        return 1
+    before = app._run_id
+    app._connect_lock_until = 0.0
+    app.on_connect_click()
+    if app._run_id <= before:
+        root.destroy()
+        print("selftest cancel did not bump run")
+        return 1
+    app._busy = False
     ensure_engine()
     if icon_path() is None:
         root.destroy()

@@ -16,7 +16,7 @@ from payload_security import (
     download_url,
     find_named_asset,
 )
-from version import is_newer
+from version import is_newer, is_test_version
 
 PINNED_TAG = "v0.0.2"
 RELEASE_ASSET = ASSET_NAME
@@ -53,6 +53,8 @@ def newest_release(current: str) -> dict | None:
         if item.get("draft") or item.get("prerelease"):
             continue
         ver = release_version(item)
+        if is_test_version(ver):
+            continue
         if not ver or find_asset(item) is None or find_asset(item, SIG_NAME) is None:
             continue
         if is_newer(ver, current) and (best is None or is_newer(ver, best_ver)):

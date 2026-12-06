@@ -42,8 +42,8 @@ def _sample() -> VlessProfile:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.2fix8", "APP_VERSION")
-    expect(version_text() == "ver. 0.0.2fix8", "version_text")
+    expect(APP_VERSION == "0.0.3beta", "APP_VERSION")
+    expect(version_text() == "ver. 0.0.3beta", "version_text")
     expect(is_newer("0.0.2fix", "0.0.2"), "0.0.2fix newer than 0.0.2")
     expect(t("update_body", "ru") == "Вам доступно обновление клиента. Хотите обновиться сейчас?", "ru update")
     expect(not may_steal_default_route(path_ready=False), "no steal before path")
@@ -64,7 +64,12 @@ def main() -> int:
     expect(armed["inbounds"][0]["strict_route"] is False, "strict_route stays off")
     cmds = drop_leftover_tun(apply=False)
     expect(cmds[0][0] == "netsh", "cleanup is netsh")
-    expect("cascade" in " ".join(cmds[0]), "cleanup names tun iface")
+    joined = " ".join(" ".join(part) for part in cmds)
+    expect("cascade" in joined, "cleanup names tun iface")
+    expect("0.0.0.0/1" in joined, "drops split default 0/1")
+    expect("128.0.0.0/1" in joined, "drops split default 128/1")
+    expect("Remove-NetAdapter" in joined, "removes leftover tun adapter")
+    expect("-ErrorAction SilentlyContinue" in joined, "missing adapter is ignored")
     expect(log_shows_engine_ready("INFO sing-box started (0.01s)"), "ready marker")
     expect(not log_shows_engine_ready("INFO something else"), "not ready")
     wait_for_engine_ready(io.BytesIO(b"INFO inbound/tun[tun-in]: started\n"))

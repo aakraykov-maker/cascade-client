@@ -153,6 +153,7 @@ def write_uninstall_stub(install_dir: Path) -> None:
     lines = [
         "@echo off",
         "reg delete HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v CascadeClient /f >nul 2>&1",
+        "reg delete HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run /v CascadeClient /f >nul 2>&1",
         f'del /f /q "{desktop}" >nul 2>&1',
         f'rmdir /s /q "{start_dir}" >nul 2>&1',
         "cd /d %TEMP%",

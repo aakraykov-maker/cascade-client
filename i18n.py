@@ -16,10 +16,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "configs": "Конфигурации",
         "empty_profiles": "Нажмите + и вставьте ссылку vless://, которую вам выдали.",
         "autostart": "Автозапуск",
-        "autostart_hint": "Открывать Каскад вместе с Windows",
+        "autostart_hint": "Открывать VPN вместе с Windows",
         "autoconnect": "Автоподключение",
-        "autoconnect_hint": "Подключаться к каскаду при запуске программы",
-        "bypass_title": "Напрямую, без каскада",
+        "autoconnect_hint": "Подключаться к VPN при запуске программы",
+        "bypass_title": "Напрямую, без VPN",
         "bypass_hint": (
             "Только выбранные программы идут в интернет напрямую, "
             "через обычную сеть компьютера. "
@@ -30,7 +30,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "lan_direct_hint": (
             "Адреса 10.0.0.0/8, 172.16.0.0/12 и 192.168.0.0/16 идут напрямую "
             "для всех программ. Остальные адреса идут через VPN. "
-            "Адрес сервера каскада и подсеть TUN в это правило не входят."
+            "Адрес сервера VPN и подсеть TUN в это правило не входят."
         ),
         "add_program": "Добавить программу",
         "remove": "Убрать",
@@ -40,13 +40,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "paste_link": "Вставьте ссылку vless://",
         "cancel": "Отмена",
         "add": "Добавить",
-        "exe_dialog": "Программа вне каскада",
+        "exe_dialog": "Программа вне VPN",
         "exe_filter": "Программа",
         "pick_program": "Выберите программу в списке.",
         "language_label": "Язык",
         "language_hint": "English",
         "paste": "Вставить",
-        "default_name": "Каскад",
+        "default_name": "VPN",
         "need_exe": "Нужен файл программы .exe",
         "exe_exists": "Эта программа уже в списке.",
         "add_config_first": "Сначала добавьте конфигурацию.",
@@ -64,12 +64,16 @@ STRINGS: dict[str, dict[str, str]] = {
         "settings_exceptions": "Исключения",
         "settings_application": "Приложение",
         "settings_other": "Прочее",
-        "minimize_on_close": "Сворачивать в трей по крестику",
+        "hide_to_tray": "Свернуть",
         "retry_notice": "Стандартное время подключения истекло. Мы пробуем ещё раз.",
         "close_tray": "Свернуть в трей",
         "close_quit": "Выключить",
         "close_choice": "Свернуть программу в трей или выключить?",
-        "vpn_off_confirm": "Каскад включён и будет отключён.",
+        "vpn_off_confirm": "VPN включён и будет отключён.",
+        "update_stage_download": "Загрузка обновления…",
+        "update_stage_verify": "Проверка подписи…",
+        "update_stage_install": "Установка обновления…",
+        "update_stage_restart": "Перезапуск…",
         "err_need_link": "нужна ссылка vless://",
         "err_link_parts": "в ссылке нет сервера, порта или id",
         "err_uuid": "id в ссылке не похож на UUID",
@@ -101,7 +105,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "autostart": "Start with Windows",
         "autostart_hint": "Open Cascade when Windows starts",
         "autoconnect": "Connect on start",
-        "autoconnect_hint": "Connect to cascade when the program starts",
+        "autoconnect_hint": "Connect to the VPN when the program starts",
         "bypass_title": "Direct, without the VPN",
         "bypass_hint": (
             "Only the listed programs use the computer's usual network. "
@@ -112,7 +116,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "lan_direct_hint": (
             "Destinations in 10.0.0.0/8, 172.16.0.0/12, and 192.168.0.0/16 go direct "
             "for every program. Other destinations use the VPN. "
-            "The cascade server host and the TUN subnet are not in this rule."
+            "The VPN server host and the TUN subnet are not in this rule."
         ),
         "add_program": "Add program",
         "remove": "Remove",
@@ -122,7 +126,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "paste_link": "Paste the vless:// line",
         "cancel": "Cancel",
         "add": "Add",
-        "exe_dialog": "Program outside cascade",
+        "exe_dialog": "Program outside the VPN",
         "exe_filter": "Program",
         "pick_program": "Select a program in the list.",
         "language_label": "Language",
@@ -146,12 +150,16 @@ STRINGS: dict[str, dict[str, str]] = {
         "settings_exceptions": "Exceptions",
         "settings_application": "Application",
         "settings_other": "Other",
-        "minimize_on_close": "Minimize to tray when closing",
+        "hide_to_tray": "Minimize",
         "retry_notice": "The usual connection time has expired. We are trying again.",
         "close_tray": "Minimize to tray",
         "close_quit": "Turn off",
         "close_choice": "Minimize the program to the tray, or turn it off?",
-        "vpn_off_confirm": "The cascade is on and will be disconnected.",
+        "vpn_off_confirm": "VPN is on and will be disconnected.",
+        "update_stage_download": "Downloading the update…",
+        "update_stage_verify": "Checking the signature…",
+        "update_stage_install": "Installing the update…",
+        "update_stage_restart": "Restarting…",
         "err_need_link": "need a vless:// link",
         "err_link_parts": "the link has no server, port, or id",
         "err_uuid": "id in the link does not look like a UUID",

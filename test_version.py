@@ -9,6 +9,7 @@ from version import (
     APP_VERSION,
     compare,
     is_newer,
+    is_test_version,
     parse_version,
     read_program_version,
     strip_release_tag,
@@ -22,13 +23,14 @@ def expect(cond: bool, msg: str) -> None:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.2fix8", "APP_VERSION")
+    expect(APP_VERSION == "0.0.3beta", "APP_VERSION")
     expect(parse_version("0.0.2fix3") == (0, 0, 2, "fix", 3), "parse 0.0.2fix3")
     expect(parse_version("0.0.2fix4") == (0, 0, 2, "fix", 4), "parse 0.0.2fix4")
     expect(parse_version("0.0.2fix5") == (0, 0, 2, "fix", 5), "parse 0.0.2fix5")
     expect(parse_version("0.0.2fix6") == (0, 0, 2, "fix", 6), "parse 0.0.2fix6")
     expect(parse_version("0.0.2fix7") == (0, 0, 2, "fix", 7), "parse 0.0.2fix7")
     expect(parse_version("0.0.2fix8") == (0, 0, 2, "fix", 8), "parse 0.0.2fix8")
+    expect(parse_version("0.0.3beta") == (0, 0, 3, "beta"), "parse 0.0.3beta")
     expect(compare("0.0.2fix2", "0.0.2fix3") == -1, "0.0.2fix2 < 0.0.2fix3")
     expect(compare("0.0.2fix3", "0.0.2fix4") == -1, "0.0.2fix3 < 0.0.2fix4")
     expect(compare("0.0.2fix4", "0.0.2fix5") == -1, "0.0.2fix4 < 0.0.2fix5")
@@ -41,6 +43,16 @@ def main() -> int:
     expect(is_newer("0.0.2fix6", "0.0.2fix5"), "0.0.2fix6 newer remote")
     expect(is_newer("0.0.2fix7", "0.0.2fix6"), "0.0.2fix7 newer remote")
     expect(is_newer("0.0.2fix8", "0.0.2fix7"), "0.0.2fix8 newer remote")
+    expect(is_newer("0.0.3beta", "0.0.2fix8"), "0.0.3beta newer remote")
+    expect(is_newer("0.0.3betatest", "0.0.3beta"), "0.0.3betatest newer than 0.0.3beta")
+    expect(is_test_version("0.0.3betatest"), "0.0.3betatest is test")
+    expect(is_test_version("v0.0.3betatest"), "v tag test")
+    expect(is_test_version("0.0.3test"), "digit then test")
+    expect(is_test_version("0.0.2fixtest"), "fix then test")
+    expect(not is_test_version("0.0.3beta"), "beta is not test")
+    expect(not is_test_version("latest"), "latest is not test")
+    expect(not is_test_version("contest"), "contest is not test")
+    expect(not is_test_version("0.0.3beta-latest"), "latest suffix is not test")
     expect(parse_version("0.0.2") == (0, 0, 2), "parse 0.0.2")
     expect(parse_version("v0.0.2") == (0, 0, 2), "parse v0.0.2")
     expect(parse_version("0.0.2fix") == (0, 0, 2, "fix"), "parse 0.0.2fix")

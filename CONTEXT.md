@@ -6,7 +6,9 @@ Own Windows per-user app. Path `E:\Projects\cascade-client`. Not a build of amne
 
 Do **not** start the Cascade tunnel on this PC during tests or installs unless the user explicitly asks. Launching `Cascade.exe` can autoconnect and steal the network. Amnezia must stay. Silent reinstall over the per-user install is allowed. Starting the app or clicking Connect is **not**, unless they explicitly ask again.
 
-## Where work stopped (2026-12-06)
+## Where work stopped (2026-12-07)
+
+Admin-only `test` suffix updates are in source and in `dist\Cascade-laptop\Cascade.exe` (packed `APP_VERSION` **0.0.3beta**, not a test build). No GitHub release was created: tray/close work was not live-clicked, and a test tag must not become GitHub latest for field clients. Do not start the tunnel on this PC. `dist\Cascade` was left running.
 
 Laptop (SSH `user@192.168.1.97`, key file `%USERPROFILE%\.ssh\cascade_laptop_ed25519`, hostname WIN-IMG4UO0S11T) has per-user **0.0.2fix7**. One profile, autoconnect on. With the tunnel up, adapter `cascade` carried the default route. HTTPS: example.com 200, google.com 200, ya.ru 302. Then the laptop helper was stopped: tun gone, Wi-Fi is default again. GUI processes were still running and may still show connected. No crash, hang, or UAC loop on that run. Server probe before/during was reachable. Settings widgets (add-exe button, the two bypass explanations) were not readable via UI Automation.
 
@@ -15,6 +17,12 @@ Do **not** start the tunnel on this PC. The running `dist\Cascade\Cascade.exe` h
 Old stop point (crash on connect, admin every launch, Not responding) was this PC on older builds. Do not treat that as the laptop result. The 0.0.2fix4 update button failed because the frozen exe imported nacl and missed `_cffi_backend`. From **0.0.2fix6** the check does not import nacl until a signature verify, and cffi is packed. fix7 includes that.
 
 ## Updater
+
+Every VPN user, including the owner, installs with the one installer and then receives builds only through the in-app updater. Full builds are not handed out separately.
+
+A version string that ends in the suffix `test` (example `0.0.3betatest`) is a test version. Words that only contain those letters (`latest`, `contest`) are not. After this client is installed, the updater offers a test version only when the active VPN config name/remark is exactly `admin` (the owner). Any other config, and any build that is not that config, skips test versions and stays on the newest version that does not end in `test`. When the owner approves, the `test` suffix is removed (`0.0.3beta`) and that version is offered to everyone.
+
+Old clients in the field still use GitHub `/releases/latest`, which ignores prereleases. A test release must be published as a GitHub prerelease (not as latest) so those clients never select it. Do not rely on replacing the asset after publish.
 
 On the user's main PC the installed client stays 0.0.2fix7 and does not update itself to 0.0.2fix8. fix8 was built and copied onto the laptop by hand (`%LOCALAPPDATA%\Programs\Cascade`). The in-app updater did not move this PC from fix7 to fix8. The cause was not investigated.
 

@@ -13,7 +13,7 @@ from tkinter import filedialog, messagebox
 
 import version
 from i18n import t as i18n_t
-from store import APP_NAME, get_language, set_language
+from store import APP_NAME, active_profile, get_language, is_admin_vpn_config, set_language
 
 
 def t(key: str) -> str:
@@ -200,6 +200,8 @@ LAMP_WAIT = "#c9a227"
 OFF = "#2a3440"
 KNOB = "#f4fbff"
 ACCENT_FG = "#061018"
+RADIUS = 14
+CARD_LINE = "#1a3344"
 
 
 class Switch(tk.Canvas):
@@ -227,6 +229,75 @@ class Switch(tk.Canvas):
         self.create_oval(cx - 11, 4, cx + 11, 26, fill=KNOB, outline="")
 
 
+def _poly_round(canvas: tk.Canvas, x1: int, y1: int, x2: int, y2: int, r: int, **kwargs):
+    points = (
+        x1 + r,
+        y1,
+        x2 - r,
+        y1,
+        x2,
+        y1,
+        x2,
+        y1 + r,
+        x2,
+        y2 - r,
+        x2,
+        y2,
+        x2 - r,
+        y2,
+        x1 + r,
+        y2,
+        x1,
+        y2,
+        x1,
+        y2 - r,
+        x1,
+        y1 + r,
+        x1,
+        y1,
+        x1 + r,
+        y1,
+    )
+    return canvas.create_polygon(points, smooth=True, splinesteps=12, **kwargs)
+
+
+class SoftCard(tk.Frame):
+    def __init__(
+        self,
+        master,
+        radius: int = RADIUS,
+        fill: str = CARD,
+        outline: str = CARD_LINE,
+        **kwargs,
+    ) -> None:
+        outer = str(kwargs.pop("bg", master.cget("bg") if isinstance(master, tk.Misc) else BG))
+        super().__init__(master, bg=outer, highlightthickness=0, bd=0, **kwargs)
+        self._radius = radius
+        self._fill = fill
+        self._outline = outline
+        self._canvas = tk.Canvas(self, bg=outer, highlightthickness=0, bd=0)
+        self._canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        pad = max(8, radius // 2)
+        self.inner = tk.Frame(self, bg=fill, highlightthickness=0, bd=0)
+        self.inner.pack(fill="both", expand=True, padx=pad, pady=pad)
+        self.bind("<Configure>", self._redraw)
+
+    def _redraw(self, _event=None) -> None:
+        width = max(self.winfo_width(), 2)
+        height = max(self.winfo_height(), 2)
+        self._canvas.delete("all")
+        _poly_round(
+            self._canvas,
+            1,
+            1,
+            width - 2,
+            height - 2,
+            self._radius,
+            fill=self._fill,
+            outline=self._outline,
+        )
+
+
 class CascadeUI:
     def __init__(self, root: tk.Tk, controller) -> None:
         self.root = root
@@ -237,7 +308,9 @@ class CascadeUI:
         self._connect_state = "off"
         self._connect_pulse = 0
         self._connect_anim = 0
+        self._connect_hover = False
         self._update_checked = False
+        self._update_progress_anim = 0
         self._lamp_ok = False
         root.title(f"{APP_NAME}  {version_text()}")
         root.geometry("420x760")
@@ -252,6 +325,11 @@ class CascadeUI:
     def _build(self) -> None:
         self.header = tk.Frame(self.root, bg=BG)
         self.header.pack(fill="x", pady=(18, 0))
+        chrome = tk.Frame(self.header, bg=BG)
+        chrome.pack(fill="x", padx=12)
+        self._ghost_button(chrome, t("hide_to_tray"), self.controller.hide_to_tray).pack(
+            side="right"
+        )
         tk.Label(
             self.header,
             text=APP_NAME,
@@ -343,7 +421,12 @@ class CascadeUI:
             try:
                 import update as update_mod
 
-                status = update_mod.check_for_update_status(version.APP_VERSION)
+                settings = getattr(self.controller, "settings", None)
+                profile = active_profile(settings) if isinstance(settings, dict) else None
+                status = update_mod.check_for_update_status(
+                    version.APP_VERSION,
+                    allow_test=is_admin_vpn_config(profile),
+                )
                 offer = status.offer
                 failed = bool(status.failed)
             except Exception:
@@ -375,14 +458,109 @@ class CascadeUI:
             self._update_checked = True
         if not accepted:
             return
-        try:
-            import update as update_mod
+        self._begin_update_apply(offer, manual)
 
-            update_mod.apply_update(offer, self._install_dir())
-        except Exception:
-            if manual:
-                self.info(t("update_check_failed"))
+    def _begin_update_apply(self, offer: object, manual: bool) -> None:
+        self._show_update_progress("download", 0, 0)
+
+        def work() -> None:
+            try:
+                import update as update_mod
+
+                def on_stage(name: str, done: int, total: int) -> None:
+                    self.root.after(0, lambda n=name, d=done, t=total: self._show_update_progress(n, d, t))
+
+                update_mod.apply_update(offer, self._install_dir(), on_stage=on_stage)
+                self.root.after(0, self._update_apply_takeover)
+            except Exception:
+                self.root.after(0, lambda: self._update_apply_failed(manual))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_apply_failed(self, manual: bool) -> None:
+        self._hide_update_progress()
+        if manual:
+            self.info(t("update_check_failed"))
+
+    def _update_apply_takeover(self) -> None:
+        self._show_update_progress("restart", 0, 0)
+        if hasattr(self.controller, "_request_stop_and_destroy"):
+            self.controller._request_stop_and_destroy()
+
+    def _show_update_progress(self, stage: str, done: int, total: int) -> None:
+        labels = {
+            "download": t("update_stage_download"),
+            "verify": t("update_stage_verify"),
+            "install": t("update_stage_install"),
+            "restart": t("update_stage_restart"),
+        }
+        text = labels.get(stage, t("update_stage_download"))
+        overlay = getattr(self, "_update_overlay", None)
+        if overlay is None or not overlay.winfo_exists():
+            overlay = tk.Frame(self.root, bg=BG)
+            overlay.place(relx=0, rely=0, relwidth=1, relheight=1)
+            inner = SoftCard(overlay)
+            inner.place(relx=0.5, rely=0.5, anchor="center", relwidth=0.82)
+            self._update_stage_var = tk.StringVar(value=text)
+            tk.Label(
+                inner.inner,
+                textvariable=self._update_stage_var,
+                bg=CARD,
+                fg=TEXT,
+                font=("Segoe UI Semibold", 13),
+                wraplength=280,
+                justify="center",
+            ).pack(padx=8, pady=(8, 12))
+            bar = tk.Canvas(inner.inner, width=260, height=14, bg=CARD, highlightthickness=0)
+            bar.pack(padx=8, pady=(0, 12))
+            self._update_overlay = overlay
+            self._update_bar = bar
+            self._update_progress_anim += 1
+            token = self._update_progress_anim
+            self.root.after(40, lambda: self._tick_update_bar(token))
+        self._update_stage_var.set(text)
+        self._update_stage = stage
+        self._update_done = max(0, int(done))
+        self._update_total = max(0, int(total))
+        self._paint_update_bar()
+
+    def _hide_update_progress(self) -> None:
+        self._update_progress_anim += 1
+        overlay = getattr(self, "_update_overlay", None)
+        self._update_overlay = None
+        self._update_bar = None
+        if overlay is not None:
+            try:
+                overlay.destroy()
+            except tk.TclError:
+                pass
+
+    def _tick_update_bar(self, token: int) -> None:
+        if token != self._update_progress_anim:
             return
+        if getattr(self, "_update_overlay", None) is None:
+            return
+        self._update_pulse = getattr(self, "_update_pulse", 0) + 1
+        self._paint_update_bar()
+        self.root.after(40, lambda: self._tick_update_bar(token))
+
+    def _paint_update_bar(self) -> None:
+        bar = getattr(self, "_update_bar", None)
+        if bar is None:
+            return
+        bar.delete("all")
+        width = max(int(bar.winfo_width()), 260)
+        height = 14
+        _poly_round(bar, 0, 0, width - 1, height - 1, 7, fill=OFF, outline=OFF)
+        total = int(getattr(self, "_update_total", 0) or 0)
+        done = int(getattr(self, "_update_done", 0) or 0)
+        if total > 0:
+            frac = min(1.0, done / total)
+        else:
+            pulse = getattr(self, "_update_pulse", 0)
+            frac = 0.15 + 0.2 * (0.5 + 0.5 * math.sin(pulse * math.pi / 14))
+        fill_w = max(18, int((width - 2) * frac))
+        _poly_round(bar, 1, 1, fill_w, height - 2, 6, fill=CYAN, outline=CYAN)
 
     def _ask_update_offer(self, offer: object) -> bool:
         lang = get_language()
@@ -429,8 +607,10 @@ class CascadeUI:
             fg=TEXT,
             bd=0,
             font=("Segoe UI", 11),
-            padx=12,
+            padx=14,
             pady=8,
+            highlightthickness=0,
+            relief="flat",
             cursor="hand2",
         ).pack(side="right")
         tk.Button(
@@ -456,7 +636,6 @@ class CascadeUI:
         auto = bool(self.autostart_var.get()) if hasattr(self, "autostart_var") else True
         ac = bool(self.autoconnect_var.get()) if hasattr(self, "autoconnect_var") else True
         lan = bool(self.lan_direct_var.get()) if hasattr(self, "lan_direct_var") else False
-        mini = bool(self.minimize_on_close_var.get()) if hasattr(self, "minimize_on_close_var") else False
         page = self.page
         section = getattr(self, "_settings_section", "home")
         for child in self.root.winfo_children():
@@ -465,7 +644,6 @@ class CascadeUI:
         self.autostart_var.set(auto)
         self.autoconnect_var.set(ac)
         self.lan_direct_var.set(lan)
-        self.minimize_on_close_var.set(mini)
         self.english_var.set(get_language() == "en")
         self.draw_connect(connected)
         self.show(page)
@@ -484,7 +662,9 @@ class CascadeUI:
             power, width=196, height=196, bg=BG, highlightthickness=0, cursor="hand2"
         )
         self.connect_canvas.pack()
-        self.connect_canvas.bind("<Button-1>", lambda _e: self.controller.toggle_connection())
+        self.connect_canvas.bind("<Button-1>", lambda _e: self.controller.on_connect_click())
+        self.connect_canvas.bind("<Enter>", lambda _e: self._set_connect_hover(True))
+        self.connect_canvas.bind("<Leave>", lambda _e: self._set_connect_hover(False))
         self.lamp_canvas = tk.Canvas(power, width=16, height=16, bg=BG, highlightthickness=0)
         self.lamp_canvas.place(relx=1.0, x=-6, y=22, anchor="ne")
         self.set_reach_lamp(self._lamp_ok)
@@ -523,10 +703,10 @@ class CascadeUI:
         plus.create_line(10, 16, 22, 16, fill=CYAN, width=2, capstyle=tk.ROUND)
         plus.create_line(16, 10, 16, 22, fill=CYAN, width=2, capstyle=tk.ROUND)
         plus.bind("<Button-1>", lambda _e: self.controller.import_link())
-        list_wrap = tk.Frame(self.home, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
+        list_wrap = SoftCard(self.home)
         list_wrap.pack(fill="both", expand=True, pady=(8, 12))
-        self.list_box = tk.Frame(list_wrap, bg=CARD)
-        self.list_box.pack(fill="both", expand=True, padx=8, pady=8)
+        self.list_box = tk.Frame(list_wrap.inner, bg=CARD)
+        self.list_box.pack(fill="both", expand=True)
         self.draw_connect(False)
 
     def set_reach_lamp(self, ok: bool, connecting: bool | None = None) -> None:
@@ -557,18 +737,20 @@ class CascadeUI:
             fg=TEXT,
             bd=0,
             font=("Segoe UI", 11),
-            padx=12,
+            padx=14,
             pady=10,
+            highlightthickness=0,
+            relief="flat",
             activebackground=LINE,
             activeforeground=CYAN,
             cursor="hand2",
         )
 
     def _settings_section_row(self, parent: tk.Misc, title: str, command) -> None:
-        card = tk.Frame(parent, bg=CARD, highlightbackground="#1a3344", highlightthickness=1)
+        card = SoftCard(parent)
         card.pack(fill="x", pady=(0, 8))
-        row = tk.Frame(card, bg=CARD, cursor="hand2")
-        row.pack(fill="x", padx=16, pady=14)
+        row = tk.Frame(card.inner, bg=CARD, cursor="hand2")
+        row.pack(fill="x", padx=8, pady=6)
         label = tk.Label(
             row,
             text=title,
@@ -701,10 +883,9 @@ class CascadeUI:
             side="left", expand=True, fill="x", padx=(6, 0)
         )
         self._bypass_paths: list[str] = []
-        self.bypass_host = tk.Frame(
-            self.settings_exceptions, bg=CARD, highlightbackground="#1a3344", highlightthickness=1
-        )
-        self.bypass_host.pack(fill="both", expand=True, pady=(4, 8))
+        bypass_card = SoftCard(self.settings_exceptions)
+        bypass_card.pack(fill="both", expand=True, pady=(4, 8))
+        self.bypass_host = bypass_card.inner
         self.bypass_empty = tk.Label(
             self.bypass_host,
             text=t("bypass_empty"),
@@ -730,10 +911,9 @@ class CascadeUI:
         )
         self.render_bypass([])
 
-        app_card = tk.Frame(
-            self.settings_application, bg=CARD, highlightbackground="#1a3344", highlightthickness=1
-        )
-        app_card.pack(fill="x", pady=(12, 8))
+        app_wrap = SoftCard(self.settings_application)
+        app_wrap.pack(fill="x", pady=(12, 8))
+        app_card = app_wrap.inner
         self.autostart_var = tk.BooleanVar(value=True)
         self._setting_switch_row(
             app_card,
@@ -750,21 +930,12 @@ class CascadeUI:
             t("autoconnect_hint"),
             self.autoconnect_var,
             self.controller.on_autoconnect,
-        )
-        self.minimize_on_close_var = tk.BooleanVar(value=False)
-        self._setting_switch_row(
-            app_card,
-            t("minimize_on_close"),
-            "",
-            self.minimize_on_close_var,
-            self.controller.on_minimize_on_close,
             last=True,
         )
 
-        other_card = tk.Frame(
-            self.settings_other, bg=CARD, highlightbackground="#1a3344", highlightthickness=1
-        )
-        other_card.pack(fill="x", pady=(12, 8))
+        other_wrap = SoftCard(self.settings_other)
+        other_wrap.pack(fill="x", pady=(12, 8))
+        other_card = other_wrap.inner
         self.english_var = tk.BooleanVar(value=get_language() == "en")
         self._setting_switch_row(
             other_card,
@@ -782,12 +953,10 @@ class CascadeUI:
         )
         self.check_updates_btn.pack(fill="x")
 
-        lan_row = tk.Frame(
-            self.settings_other, bg=CARD, highlightbackground="#1a3344", highlightthickness=1
-        )
-        lan_row.pack(fill="x", pady=(8, 8))
-        lan_inner = tk.Frame(lan_row, bg=CARD)
-        lan_inner.pack(fill="x", padx=16, pady=12)
+        lan_wrap = SoftCard(self.settings_other)
+        lan_wrap.pack(fill="x", pady=(8, 8))
+        lan_inner = tk.Frame(lan_wrap.inner, bg=CARD)
+        lan_inner.pack(fill="x", padx=8, pady=4)
         lan_texts = tk.Frame(lan_inner, bg=CARD)
         lan_texts.pack(side="left", fill="x", expand=True)
         tk.Label(
@@ -900,8 +1069,34 @@ class CascadeUI:
             width=6,
         )
         c.create_line(cx, cy - 36, cx, cy + 2, fill=icon, width=6, capstyle=tk.ROUND)
+        if state == "connecting" and self._connect_hover and self.controller.connect_lock_active():
+            self._paint_connect_lock(c, cx, cy, icon, fill)
         self.status_var.set(status)
         self.status_label.configure(fg=status_fg)
+
+    def _set_connect_hover(self, hovering: bool) -> None:
+        self._connect_hover = bool(hovering)
+        if self._connect_state == "connecting":
+            self._paint_connect()
+
+    def _paint_connect_lock(self, canvas: tk.Canvas, cx: int, cy: int, color: str, fill: str) -> None:
+        body_w, body_h, shackle = 44, 32, 18
+        x1 = cx - body_w // 2
+        y1 = cy - 2
+        x2 = cx + body_w // 2
+        y2 = y1 + body_h
+        _poly_round(canvas, x1, y1, x2, y2, 8, fill=fill, outline=color, width=4)
+        canvas.create_arc(
+            cx - shackle,
+            y1 - 26,
+            cx + shackle,
+            y1 + 12,
+            start=0,
+            extent=180,
+            style=tk.ARC,
+            outline=color,
+            width=4,
+        )
 
     def render_profiles(self, profiles: list[dict], active_id: str) -> None:
         for child in self.list_box.winfo_children():
@@ -972,20 +1167,22 @@ class CascadeUI:
             font=("Segoe UI", 11),
             anchor="w",
         ).pack(fill="x", padx=16, pady=(16, 8))
+        box_card = SoftCard(dialog)
+        box_card.pack(fill="x", padx=16)
         box = tk.Text(
-            dialog,
+            box_card.inner,
             height=5,
             width=42,
             bg=CARD,
             fg=TEXT,
             insertbackground=CYAN,
             relief="flat",
-            highlightbackground="#1a3344",
-            highlightthickness=1,
+            highlightthickness=0,
+            bd=0,
             font=("Consolas", 10),
             wrap="word",
         )
-        box.pack(fill="x", padx=16)
+        box.pack(fill="x")
         enable_text_paste(box)
         box.focus_set()
         result: dict[str, str | None] = {"value": None}

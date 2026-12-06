@@ -29,6 +29,11 @@ def main() -> int:
         store.remove_profile(data, "keep")
         expect(data["profiles"] == [], "last profile removed")
         expect(data["active_id"] == "", "active_id cleared")
+        expect(store.is_admin_vpn_config({"id": "a", "name": "admin", "body": "x"}), "stored name admin")
+        expect(
+            not store.is_admin_vpn_config({"id": "b", "name": "phone", "body": "vless://u@h:1#phone"}),
+            "phone config is not admin",
+        )
     src = Path(__file__).with_name("ui.py").read_text(encoding="utf-8")
     expect("delete_config" in src, "home list has delete control")
     app = Path(__file__).with_name("app.py").read_text(encoding="utf-8")

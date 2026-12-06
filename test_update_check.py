@@ -5,7 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from i18n import t
-from update import check_for_update, check_for_update_status, offer_from_release
+from store import is_admin_vpn_config
+from update import (
+    check_for_update,
+    check_for_update_status,
+    github_latest_payload,
+    offer_from_release,
+    pick_offer,
+)
 from version import APP_VERSION, is_newer
 
 
@@ -56,7 +63,9 @@ def test_check_avoids_connect_path() -> None:
     update_src = ROOT.joinpath("update.py").read_text(encoding="utf-8")
     for marker in CONNECT_MARKERS:
         expect(marker not in update_src, f"update.py has {marker}")
-    expect("api.github.com" in update_src, "check talks to GitHub")
+    expect("api.github.com" in update_src or "list_releases" in update_src, "check talks to GitHub")
+    expect("allow_test" in update_src, "test versions are gated")
+    expect("is_admin_vpn_config" in ROOT.joinpath("ui.py").read_text(encoding="utf-8"), "ui uses admin config")
     expect("def check_for_update_status" in update_src, "status helper")
     expect("check_for_update_status" in ROOT.joinpath("ui.py").read_text(encoding="utf-8"), "ui uses status")
     expect("def check_for_update_status" in update_src, "exported")
@@ -66,7 +75,7 @@ def test_check_avoids_connect_path() -> None:
 
 
 def test_status_shape() -> None:
-    expect(APP_VERSION == "0.0.2fix8", "APP_VERSION stays 0.0.2fix8")
+    expect(APP_VERSION == "0.0.3beta", "APP_VERSION stays 0.0.3beta")
     expect(is_newer("0.0.2fix", "0.0.2"), "0.0.2fix is newer")
     newer = {
         "tag_name": "v0.0.2fix",
@@ -92,10 +101,86 @@ def test_status_shape() -> None:
     expect(offer_from_release(newer, "0.0.2fix") is None, "same version is not an offer")
 
 
+def _release(tag: str, *, prerelease: bool = False, created: str = "2026-01-01T00:00:00Z") -> dict:
+    return {
+        "tag_name": tag,
+        "draft": False,
+        "prerelease": prerelease,
+        "published_at": created,
+        "created_at": created,
+        "assets": [
+            {
+                "name": "Cascade-payload.zip",
+                "browser_download_url": (
+                    "https://github.com/aakraykov-maker/cascade-client"
+                    f"/releases/download/{tag}/Cascade-payload.zip"
+                ),
+            },
+            {
+                "name": "Cascade-payload.zip.sig",
+                "browser_download_url": (
+                    "https://github.com/aakraykov-maker/cascade-client"
+                    f"/releases/download/{tag}/Cascade-payload.zip.sig"
+                ),
+            },
+        ],
+    }
+
+
+def test_admin_test_channel() -> None:
+    admin = {"id": "1", "name": "admin", "body": "vless://00000000-0000-0000-0000-000000000000@h:1#admin"}
+    other = {"id": "2", "name": "phone", "body": "vless://00000000-0000-0000-0000-000000000000@h:1#phone"}
+    expect(is_admin_vpn_config(admin), "name admin is owner config")
+    expect(is_admin_vpn_config({"id": "x", "name": "x", "body": "vless://u@h:1#admin"}), "remark admin")
+    expect(not is_admin_vpn_config(other), "other config is not admin")
+    expect(not is_admin_vpn_config(None), "missing profile is not admin")
+    expect(not is_admin_vpn_config({"id": "x", "name": "administrator", "body": ""}), "administrator is not admin")
+
+    stable = _release("v0.0.3beta", prerelease=False, created="2026-02-01T00:00:00Z")
+    test = _release("v0.0.3betatest", prerelease=True, created="2026-03-01T00:00:00Z")
+    older = _release("v0.0.2fix7", prerelease=False, created="2026-01-01T00:00:00Z")
+    releases = [test, stable, older]
+
+    admin_from_beta = pick_offer(releases, "0.0.3beta", allow_test=True)
+    expect(admin_from_beta is not None, "admin is offered the test version")
+    expect(admin_from_beta.version == "v0.0.3betatest", "admin offer is 0.0.3betatest")
+
+    user_from_beta = pick_offer(releases, "0.0.3beta", allow_test=False)
+    expect(user_from_beta is None, "non-admin is not offered the test version")
+
+    admin_from_old = pick_offer(releases, "0.0.2fix7", allow_test=True)
+    expect(admin_from_old is not None and admin_from_old.version == "v0.0.3betatest", "admin picks newest test")
+
+    user_from_old = pick_offer(releases, "0.0.2fix7", allow_test=False)
+    expect(user_from_old is not None, "non-admin still gets a newer non-test")
+    expect(user_from_old.version == "v0.0.3beta", "non-admin offer is 0.0.3beta")
+
+    everyone_newer_stable = pick_offer(
+        [_release("v0.0.4", prerelease=False, created="2026-04-01T00:00:00Z"), test, stable],
+        "0.0.3beta",
+        allow_test=False,
+    )
+    expect(everyone_newer_stable is not None, "newer non-test is offered")
+    expect(everyone_newer_stable.version == "v0.0.4", "everyone gets 0.0.4")
+    admin_newer_stable = pick_offer(
+        [_release("v0.0.4", prerelease=False, created="2026-04-01T00:00:00Z"), test, stable],
+        "0.0.3beta",
+        allow_test=True,
+    )
+    expect(admin_newer_stable is not None and admin_newer_stable.version == "v0.0.4", "admin also gets newer non-test")
+
+    latest = github_latest_payload(releases)
+    expect(latest is not None, "old latest path finds a release")
+    expect(str(latest.get("tag_name")) == "v0.0.3beta", "old clients do not select the test prerelease")
+    old_offer = offer_from_release(latest, "0.0.2fix7")
+    expect(old_offer is not None and old_offer.version == "v0.0.3beta", "old latest offer is non-test")
+
+
 def main() -> int:
     test_settings_control()
     test_check_avoids_connect_path()
     test_status_shape()
+    test_admin_test_channel()
     print("update check tests ok")
     return 0
 

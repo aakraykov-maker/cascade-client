@@ -29,7 +29,7 @@ ALLOWED_HOSTS = frozenset(
     }
 )
 REPO_PATH_HOSTS = frozenset({"api.github.com", "github.com", "codeload.github.com"})
-USER_AGENT = "DarkM-cascade-client/0.0.2fix8"
+USER_AGENT = "DarkM-cascade-client/0.0.3beta"
 CTX = ssl.create_default_context()
 
 
@@ -128,14 +128,35 @@ def _headers(accept: str) -> dict[str, str]:
     }
 
 
-def https_get(url: str, accept: str, *, require_pinned_repo: bool) -> bytes:
+def https_get(
+    url: str,
+    accept: str,
+    *,
+    require_pinned_repo: bool,
+    progress=None,
+) -> bytes:
     assert_https_url(url, require_pinned_repo=require_pinned_repo)
     request = urllib.request.Request(url, headers=_headers(accept))
     try:
         with _opener().open(request, timeout=120) as response:
             final = response.geturl()
             assert_https_url(final, require_pinned_repo=False)
-            return response.read()
+            total = 0
+            try:
+                total = int(response.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            chunks: list[bytes] = []
+            done = 0
+            while True:
+                piece = response.read(64 * 1024)
+                if not piece:
+                    break
+                chunks.append(piece)
+                done += len(piece)
+                if progress is not None:
+                    progress(done, total)
+            return b"".join(chunks)
     except urllib.error.HTTPError as exc:
         raise PayloadError(f"download failed: HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
@@ -149,9 +170,14 @@ def api_json(url: str) -> object:
     return json.loads(raw.decode("utf-8"))
 
 
-def download_url(url: str) -> bytes:
+def download_url(url: str, progress=None) -> bytes:
     require_repo = _host(url) in REPO_PATH_HOSTS
-    return https_get(url, "application/octet-stream", require_pinned_repo=require_repo)
+    return https_get(
+        url,
+        "application/octet-stream",
+        require_pinned_repo=require_repo,
+        progress=progress,
+    )
 
 
 def find_named_asset(release: dict, name: str) -> dict | None:
