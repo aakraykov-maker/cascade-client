@@ -175,6 +175,8 @@ class Controller:
         self._tray_wndclass = None
         self._in_tray = False
         self._taskbar_min = False
+        self._tray_cmd = ""
+        self._tray_poll_armed = False
         self._connect_lock_until = 0.0
         self._quitting = False
         root.protocol("WM_DELETE_WINDOW", self._minimize_to_taskbar)
@@ -631,6 +633,8 @@ class Controller:
         except tk.TclError:
             self._in_tray = False
             self._remove_tray()
+            return
+        self._arm_tray_poll()
 
     def _show_from_tray(self) -> None:
         if not self._in_tray:
@@ -685,6 +689,36 @@ class Controller:
         finally:
             menu.grab_release()
 
+    def _note_tray_cmd(self, cmd: str) -> None:
+        self._tray_cmd = cmd
+
+    def _dispatch_tray_cmd(self) -> None:
+        cmd = self._tray_cmd
+        self._tray_cmd = ""
+        if cmd == "show":
+            self._show_from_tray()
+        elif cmd == "menu":
+            self._tray_menu()
+
+    def _arm_tray_poll(self) -> None:
+        if self._tray_poll_armed:
+            return
+        self._tray_poll_armed = True
+        try:
+            self.root.after(50, self._poll_tray_cmd)
+        except tk.TclError:
+            self._tray_poll_armed = False
+
+    def _poll_tray_cmd(self) -> None:
+        try:
+            self._dispatch_tray_cmd()
+            if self._in_tray and not self._quitting:
+                self.root.after(50, self._poll_tray_cmd)
+            else:
+                self._tray_poll_armed = False
+        except tk.TclError:
+            self._tray_poll_armed = False
+
     def _def_window_proc(self, h, msg, wparam, lparam):
         call = ctypes.windll.user32.DefWindowProcW
         call.restype = _LRESULT
@@ -710,9 +744,9 @@ class Controller:
                 if msg == _WM_TRAY:
                     notify = int(lparam) & 0xFFFF
                     if notify in {_WM_LBUTTONUP, _WM_LBUTTONDBLCLK}:
-                        self.root.after(0, self._show_from_tray)
+                        self._note_tray_cmd("show")
                     elif notify == _WM_RBUTTONUP:
-                        self.root.after(0, self._tray_menu)
+                        self._note_tray_cmd("menu")
                     return 0
             except Exception:
                 pass
@@ -913,6 +947,7 @@ def run_selftest() -> int:
         print("selftest tray hide failed")
         return 1
     app._tray_wndproc_ref(app._tray_hwnd, _WM_TRAY, 1, _WM_LBUTTONUP)
+    app._dispatch_tray_cmd()
     root.update_idletasks()
     root.update()
     if app._in_tray:
@@ -923,6 +958,7 @@ def run_selftest() -> int:
     root.update_idletasks()
     root.update()
     app._tray_wndproc_ref(app._tray_hwnd, _WM_TRAY, 1, _WM_LBUTTONDBLCLK)
+    app._dispatch_tray_cmd()
     root.update_idletasks()
     root.update()
     if app._in_tray:
