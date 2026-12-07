@@ -79,27 +79,26 @@ def test_check_avoids_connect_path() -> None:
     expect(callable(check_for_update), "check callable")
 
 
+def _assets(tag: str) -> list[dict]:
+    base = (
+        "https://github.com/aakraykov-maker/cascade-client"
+        f"/releases/download/{tag}/"
+    )
+    names = [
+        "Cascade-payload.zip",
+        "Cascade-payload.zip.sig",
+        "manifest.json",
+        "manifest.json.sig",
+    ]
+    return [{"name": name, "browser_download_url": base + name} for name in names]
+
+
 def test_status_shape() -> None:
     expect(bool(APP_VERSION), "APP_VERSION from version.py")
     expect(is_newer("0.0.2fix", "0.0.2"), "0.0.2fix is newer")
     newer = {
         "tag_name": "v0.0.2fix",
-        "assets": [
-            {
-                "name": "Cascade-payload.zip",
-                "browser_download_url": (
-                    "https://github.com/aakraykov-maker/cascade-client"
-                    "/releases/download/v0.0.2fix/Cascade-payload.zip"
-                ),
-            },
-            {
-                "name": "Cascade-payload.zip.sig",
-                "browser_download_url": (
-                    "https://github.com/aakraykov-maker/cascade-client"
-                    "/releases/download/v0.0.2fix/Cascade-payload.zip.sig"
-                ),
-            },
-        ],
+        "assets": _assets("v0.0.2fix"),
     }
     offer = offer_from_release(newer, "0.0.2")
     expect(offer is not None, "0.0.2 sees 0.0.2fix")
@@ -113,22 +112,7 @@ def _release(tag: str, *, prerelease: bool = False, created: str = "2026-01-01T0
         "prerelease": prerelease,
         "published_at": created,
         "created_at": created,
-        "assets": [
-            {
-                "name": "Cascade-payload.zip",
-                "browser_download_url": (
-                    "https://github.com/aakraykov-maker/cascade-client"
-                    f"/releases/download/{tag}/Cascade-payload.zip"
-                ),
-            },
-            {
-                "name": "Cascade-payload.zip.sig",
-                "browser_download_url": (
-                    "https://github.com/aakraykov-maker/cascade-client"
-                    f"/releases/download/{tag}/Cascade-payload.zip.sig"
-                ),
-            },
-        ],
+        "assets": _assets(tag),
     }
 
 

@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from engine import VlessProfile, build_singbox_config
+from engine import VlessProfile, build_singbox_config, tun_inet_is_rfc1918
 
 ROOT = Path(__file__).resolve().parent
 ENGINE = ROOT / "bin" / "sing-box.exe"
@@ -130,7 +130,11 @@ def test_dns_through_proxy() -> None:
         expect(proxy_dns[0].get("type") == "udp", "proxy dns is udp")
         expect(payload["dns"].get("final") == proxy_dns[0].get("tag"), "final is house-path dns")
         expect(_proxy(payload).get("domain_resolver") == "local", "outbound hostname uses local")
+        expect(tun_inet_is_rfc1918(), "tun inet is RFC1918")
+        with_api = build_singbox_config(_profile("example.invalid"), [], clash_port=9, clash_secret="x")
+        expect(with_api.get("experimental", {}).get("clash_api", {}).get("external_controller") == "127.0.0.1:9", "clash api")
         _check(payload, dest)
+        _check(with_api, dest)
 
 
 def main() -> int:

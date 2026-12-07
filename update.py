@@ -12,6 +12,7 @@ import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
 
+from client_log import gui_logger
 from github_release import list_releases
 from payload_security import (
     ASSET_NAME,
@@ -21,12 +22,14 @@ from payload_security import (
     SIG_NAME,
     asset_download_url,
     download_url,
+    download_url_to_file,
     find_named_asset,
     sibling_sig_path,
     verify_files,
 )
+from release_manifest import MANIFEST_NAME, MANIFEST_SIG_NAME, accept_manifest, verify_manifest
 from updater import extract_zip, payload_root
-from version import is_newer, is_test_version
+from version import is_newer, is_test_version, read_program_version, strip_release_tag
 
 REPO = f"{GITHUB_OWNER}/{GITHUB_REPO}"
 LATEST_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -40,6 +43,8 @@ class UpdateOffer:
     asset_name: str
     download_url: str
     signature_url: str
+    manifest_url: str
+    manifest_sig_url: str
 
 
 @dataclass
@@ -61,11 +66,15 @@ def offer_from_release(payload: object, local_version: str) -> UpdateOffer | Non
         return None
     zip_asset = find_named_asset(payload, ASSET_NAME)
     sig_asset = find_named_asset(payload, SIG_NAME)
-    if zip_asset is None or sig_asset is None:
+    man_asset = find_named_asset(payload, MANIFEST_NAME)
+    man_sig_asset = find_named_asset(payload, MANIFEST_SIG_NAME)
+    if zip_asset is None or sig_asset is None or man_asset is None or man_sig_asset is None:
         return None
     try:
         zip_url = asset_download_url(zip_asset)
         sig_url = asset_download_url(sig_asset)
+        man_url = asset_download_url(man_asset)
+        man_sig_url = asset_download_url(man_sig_asset)
     except PayloadError:
         return None
     return UpdateOffer(
@@ -73,6 +82,8 @@ def offer_from_release(payload: object, local_version: str) -> UpdateOffer | Non
         asset_name=ASSET_NAME,
         download_url=zip_url,
         signature_url=sig_url,
+        manifest_url=man_url,
+        manifest_sig_url=man_sig_url,
     )
 
 
@@ -146,7 +157,9 @@ def _updater_script() -> Path:
     return Path(__file__).resolve().parent / "updater.py"
 
 
-def apply_update(offer: UpdateOffer, install_dir: str | Path, on_stage=None) -> None:
+def apply_update(
+    offer: UpdateOffer, install_dir: str | Path, on_stage=None, *, allow_test: bool = False
+) -> None:
     def stage(name: str, done: int = 0, total: int = 0) -> None:
         if on_stage is not None:
             on_stage(name, done, total)
@@ -157,29 +170,47 @@ def apply_update(offer: UpdateOffer, install_dir: str | Path, on_stage=None) -> 
     sig_path = sibling_sig_path(zip_path)
     try:
         stage("download", 0, 0)
-        zip_path.write_bytes(
-            download_url(
-                offer.download_url,
-                progress=lambda done, total: stage("download", done, total),
-            )
+        sha, size = download_url_to_file(
+            offer.download_url,
+            zip_path,
+            progress=lambda done, total: stage("download", done, total),
         )
         sig_path.write_bytes(download_url(offer.signature_url))
+        man_path = staging / MANIFEST_NAME
+        man_sig_path = staging / MANIFEST_SIG_NAME
+        man_path.write_bytes(download_url(offer.manifest_url))
+        man_sig_path.write_bytes(download_url(offer.manifest_sig_url))
         stage("verify", 0, 0)
+        manifest = verify_manifest(man_path.read_bytes(), man_sig_path.read_bytes())
+        accept_manifest(
+            manifest,
+            offer.version,
+            allow_test=allow_test,
+            zip_sha=sha,
+            zip_size=size,
+            installed=read_program_version(dest) or "0.0.0",
+        )
         verify_files(zip_path, sig_path)
         unpacked = staging / "unpacked"
         extract_zip(zip_path, unpacked)
         helper = payload_root(unpacked) / "Cascade.exe"
     except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
+        gui_logger().exception("update staging failed")
+        try:
+            shutil.rmtree(staging)
+        except OSError:
+            gui_logger().exception("update staging rmtree")
         raise
     stage("install", 0, 0)
     if getattr(sys, "frozen", False) and helper.is_file():
+        version = strip_release_tag(offer.version)
         cmd = [
             str(helper),
             "--apply-extracted",
             str(unpacked),
             str(dest),
             str(os.getpid()),
+            version,
         ]
     elif getattr(sys, "frozen", False):
         cmd = [
@@ -188,6 +219,7 @@ def apply_update(offer: UpdateOffer, install_dir: str | Path, on_stage=None) -> 
             str(zip_path),
             str(dest),
             str(os.getpid()),
+            strip_release_tag(offer.version),
         ]
     else:
         cmd = [
@@ -196,6 +228,7 @@ def apply_update(offer: UpdateOffer, install_dir: str | Path, on_stage=None) -> 
             str(zip_path),
             str(dest),
             str(os.getpid()),
+            strip_release_tag(offer.version),
         ]
     flags = CREATE_NO_WINDOW
     if sys.platform == "win32":
@@ -210,25 +243,19 @@ def apply_update(offer: UpdateOffer, install_dir: str | Path, on_stage=None) -> 
     stage("restart", 0, 0)
 
 
+def _release_assets(tag: str) -> list[dict]:
+    base = (
+        "https://github.com/aakraykov-maker/cascade-client"
+        f"/releases/download/{tag}/"
+    )
+    names = [ASSET_NAME, SIG_NAME, MANIFEST_NAME, MANIFEST_SIG_NAME]
+    return [{"name": name, "browser_download_url": base + name} for name in names]
+
+
 def _self_test_parse() -> None:
     newer = {
         "tag_name": "v9.9.9",
-        "assets": [
-            {
-                "name": ASSET_NAME,
-                "browser_download_url": (
-                    "https://github.com/aakraykov-maker/cascade-client"
-                    "/releases/download/v9.9.9/Cascade-payload.zip"
-                ),
-            },
-            {
-                "name": SIG_NAME,
-                "browser_download_url": (
-                    "https://github.com/aakraykov-maker/cascade-client"
-                    "/releases/download/v9.9.9/Cascade-payload.zip.sig"
-                ),
-            },
-        ],
+        "assets": _release_assets("v9.9.9"),
     }
     offer = offer_from_release(newer, "0.0.2")
     if offer is None or offer.version != "v9.9.9" or not offer.download_url.endswith(".zip"):

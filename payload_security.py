@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import ssl
 import urllib.error
@@ -38,6 +39,7 @@ class PayloadError(RuntimeError):
 
 
 def public_verify_key():
+    # nacl is imported lazily so the frozen exe does not need _cffi_backend at startup.
     from nacl.signing import VerifyKey
 
     return VerifyKey(bytes.fromhex(UPDATE_PUBLIC_KEY_HEX))
@@ -65,6 +67,7 @@ def assert_safe_zip(zip_path: Path) -> None:
 
 
 def verify_detached_signature(payload: bytes, signature: bytes) -> None:
+    # nacl is imported lazily so the frozen exe does not need _cffi_backend at startup.
     from nacl.exceptions import BadSignatureError
 
     if len(signature) != 64:
@@ -128,6 +131,46 @@ def _headers(accept: str) -> dict[str, str]:
     }
 
 
+def https_get_to_file(
+    url: str,
+    dest: Path,
+    accept: str,
+    *,
+    require_pinned_repo: bool,
+    progress=None,
+) -> tuple[str, int]:
+    assert_https_url(url, require_pinned_repo=require_pinned_repo)
+    request = urllib.request.Request(url, headers=_headers(accept))
+    hasher = hashlib.sha256()
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with _opener().open(request, timeout=120) as response:
+            final = response.geturl()
+            assert_https_url(final, require_pinned_repo=False)
+            total = 0
+            try:
+                total = int(response.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            done = 0
+            with dest.open("wb") as out:
+                while True:
+                    piece = response.read(64 * 1024)
+                    if not piece:
+                        break
+                    out.write(piece)
+                    hasher.update(piece)
+                    done += len(piece)
+                    if progress is not None:
+                        progress(done, total)
+            return hasher.hexdigest(), done
+    except urllib.error.HTTPError as exc:
+        raise PayloadError(f"download failed: HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise PayloadError("download failed") from exc
+
+
 def https_get(
     url: str,
     accept: str,
@@ -168,6 +211,17 @@ def api_json(url: str) -> object:
         url, "application/vnd.github+json", require_pinned_repo=True
     )
     return json.loads(raw.decode("utf-8"))
+
+
+def download_url_to_file(url: str, dest: Path, progress=None) -> tuple[str, int]:
+    require_repo = _host(url) in REPO_PATH_HOSTS
+    return https_get_to_file(
+        url,
+        dest,
+        "application/octet-stream",
+        require_pinned_repo=require_repo,
+        progress=progress,
+    )
 
 
 def download_url(url: str, progress=None) -> bytes:

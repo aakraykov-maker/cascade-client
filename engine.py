@@ -1,4 +1,4 @@
-"""sing-box sidecar for this cascade: plain VLESS TCP, TUN, destination sniffing.
+"""sing-box sidecar for this cascade: plain VLESS TCP, TUN.
 
 Binary: official sing-box v1.14.7 windows-amd64 from
 https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-windows-amd64.zip
@@ -19,17 +19,16 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
 from urllib.parse import parse_qs, unquote, urlparse
 
 from i18n import t
 from store import get_language
+import winutil
 
 RELEASE_TAG = "v1.14.7"
 RELEASE_ZIP = "sing-box-1.14.7-windows-amd64.zip"
@@ -164,10 +163,6 @@ def parse_profile_text(raw: str) -> VlessProfile:
     return parse_xray_json(text)
 
 
-def parse_profile_file(path: Path) -> VlessProfile:
-    return parse_profile_text(path.read_text(encoding="utf-8"))
-
-
 def _bypass_entry_path(raw: object) -> str:
     if isinstance(raw, dict):
         return str(raw.get("path") or "")
@@ -197,11 +192,6 @@ def process_names(paths: list | None) -> list[str]:
 CHILDREN_BYPASS_STATUS = "unsupported_no_native_descendant_matcher"
 
 
-def children_bypass_status() -> str:
-    """Helper-visible result: children=true is stored but not enforced in rules."""
-    return CHILDREN_BYPASS_STATUS
-
-
 def icon_path() -> Path | None:
     candidate = app_dir() / "assets" / "cascade.ico"
     if candidate.is_file():
@@ -209,10 +199,16 @@ def icon_path() -> Path | None:
     return None
 
 
+TUN_INET = "172.19.0.1/30"
+
+
 def _tun_inet() -> str:
-    # Local TUN inet, assembled at runtime so source and bytecode have no dotted-quad.
-    raw = bytes.fromhex("ac130001")
-    return "%d.%d.%d.%d/30" % tuple(raw)
+    return TUN_INET
+
+
+def tun_inet_is_rfc1918() -> bool:
+    network = ipaddress.ip_interface(TUN_INET).network
+    return bool(network.version == 4 and network.is_private)
 
 
 def _house_dns() -> str:
@@ -260,34 +256,28 @@ def lan_direct_cidrs(server_host: str) -> list[str]:
 
 def probe_server(host: str, port: int, timeout: float = 2.0) -> bool:
     """TCP reachability only. Does not start TUN or change routes."""
+    return measure_tcp_rtt_ms(host, port, timeout=timeout) is not None
+
+
+def measure_tcp_rtt_ms(host: str, port: int, timeout: float = 2.0) -> int | None:
+    """TCP handshake time in ms. Does not start TUN or change routes."""
     target = (str(host or "").strip(), int(port))
     if not target[0] or target[1] <= 0 or target[1] > 65535:
-        return False
+        return None
+    started = time.perf_counter()
     try:
         with socket.create_connection(target, timeout=timeout):
-            return True
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
     except OSError:
-        return False
+        return None
+    return max(1, elapsed_ms)
 
 
 TUN_INTERFACE_NAME = "cascade"
-READY_LOG = "sing-box started"
-TUN_READY_LOG = "inbound/tun"
-
-
+TUN_MTU = 1280
 def may_steal_default_route(*, path_ready: bool) -> bool:
     """Default path is taken only after the outbound path is known to exist."""
     return bool(path_ready)
-
-
-def connect_sequence(*, path_ready: bool) -> tuple[str, ...]:
-    if not path_ready:
-        return ("abort",)
-    return ("start_tun", "wait_started", "mark_connected")
-
-
-def failure_cleanup_sequence() -> tuple[str, ...]:
-    return ("stop_engine", "drop_leftover_tun")
 
 
 def leftover_tun_commands() -> tuple[tuple[str, ...], ...]:
@@ -344,142 +334,7 @@ def leftover_tun_commands() -> tuple[tuple[str, ...], ...]:
     )
 
 
-def log_shows_engine_ready(text: str) -> bool:
-    lower = text.lower()
-    if READY_LOG in lower:
-        return True
-    return TUN_READY_LOG in lower and "started" in lower
-
-
-class _StderrDrain:
-    """One stderr reader per engine process. Later waits share this, not the pipe."""
-
-    def __init__(
-        self,
-        stream: IO[bytes],
-        proc: subprocess.Popen | None,
-        keep_draining: bool,
-    ) -> None:
-        self.stream = stream
-        self.proc = proc
-        self.keep_draining = keep_draining
-        self.ready = threading.Event()
-        self.errors: list[BaseException] = []
-        self.log_text = ""
-        self._lock = threading.Lock()
-        self._reader_started = False
-
-    def ensure_reader(self) -> None:
-        with self._lock:
-            if self._reader_started:
-                return
-            self._reader_started = True
-            threading.Thread(target=self._read, daemon=True).start()
-
-    def _read(self) -> None:
-        buf = ""
-        try:
-            while True:
-                line = self.stream.readline()
-                if not line:
-                    if self.ready.is_set():
-                        return
-                    if self.proc is not None and self.proc.poll() is not None:
-                        return
-                    time.sleep(0.05)
-                    continue
-                piece = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
-                buf += piece
-                self.log_text = (self.log_text + piece)[-8000:]
-                if not self.ready.is_set() and log_shows_engine_ready(buf):
-                    self.ready.set()
-                    if not self.keep_draining:
-                        return
-        except BaseException as exc:
-            self.errors.append(exc)
-            self.ready.set()
-
-
-_drain_lock = threading.Lock()
-_drains: dict[int, _StderrDrain] = {}
 last_engine_error = ""
-
-
-def _drain_for(
-    stream: IO[bytes],
-    proc: subprocess.Popen | None,
-    keep_draining: bool,
-) -> _StderrDrain:
-    if proc is None:
-        drain = _StderrDrain(stream, None, keep_draining)
-        drain.ensure_reader()
-        return drain
-    key = id(proc)
-    with _drain_lock:
-        drain = _drains.get(key)
-        if drain is None:
-            drain = _StderrDrain(stream, proc, keep_draining)
-            _drains[key] = drain
-        elif keep_draining:
-            drain.keep_draining = True
-    drain.ensure_reader()
-    return drain
-
-
-def _drop_drain(proc: subprocess.Popen | None) -> None:
-    if proc is None:
-        return
-    with _drain_lock:
-        _drains.pop(id(proc), None)
-
-
-def wait_for_engine_ready(
-    stream: IO[bytes],
-    timeout: float = 20.0,
-    *,
-    keep_draining: bool = False,
-    proc: subprocess.Popen | None = None,
-) -> str:
-    """Wait up to timeout for the engine log to show it started.
-
-    One reader owns stderr for a given process. A later wait on that process
-    does not open the pipe again: if the ready line was already seen, return
-    "ready" immediately; otherwise wait on the same signal.
-
-    Returns "ready" if the ready log appeared, "starting" if the process is
-    still running (or unknown) after timeout, "dead" if it has exited.
-    Does not kill the process.
-    """
-    drain = _drain_for(stream, proc, keep_draining)
-    if drain.ready.is_set():
-        if drain.errors:
-            raise RuntimeError("engine log closed") from drain.errors[0]
-        return "ready"
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        slice_t = min(0.2, deadline - time.monotonic())
-        if slice_t <= 0:
-            break
-        if drain.ready.wait(slice_t):
-            break
-        if proc is not None and proc.poll() is not None:
-            drain.ready.wait(0.2)
-            break
-    if drain.errors:
-        raise RuntimeError("engine log closed") from drain.errors[0]
-    if drain.ready.is_set():
-        return "ready"
-    if proc is not None and proc.poll() is not None:
-        _remember_engine_error(drain)
-        _drop_drain(proc)
-        return "dead"
-    return "starting"
-
-
-def _remember_engine_error(drain: _StderrDrain) -> None:
-    global last_engine_error
-    lines = [item.strip() for item in drain.log_text.splitlines() if item.strip()]
-    last_engine_error = (lines[-1] if lines else "")[:300]
 
 
 def engine_fail_text() -> str:
@@ -489,80 +344,15 @@ def engine_fail_text() -> str:
 
 def list_engine_image_pids() -> list[int]:
     """PIDs whose image is this app's sing-box.exe. Does not start the engine."""
-    exe = engine_exe()
-    try:
-        exe = exe.resolve()
-    except OSError:
-        return []
-    if not exe.is_file() or sys.platform != "win32":
-        return []
-    kernel32 = ctypes.windll.kernel32
-    from ctypes import wintypes
-
-    th32cs_snapprocess = 0x00000002
-    query_limited = 0x1000
-    invalid = ctypes.c_void_p(-1).value
-
-    class PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", ctypes.c_long),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
-        ]
-
-    snapshot = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
-    if snapshot == invalid:
-        return []
-    pids: list[int] = []
-    try:
-        entry = PROCESSENTRY32W()
-        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-        if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
-            return []
-        while True:
-            if entry.szExeFile.lower() == exe.name.lower():
-                handle = kernel32.OpenProcess(query_limited, False, entry.th32ProcessID)
-                if handle:
-                    try:
-                        buf = ctypes.create_unicode_buffer(32768)
-                        size = wintypes.DWORD(len(buf))
-                        ok = kernel32.QueryFullProcessImageNameW(
-                            handle, 0, buf, ctypes.byref(size)
-                        )
-                        if ok and Path(buf.value).resolve() == exe:
-                            pids.append(int(entry.th32ProcessID))
-                    finally:
-                        kernel32.CloseHandle(handle)
-            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
-                break
-    finally:
-        kernel32.CloseHandle(snapshot)
-    return pids
+    return winutil.pids_for_image(engine_exe())
 
 
 def stop_engine_images(*, keep_pid: int | None = None) -> None:
     """Terminate leftover sing-box.exe for this install. Does not start a tunnel."""
-    if sys.platform != "win32":
-        return
-    kernel32 = ctypes.windll.kernel32
     me = os.getpid()
-    for pid in list_engine_image_pids():
-        if pid in {me, keep_pid}:
-            continue
-        handle = kernel32.OpenProcess(0x0001, False, int(pid))
-        if not handle:
-            continue
-        try:
-            kernel32.TerminateProcess(handle, 1)
-        finally:
-            kernel32.CloseHandle(handle)
+    winutil.terminate_pids(
+        [pid for pid in list_engine_image_pids() if pid not in {me, keep_pid}]
+    )
 
 
 def stop_engine(proc: subprocess.Popen | None) -> None:
@@ -615,13 +405,10 @@ def build_singbox_config(
     *,
     steal_default: bool = False,
     lan_direct: bool = False,
+    clash_port: int | None = None,
+    clash_secret: str = "",
 ) -> dict:
     rules: list[dict] = [
-        {
-            "action": "sniff",
-            "timeout": "300ms",
-            "sniffer": ["tls", "http", "quic", "dns"],
-        },
         {"port": 53, "action": "hijack-dns"},
     ]
     server_direct = _server_direct_rule(profile.host)
@@ -647,8 +434,8 @@ def build_singbox_config(
     }
     if server_direct is None:
         proxy["domain_resolver"] = "local"
-    return {
-        "log": {"level": "info", "timestamp": True},
+    payload = {
+        "log": {"level": "warn", "timestamp": True},
         "dns": {
             "servers": [
                 {
@@ -669,7 +456,8 @@ def build_singbox_config(
                 "tag": "tun-in",
                 "interface_name": TUN_INTERFACE_NAME,
                 "address": [_tun_inet(), "fdfe:dcba:9876::1/126"],
-                "mtu": 1280,
+                "mtu": TUN_MTU,
+                "stack": "system",
                 "auto_route": bool(steal_default),
                 "strict_route": False,
             }
@@ -685,6 +473,14 @@ def build_singbox_config(
             "final": "proxy",
         },
     }
+    if clash_port:
+        payload["experimental"] = {
+            "clash_api": {
+                "external_controller": f"127.0.0.1:{int(clash_port)}",
+                "secret": clash_secret,
+            }
+        }
+    return payload
 
 
 def _sha256_file(path: Path) -> str:
@@ -765,16 +561,19 @@ def write_runtime_config(
     *,
     steal_default: bool = False,
     lan_direct: bool = False,
+    clash_port: int | None = None,
+    clash_secret: str = "",
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     payload = build_singbox_config(
-        profile, bypass_paths, steal_default=steal_default, lan_direct=lan_direct
+        profile,
+        bypass_paths,
+        steal_default=steal_default,
+        lan_direct=lan_direct,
+        clash_port=clash_port,
+        clash_secret=clash_secret,
     )
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    try:
-        os.chmod(dest, 0o600)
-    except OSError:
-        pass
     return dest
 
 
@@ -790,38 +589,3 @@ def start_engine(config_path: Path) -> subprocess.Popen:
 
 
 started_engine_proc: subprocess.Popen | None = None
-
-
-def start_engine_when_ready(
-    config_path: Path,
-    *,
-    path_ready: bool,
-    apply_cleanup: bool = True,
-) -> str:
-    """Start sing-box and wait up to 20s. Returns "ready" | "starting" | "dead".
-
-    The live Popen is left on started_engine_proc when the process is still alive.
-    A still-running engine is not killed after the wait.
-    """
-    global started_engine_proc
-    if not may_steal_default_route(path_ready=path_ready):
-        raise RuntimeError("path is not ready")
-    proc = start_engine(config_path)
-    started_engine_proc = proc
-    try:
-        if proc.stderr is None:
-            raise RuntimeError("engine has no log")
-        status = wait_for_engine_ready(proc.stderr, keep_draining=True, proc=proc)
-        if status == "ready" and proc.poll() is not None:
-            status = "dead"
-        if status == "dead":
-            stop_engine(proc)
-            drop_leftover_tun(apply=apply_cleanup)
-            started_engine_proc = None
-            return "dead"
-        return status
-    except Exception:
-        stop_engine(proc)
-        drop_leftover_tun(apply=apply_cleanup)
-        started_engine_proc = None
-        raise

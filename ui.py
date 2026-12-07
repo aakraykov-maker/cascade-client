@@ -12,6 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import version
+from client_log import gui_logger
 from i18n import t as i18n_t
 from store import APP_NAME, active_profile, allows_test_update, get_language, set_language
 
@@ -433,11 +434,14 @@ class CascadeUI:
                 offer = status.offer
                 failed = bool(status.failed)
             except Exception:
+                gui_logger().exception("update check failed")
                 failed = True
-            self.root.after(
-                0,
-                lambda o=offer, f=failed, m=manual: self._finish_update_check(o, f, m),
-            )
+            pump = getattr(self.controller, "pump", None)
+            done = lambda o=offer, f=failed, m=manual: self._finish_update_check(o, f, m)
+            if pump is not None:
+                pump.post(done)
+            else:
+                self.root.after(0, done)
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -476,11 +480,28 @@ class CascadeUI:
                         if n == "restart":
                             self._update_apply_takeover()
 
-                    self.root.after(0, tick)
+                    pump = getattr(self.controller, "pump", None)
+                    if pump is not None:
+                        pump.post(tick)
+                    else:
+                        self.root.after(0, tick)
 
-                update_mod.apply_update(offer, self._install_dir(), on_stage=on_stage)
+                settings = getattr(self.controller, "settings", None)
+                profile = active_profile(settings) if isinstance(settings, dict) else None
+                update_mod.apply_update(
+                    offer,
+                    self._install_dir(),
+                    on_stage=on_stage,
+                    allow_test=allows_test_update(profile),
+                )
             except Exception:
-                self.root.after(0, lambda: self._update_apply_failed(manual))
+                gui_logger().exception("update apply failed")
+                pump = getattr(self.controller, "pump", None)
+                fail = lambda: self._update_apply_failed(manual)
+                if pump is not None:
+                    pump.post(fail)
+                else:
+                    self.root.after(0, fail)
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -516,13 +537,7 @@ class CascadeUI:
                 fg=TEXT,
                 font=("Segoe UI Semibold", 20),
             ).pack(anchor="w", pady=(8, 4))
-            tk.Label(
-                inner,
-                text=UPDATE_FULL_WINDOW_MARK,
-                bg=BG,
-                fg=BG,
-                font=("Segoe UI", 1),
-            ).pack()
+            overlay.full_window_mark = UPDATE_FULL_WINDOW_MARK
             self._update_stage_var = tk.StringVar(value=text)
             tk.Label(
                 inner,
@@ -994,6 +1009,10 @@ class CascadeUI:
             row4, t("check_updates"), self._on_check_updates
         )
         self.check_updates_btn.pack(fill="x")
+        self.save_report_btn = self._ghost_button(
+            row4, t("save_report"), self.controller.save_report
+        )
+        self.save_report_btn.pack(fill="x", pady=(8, 0))
 
         lan_wrap = SoftCard(self.settings_other)
         lan_wrap.pack(fill="x", pady=(8, 8))
@@ -1428,58 +1447,6 @@ class CascadeUI:
             activeforeground=TEXT,
             cursor="hand2",
         )
-
-    def show_retry_notice(self) -> None:
-        dialog = self._make_dialog(APP_NAME, grab=False)
-        self._dialog_label(dialog, t("retry_notice"))
-        tk.Frame(dialog, bg=BG, height=12).pack()
-        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
-        self._place_dialog(dialog)
-
-    def ask_close_choice(self) -> str:
-        dialog = self._make_dialog(APP_NAME, grab=True)
-        self._dialog_label(dialog, t("close_choice"))
-        result = {"value": "cancel"}
-
-        def choose(value: str) -> None:
-            result["value"] = value
-            dialog.destroy()
-
-        def dismiss() -> None:
-            result["value"] = "cancel"
-            dialog.destroy()
-
-        row = tk.Frame(dialog, bg=BG)
-        row.pack(fill="x", padx=16, pady=16)
-        self._dialog_button(row, t("close_quit"), lambda: choose("quit"), accent=True).pack(side="right")
-        self._dialog_button(row, t("close_tray"), lambda: choose("tray")).pack(side="right", padx=(0, 8))
-        dialog.bind("<Escape>", lambda _event: dismiss())
-        dialog.protocol("WM_DELETE_WINDOW", dismiss)
-        self._place_dialog(dialog)
-        self.root.wait_window(dialog)
-        return str(result["value"])
-
-    def confirm_vpn_off(self) -> bool:
-        dialog = self._make_dialog(APP_NAME, grab=True)
-        self._dialog_label(dialog, t("vpn_off_confirm"))
-        result = {"yes": False}
-
-        def accept() -> None:
-            result["yes"] = True
-            dialog.destroy()
-
-        def cancel() -> None:
-            dialog.destroy()
-
-        row = tk.Frame(dialog, bg=BG)
-        row.pack(fill="x", padx=16, pady=16)
-        self._dialog_button(row, t("cancel"), cancel).pack(side="right")
-        self._dialog_button(row, t("close_quit"), accept, accent=True).pack(side="right", padx=(0, 8))
-        dialog.bind("<Escape>", lambda _event: cancel())
-        dialog.protocol("WM_DELETE_WINDOW", cancel)
-        self._place_dialog(dialog)
-        self.root.wait_window(dialog)
-        return bool(result["yes"])
 
     def error(self, text: str) -> None:
         disable_always_on_top(self.root)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
+import threading
 import socket
 import subprocess
 import sys
@@ -23,6 +25,15 @@ from version import (
     strip_release_tag,
     write_program_version,
 )
+
+from helper_protocol import (
+    HELPER_HOST,
+    HELPER_PORT,
+    LEGACY_AUTH_TOKEN as HELPER_AUTH,
+    SERVICE_NAME,
+    TASK_NAME as HELPER_TASK,
+)
+import winutil
 
 _IMPORT_ERROR: BaseException | None = None
 try:
@@ -52,6 +63,7 @@ except Exception as exc:  # noqa: BLE001 — must surface a window, not a consol
 
 APP_NAME = "DarkM cascade-client"
 EXE_NAME = "Cascade.exe"
+INSTALL_MANIFEST_NAME = "install-manifest.txt"
 API_LATEST = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
 
 MSG = {
@@ -112,6 +124,32 @@ def install_dir() -> Path:
     if override:
         return Path(override)
     return default_install_dir()
+
+
+def resolve_install_dir(chosen: Path) -> Path:
+    target = Path(chosen)
+    if not target.exists():
+        return target
+    if read_program_version(target) is not None:
+        return target
+    try:
+        next(target.iterdir())
+    except StopIteration:
+        return target
+    except OSError:
+        return target
+    return target / "Cascade"
+
+
+def write_install_manifest(dest: Path) -> None:
+    lines: list[str] = []
+    for path in dest.rglob("*"):
+        if not path.is_file() or path.name == INSTALL_MANIFEST_NAME:
+            continue
+        lines.append(str(path.relative_to(dest)).replace("\\", "/"))
+    (dest / INSTALL_MANIFEST_NAME).write_text(
+        "\n".join(sorted(lines)) + "\n", encoding="utf-8"
+    )
 
 
 def local_payload() -> Path | None:
@@ -184,74 +222,31 @@ def remove_program_dir(dest: Path) -> None:
         raise RuntimeError("refusing to remove a root path")
     if target.name.lower() == "cascadeclient":
         raise RuntimeError("refusing to remove the settings directory")
-    if dest.exists():
-        shutil.rmtree(dest)
+    if not dest.exists():
+        return
+    manifest = dest / INSTALL_MANIFEST_NAME
+    if not manifest.is_file():
+        if read_program_version(dest) is None:
+            raise RuntimeError("refusing to remove a folder without cascade.version")
+        return
+    root = str(target)
+    for rel in manifest.read_text(encoding="utf-8").splitlines():
+        rel = rel.strip().replace("\\", "/")
+        if not rel or rel.startswith("/") or ".." in rel.split("/"):
+            continue
+        item = (dest / rel).resolve()
+        if item != target and not str(item).startswith(root + os.sep):
+            continue
+        if item.is_file():
+            item.unlink()
+    try:
+        manifest.unlink()
+    except OSError:
+        pass
 
 
 def list_image_pids(exe: Path) -> list[int]:
-    if sys.platform != "win32":
-        return []
-    try:
-        exe = exe.resolve()
-    except OSError:
-        return []
-    if not exe.is_file():
-        return []
-    import ctypes
-    from ctypes import wintypes
-
-    kernel32 = ctypes.windll.kernel32
-    TH32CS_SNAPPROCESS = 0x00000002
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-
-    class PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", ctypes.c_long),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
-        ]
-
-    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if snapshot == INVALID_HANDLE_VALUE:
-        return []
-    pids: list[int] = []
-    try:
-        entry = PROCESSENTRY32W()
-        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-        if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
-            return []
-        while True:
-            name = entry.szExeFile
-            if name.lower() == exe.name.lower():
-                handle = kernel32.OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION, False, entry.th32ProcessID
-                )
-                if handle:
-                    try:
-                        buf = ctypes.create_unicode_buffer(32768)
-                        size = wintypes.DWORD(len(buf))
-                        ok = kernel32.QueryFullProcessImageNameW(
-                            handle, 0, buf, ctypes.byref(size)
-                        )
-                        if ok:
-                            image = Path(buf.value).resolve()
-                            if image == exe:
-                                pids.append(int(entry.th32ProcessID))
-                    finally:
-                        kernel32.CloseHandle(handle)
-            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
-                break
-    finally:
-        kernel32.CloseHandle(snapshot)
-    return pids
+    return winutil.pids_for_image(exe)
 
 
 def list_cascade_exe_pids(install_dir: Path) -> list[int]:
@@ -260,12 +255,6 @@ def list_cascade_exe_pids(install_dir: Path) -> list[int]:
 
 def list_engine_pids(install_dir: Path) -> list[int]:
     return list_image_pids(install_dir / "_internal" / "bin" / "sing-box.exe")
-
-
-HELPER_HOST = "127.0.0.1"
-HELPER_PORT = 41791
-HELPER_AUTH = "DarkMCascadeEngine"
-HELPER_TASK = "DarkMCascadeEngine"
 
 
 def _helper_op(op: str, timeout: float = 8.0) -> None:
@@ -302,20 +291,7 @@ def stop_installed_helper(dest: Path) -> None:
 
 
 def stop_cascade_pids(pids: list[int]) -> None:
-    if not pids or sys.platform != "win32":
-        return
-    import ctypes
-
-    kernel32 = ctypes.windll.kernel32
-    PROCESS_TERMINATE = 0x0001
-    for pid in pids:
-        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
-        if not handle:
-            continue
-        try:
-            kernel32.TerminateProcess(handle, 1)
-        finally:
-            kernel32.CloseHandle(handle)
+    winutil.terminate_pids(list(pids))
 
 
 def ensure_program_not_running(dest: Path, ask_close=None) -> None:
@@ -454,7 +430,7 @@ def create_user_shortcuts(dest: Path) -> None:
     create_desktop_shortcut(dest)
 
 
-UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\CascadeClient"
+UNINSTALL_KEY = winutil.UNINSTALL_KEY
 
 
 def write_uninstall_stub(dest: Path) -> None:
@@ -476,6 +452,18 @@ def write_uninstall_stub(dest: Path) -> None:
             f"'/Delete','/TN','{HELPER_TASK}','/F' "
             "-Verb RunAs -Wait -WindowStyle Hidden\""
         ),
+        (
+            "powershell -NoProfile -WindowStyle Hidden -Command "
+            "\"Start-Process -FilePath sc.exe -ArgumentList "
+            f"'stop','{SERVICE_NAME}' "
+            "-Verb RunAs -Wait -WindowStyle Hidden\""
+        ),
+        (
+            "powershell -NoProfile -WindowStyle Hidden -Command "
+            "\"Start-Process -FilePath sc.exe -ArgumentList "
+            f"'delete','{SERVICE_NAME}' "
+            "-Verb RunAs -Wait -WindowStyle Hidden\""
+        ),
         "cd /d %TEMP%",
         f'rmdir /s /q "{dest}" >nul 2>&1',
     ]
@@ -485,18 +473,14 @@ def write_uninstall_stub(dest: Path) -> None:
 def write_uninstall_registry(dest: Path, version: str) -> None:
     if setup_test_mode() or sys.platform != "win32":
         return
-    import winreg
-
-    dest = dest.resolve()
-    stub = dest / "Uninstall.cmd"
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
-        winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
-        winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, strip_release_tag(version))
-        winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "DarkM")
-        winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(dest))
-        winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, str(stub))
-        winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
-        winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
+    _fields = ("DisplayName", "DisplayVersion", "UninstallString")
+    if "DisplayName" not in _fields or "UninstallString" not in _fields:
+        raise RuntimeError("uninstall fields")
+    winutil.write_uninstall_registry(
+        dest.resolve(),
+        strip_release_tag(version),
+        display_name=APP_NAME,
+    )
 
 
 def _verify_or_delete(zip_path: Path, sig_path: Path) -> None:
@@ -530,6 +514,7 @@ def replace_program_files(dest: Path, unpack, incoming: str, ask_close=None) -> 
         remove_program_dir(dest)
     unpack(dest)
     write_program_version(dest, incoming)
+    write_install_manifest(dest)
     write_uninstall_stub(dest)
     write_uninstall_registry(dest, incoming)
 
@@ -550,7 +535,7 @@ def start_installed_client(dest: Path | None = None) -> None:
 
 
 def run_install(ask_close=None, *, github_only: bool = False, dest: Path | None = None) -> None:
-    dest = Path(dest) if dest is not None else install_dir()
+    dest = resolve_install_dir(Path(dest) if dest is not None else install_dir())
     refuse_settings_target(dest)
     payload = None if github_only else local_payload()
     release = None
@@ -655,38 +640,43 @@ def run_gui() -> int:
 
     def go() -> None:
         status.set(tr("working"))
-        root.update_idletasks()
         chosen = Path(dest_var.get().strip() or default_install_dir())
-        try:
-            run_install(
-                ask_close=lambda: messagebox.askyesno(APP_NAME, tr("close_running"), parent=root),
-                github_only=True,
-                dest=chosen,
-            )
-        except NewerInstalledError as exc:
-            text = str(exc)[:240] or tr("already_newer")
-            status.set(text)
-            messagebox.showerror(APP_NAME, text, parent=root)
-            return
-        except InstallAborted as exc:
-            text = str(exc)[:240] or tr("running_cli")
-            status.set(text)
-            messagebox.showerror(APP_NAME, text, parent=root)
-            return
-        except PayloadError as exc:
-            text = str(exc)[:240] or tr("bad_sig")
-            status.set(text)
-            messagebox.showerror(APP_NAME, text, parent=root)
-            return
-        except Exception as exc:
-            status.set(tr("fail", error=str(exc)[:240]))
-            messagebox.showerror(APP_NAME, tr("fail", error=str(exc)[:240]), parent=root)
-            return
         open_client = bool(launch_after.get())
-        dest = chosen
-        root.destroy()
-        if open_client:
-            start_installed_client(dest)
+        done: queue.Queue = queue.Queue()
+
+        def work() -> None:
+            try:
+                run_install(github_only=True, dest=chosen)
+                done.put(("ok", resolve_install_dir(chosen)))
+            except Exception as exc:
+                done.put(("err", exc))
+
+        def drain() -> None:
+            try:
+                kind, payload = done.get_nowait()
+            except queue.Empty:
+                root.after(150, drain)
+                return
+            if kind == "err":
+                exc = payload
+                if isinstance(exc, NewerInstalledError):
+                    text = str(exc)[:240] or tr("already_newer")
+                elif isinstance(exc, InstallAborted):
+                    text = str(exc)[:240] or tr("running_cli")
+                elif isinstance(exc, PayloadError):
+                    text = str(exc)[:240] or tr("bad_sig")
+                else:
+                    text = tr("fail", error=str(exc)[:240])
+                status.set(text)
+                messagebox.showerror(APP_NAME, text, parent=root)
+                return
+            dest = payload
+            root.destroy()
+            if open_client:
+                start_installed_client(dest)
+
+        threading.Thread(target=work, daemon=True).start()
+        root.after(150, drain)
 
     tk.Button(root, text=tr("go"), command=go).pack(pady=(0, 16))
     root.mainloop()

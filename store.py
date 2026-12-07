@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
+import time
 import uuid
 import winreg
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from client_log import gui_logger
 from i18n import t
+
+_language_cache: str | None = None
+LOAD_WARNING = ""
 
 APP_NAME = "DarkM cascade-client"
 RUN_VALUE = "CascadeClient"
@@ -20,6 +26,11 @@ _APPROVED_ENABLED = bytes([0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 
 
 def data_dir() -> Path:
+    override = os.environ.get("CASCADE_DATA_DIR", "").strip()
+    if override:
+        root = Path(override)
+        root.mkdir(parents=True, exist_ok=True)
+        return root
     root = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "CascadeClient"
     root.mkdir(parents=True, exist_ok=True)
     return root
@@ -45,16 +56,37 @@ def default_settings() -> dict:
     }
 
 
+def _parse_settings_file(path: Path) -> dict | None:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    return loaded
+
+
 def load_settings() -> dict:
+    global LOAD_WARNING
+    LOAD_WARNING = ""
     path = settings_path()
     if not path.is_file():
         data = default_settings()
         save_settings(data)
         return data
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return default_settings()
+    loaded = _parse_settings_file(path)
+    if loaded is None:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        corrupt = path.with_name(f"settings.corrupt-{stamp}.json")
+        try:
+            path.replace(corrupt)
+        except OSError:
+            gui_logger().exception("settings corrupt rename")
+        bak = path.with_name("settings.json.bak")
+        loaded = _parse_settings_file(bak)
+        LOAD_WARNING = t("settings_corrupt", "ru")
+        if loaded is None:
+            return default_settings()
     if not isinstance(loaded, dict):
         return default_settings()
     data = default_settings()
@@ -82,20 +114,25 @@ def _parse_language(raw: object) -> str:
 
 
 def get_language() -> str:
+    global _language_cache
+    if _language_cache is not None:
+        return _language_cache
     if not settings_path().is_file():
+        _language_cache = "ru"
         return "ru"
-    try:
-        loaded = json.loads(settings_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    loaded = _parse_settings_file(settings_path())
+    if loaded is None or "language" not in loaded:
+        _language_cache = "ru"
         return "ru"
-    if not isinstance(loaded, dict) or "language" not in loaded:
-        return "ru"
-    return _parse_language(loaded.get("language"))
+    _language_cache = _parse_language(loaded.get("language"))
+    return _language_cache
 
 
 def set_language(code: str) -> None:
+    global _language_cache
     data = load_settings()
     data["language"] = _parse_language(code)
+    _language_cache = data["language"]
     save_settings(data)
 
 
@@ -143,11 +180,16 @@ def save_settings(data: dict) -> None:
     merged.pop("minimize_on_close", None)
     if "bypass_exes" in merged:
         merged["bypass_exes"] = _clean_bypass(merged.get("bypass_exes"))
-    path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    text = json.dumps(merged, ensure_ascii=False, indent=2)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    bak = path.with_name("settings.json.bak")
+    if path.is_file():
+        try:
+            shutil.copy2(path, bak)
+        except OSError:
+            gui_logger().exception("settings backup copy")
+    os.replace(tmp, path)
 
 
 def launch_executable() -> str:
@@ -247,16 +289,6 @@ def add_bypass_exe(data: dict, path: str) -> None:
     if any(Path(item["path"]).name.lower() == name.lower() for item in items):
         raise ValueError(t("exe_exists", lang))
     items.append({"path": chosen, "children": False})
-    data["bypass_exes"] = items
-    save_settings(data)
-
-
-def set_bypass_children(data: dict, path: str, children: bool) -> None:
-    name = Path(str(path)).name.lower()
-    items = _clean_bypass(data.get("bypass_exes"))
-    for item in items:
-        if Path(item["path"]).name.lower() == name:
-            item["children"] = False
     data["bypass_exes"] = items
     save_settings(data)
 

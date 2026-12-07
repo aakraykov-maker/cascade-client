@@ -5,17 +5,19 @@ from PyInstaller.utils.hooks import collect_all
 
 nacl_datas, nacl_binaries, nacl_hidden = collect_all("nacl")
 cffi_datas, cffi_binaries, cffi_hidden = collect_all("cffi")
+pyside_datas, pyside_binaries, pyside_hidden = collect_all("PySide6")
 
 a = Analysis(
     ['app.py'],
     pathex=[],
-    binaries=nacl_binaries + cffi_binaries,
+    binaries=nacl_binaries + cffi_binaries + pyside_binaries,
     datas=[
         ('bin/sing-box.exe', 'bin'),
         ('assets/cascade.ico', 'assets'),
         ('updater.py', '.'),
         *nacl_datas,
         *cffi_datas,
+        *pyside_datas,
     ],
     hiddenimports=[
         'app',
@@ -28,6 +30,28 @@ a = Analysis(
         'updater',
         'payload_security',
         'engine_helper',
+        'engine_service',
+        'engine_supervisor',
+        'helper_protocol',
+        'connection',
+        'redact',
+        'winutil',
+        'selftest',
+        'theme_tokens',
+        'qt_theme',
+        'qt_widgets',
+        'qt_session',
+        'qt_window',
+        'PySide6',
+        *pyside_hidden,
+        'win32api',
+        'win32service',
+        'win32serviceutil',
+        'win32pipe',
+        'win32file',
+        'win32security',
+        'pywintypes',
+        'servicemanager',
         'nacl',
         'nacl.signing',
         'nacl.exceptions',
@@ -54,7 +78,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -68,7 +92,7 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='Cascade',
 )
