@@ -66,20 +66,12 @@ _WM_TRAY = 0x8001
 _WM_LBUTTONUP = 0x0202
 _WM_LBUTTONDBLCLK = 0x0203
 _WM_RBUTTONUP = 0x0205
-_WM_NCLBUTTONDOWN = 0x00A1
-_WM_NCLBUTTONUP = 0x00A2
-_WM_SYSCOMMAND = 0x0112
-_WM_CLOSE = 0x0010
-_HTCLOSE = 20
-_SC_CLOSE = 0xF060
 _HWND_MESSAGE = -3
-_WM_DESTROY = 0x0002
 _ERROR_CLASS_ALREADY_EXISTS = 1410
 _TRAY_CLASS = "CascadeClientTrayWnd"
 _IMAGE_ICON = 1
 _LR_LOADFROMFILE = 0x0010
 _LR_DEFAULTSIZE = 0x0040
-_GWL_WNDPROC = -4
 _LRESULT = ctypes.c_ssize_t
 _WNDPROC = ctypes.WINFUNCTYPE(
     _LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
@@ -179,14 +171,13 @@ class Controller:
         self._tray_wndproc_ref = None
         self._old_tray_wndproc = None
         self._tray_wndclass = None
-        self._shell_hooked = False
-        self._old_shell_wndproc = None
-        self._shell_wndproc_ref = None
         self._in_tray = False
+        self._taskbar_min = False
         self._connect_lock_until = 0.0
         self._quitting = False
-        root.protocol("WM_DELETE_WINDOW", self._quit_app)
-        root.after(0, self._hook_shell_wndproc)
+        root.protocol("WM_DELETE_WINDOW", self._minimize_to_taskbar)
+        root.bind("<Unmap>", self._on_root_unmap, add="+")
+        root.bind("<Map>", self._on_root_map, add="+")
         root.after(500, self._tick_probe)
         if self.settings.get("autoconnect") and active_profile(self.settings):
             root.after(400, self.connect)
@@ -580,21 +571,32 @@ class Controller:
         self._go_to_tray()
 
     def _minimize_to_taskbar(self) -> None:
-        if self._in_tray:
+        if self._in_tray or self._quitting:
             return
+        self._taskbar_min = True
         try:
             self.root.iconify()
         except tk.TclError:
-            pass
+            self._taskbar_min = False
 
-    def _quit_app(self) -> None:
-        if self._quitting:
+    def _on_root_unmap(self, event) -> None:
+        if event.widget is not self.root:
             return
-        if self._tunnel_up():
-            if not self.ui.confirm_vpn_off():
-                return
-        self._quitting = True
-        self._request_stop_and_destroy()
+        if self._in_tray or self._quitting:
+            return
+        if self._taskbar_min:
+            return
+        try:
+            state = self.root.state()
+        except tk.TclError:
+            return
+        if state == "iconic":
+            self._go_to_tray()
+
+    def _on_root_map(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        self._taskbar_min = False
 
     def _shutdown_helper_and_tunnel(self) -> None:
         teardown_vpn_session(timeout=20.0)
@@ -615,74 +617,72 @@ class Controller:
                 pass
         self._remove_tray()
         self._destroy_tray_hwnd()
-        self._restore_shell_wndproc()
         self.root.destroy()
 
     def _go_to_tray(self) -> None:
+        if self._in_tray:
+            return
         if not self._add_tray():
             return
-        self._restore_shell_wndproc()
         self._in_tray = True
         try:
             self.root.withdraw()
         except tk.TclError:
-            pass
+            self._in_tray = False
+            self._remove_tray()
 
     def _show_from_tray(self) -> None:
         if not self._in_tray:
             return
         self._in_tray = False
+        self._taskbar_min = False
         try:
             self.root.deiconify()
+            self.root.state("normal")
             self.root.update_idletasks()
             self.root.lift()
             self.root.focus_force()
         except tk.TclError:
-            pass
+            self._in_tray = True
+            return
         self._remove_tray()
-        self._hook_shell_wndproc()
+
+    def _tray_toggle_connection(self) -> None:
+        self.toggle_connection()
+
+    def _quit_from_tray(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        self._request_stop_and_destroy()
 
     def _tray_menu(self) -> None:
+        lang = get_language()
         menu = tk.Menu(self.root, tearoff=0)
-        menu.add_command(label=t("nav_home", get_language()), command=self._show_from_tray)
-        menu.add_command(label=t("close_quit", get_language()), command=self._quit_app)
+        if self._tunnel_up() or self._busy:
+            menu.add_command(
+                label=t("tray_disconnect", lang), command=self._tray_toggle_connection
+            )
+        else:
+            menu.add_command(
+                label=t("tray_connect", lang), command=self._tray_toggle_connection
+            )
+        menu.add_command(label=t("close_quit", lang), command=self._quit_from_tray)
         try:
             x = int(self.root.winfo_pointerx())
             y = int(self.root.winfo_pointery())
         except tk.TclError:
             x, y = 0, 0
+        hwnd = int(self._tray_hwnd or 0)
+        if hwnd:
+            try:
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
+            except OSError:
+                pass
         try:
             menu.tk_popup(x, y)
         finally:
             menu.grab_release()
-
-    def _toplevel_hwnd(self) -> int:
-        self.root.update_idletasks()
-        frame = self.root.wm_frame()
-        if frame:
-            return int(frame, 16)
-        return int(self.root.winfo_id())
-
-    def _set_window_long_ptr(self, hwnd: int, index: int, value: int) -> int:
-        if ctypes.sizeof(ctypes.c_void_p) == 8:
-            fn = ctypes.windll.user32.SetWindowLongPtrW
-        else:
-            fn = ctypes.windll.user32.SetWindowLongW
-        fn.restype = ctypes.c_void_p
-        fn.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
-        return int(fn(hwnd, index, value) or 0)
-
-    def _call_window_proc(self, prev: int, h, msg, wparam, lparam):
-        call = ctypes.windll.user32.CallWindowProcW
-        call.restype = _LRESULT
-        call.argtypes = [
-            ctypes.c_void_p,
-            wintypes.HWND,
-            wintypes.UINT,
-            wintypes.WPARAM,
-            wintypes.LPARAM,
-        ]
-        return call(prev, h, msg, wparam, lparam)
 
     def _def_window_proc(self, h, msg, wparam, lparam):
         call = ctypes.windll.user32.DefWindowProcW
@@ -694,53 +694,6 @@ class Controller:
             wintypes.LPARAM,
         ]
         return call(h, msg, wparam, lparam)
-
-    def _hook_shell_wndproc(self) -> None:
-        if self._shell_hooked:
-            return
-        try:
-            hwnd = self._toplevel_hwnd()
-        except (tk.TclError, ValueError):
-            return
-        if not hwnd:
-            return
-
-        def wndproc(h, msg, wparam, lparam):
-            try:
-                if msg in {_WM_NCLBUTTONDOWN, _WM_NCLBUTTONUP} and int(wparam) == _HTCLOSE:
-                    self.root.after(0, self._minimize_to_taskbar)
-                    return 0
-                if msg == _WM_SYSCOMMAND and (int(wparam) & 0xFFF0) == _SC_CLOSE:
-                    self.root.after(0, self._quit_app)
-                    return 0
-                if msg == _WM_CLOSE:
-                    self.root.after(0, self._quit_app)
-                    return 0
-            except Exception:
-                pass
-            return self._call_window_proc(self._old_shell_wndproc, h, msg, wparam, lparam)
-
-        self._shell_wndproc_ref = _WNDPROC(wndproc)
-        previous = self._set_window_long_ptr(
-            hwnd, _GWL_WNDPROC, ctypes.cast(self._shell_wndproc_ref, ctypes.c_void_p).value
-        )
-        if not previous:
-            self._shell_wndproc_ref = None
-            return
-        self._old_shell_wndproc = previous
-        self._shell_hooked = True
-
-    def _restore_shell_wndproc(self) -> None:
-        if not self._shell_hooked or not self._old_shell_wndproc:
-            return
-        try:
-            hwnd = self._toplevel_hwnd()
-            self._set_window_long_ptr(hwnd, _GWL_WNDPROC, self._old_shell_wndproc)
-        except (tk.TclError, OSError, ValueError):
-            pass
-        self._shell_hooked = False
-        self._old_shell_wndproc = None
-        self._shell_wndproc_ref = None
 
     def _ensure_tray_hwnd(self) -> int:
         if self._tray_hwnd:
@@ -929,6 +882,10 @@ def run_selftest() -> int:
         root.destroy()
         print("selftest autostart command mismatch")
         return 1
+    if hasattr(app, "_hook_shell_wndproc") or hasattr(app, "_quit_app"):
+        root.destroy()
+        print("selftest shell wndproc hook still present")
+        return 1
     app.hide_to_tray()
     root.update_idletasks()
     root.update()
@@ -942,6 +899,16 @@ def run_selftest() -> int:
     if app._in_tray:
         root.destroy()
         print("selftest tray restore from callback failed")
+        return 1
+    app.hide_to_tray()
+    root.update_idletasks()
+    root.update()
+    app._tray_wndproc_ref(app._tray_hwnd, _WM_TRAY, 1, _WM_LBUTTONDBLCLK)
+    root.update_idletasks()
+    root.update()
+    if app._in_tray:
+        root.destroy()
+        print("selftest tray restore from double-click failed")
         return 1
     if hasattr(app.ui, "minimize_on_close_var") or hasattr(app, "on_minimize_on_close"):
         root.destroy()
@@ -958,6 +925,7 @@ def run_selftest() -> int:
     app._go_to_tray = trap_go  # type: ignore[method-assign]
     app._minimize_to_taskbar()
     root.update_idletasks()
+    root.update()
     app._go_to_tray = real_go  # type: ignore[method-assign]
     if tray_hits:
         root.destroy()
@@ -969,6 +937,53 @@ def run_selftest() -> int:
         return 1
     app.root.deiconify()
     root.update_idletasks()
+    root.update()
+    app.root.iconify()
+    root.update_idletasks()
+    root.update()
+    if not app._in_tray:
+        root.destroy()
+        print("selftest system minimize did not tray")
+        return 1
+    app._show_from_tray()
+    root.update_idletasks()
+    root.update()
+    if app._in_tray:
+        root.destroy()
+        print("selftest restore after system minimize failed")
+        return 1
+    menu_labels: list[str] = []
+    real_add = tk.Menu.add_command
+
+    def spy_add(self, *args, **kwargs):
+        menu_labels.append(str(kwargs.get("label") or ""))
+        return real_add(self, *args, **kwargs)
+
+    tk.Menu.add_command = spy_add  # type: ignore[method-assign]
+    try:
+        app.process = True
+        app._tray_menu()
+        app.process = None
+        app._tray_menu()
+    finally:
+        tk.Menu.add_command = real_add  # type: ignore[method-assign]
+    lang = get_language()
+    if t("tray_disconnect", lang) not in menu_labels or t("tray_connect", lang) not in menu_labels:
+        root.destroy()
+        print("selftest tray menu missing connect/disconnect")
+        return 1
+    if t("close_quit", lang) not in menu_labels:
+        root.destroy()
+        print("selftest tray menu missing quit")
+        return 1
+    stop_hits: list[str] = []
+    app._request_stop_and_destroy = lambda: stop_hits.append("stop")  # type: ignore[method-assign]
+    app._quit_from_tray()
+    if stop_hits != ["stop"]:
+        root.destroy()
+        print("selftest full quit did not disconnect")
+        return 1
+    app._quitting = False
     app._connect_lock_until = time.monotonic() + CONNECT_CANCEL_LOCK_SEC
     app._busy = True
     if not app.connect_lock_active():
