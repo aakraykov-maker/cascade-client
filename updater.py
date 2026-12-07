@@ -27,6 +27,8 @@ from version import APP_VERSION, write_program_version
 WAIT_TIMEOUT_SEC = 60.0
 COPY_RETRY_SEC = 60.0
 COPY_RETRY_SLEEP_SEC = 0.2
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+DETACHED_APPLY_ENV = "CASCADE_APPLY_DETACHED"
 
 
 def settings_dir() -> Path:
@@ -190,26 +192,66 @@ def _finish_install(source: Path, install_dir: Path) -> int:
             time.sleep(COPY_RETRY_SLEEP_SEC)
 
 
+def _detached_creation_flags() -> int:
+    if sys.platform != "win32":
+        return 0
+    return (
+        int(getattr(subprocess, "DETACHED_PROCESS", 0))
+        | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        | int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        | CREATE_BREAKAWAY_FROM_JOB
+    )
+
+
+def spawn_detached_self() -> bool:
+    """Re-launch this apply process so it survives when the old UI exits.
+
+    Old frozen clients Popen the payload restarter without DETACHED_PROCESS.
+    When they destroy the window, Windows kills that child and leave
+    Cascade.exe.new behind. A frozen restarter immediately starts a
+    breakaway copy of itself, then the first process exits.
+    """
+    if os.environ.get(DETACHED_APPLY_ENV, "").strip() == "1":
+        return False
+    if not getattr(sys, "frozen", False):
+        return False
+    env = os.environ.copy()
+    env[DETACHED_APPLY_ENV] = "1"
+    exe = str(Path(sys.executable).resolve())
+    try:
+        subprocess.Popen(
+            [exe, *sys.argv[1:]],
+            cwd=str(Path(exe).parent),
+            env=env,
+            close_fds=True,
+            creationflags=_detached_creation_flags(),
+        )
+    except OSError:
+        return False
+    return True
+
+
 def start_installed_client(install_dir: Path) -> None:
     exe = Path(install_dir) / "Cascade.exe"
     if not exe.is_file():
         return
-    flags = 0
-    if sys.platform == "win32":
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        )
+    env = os.environ.copy()
+    env.pop(DETACHED_APPLY_ENV, None)
     subprocess.Popen(
-        [str(exe)],
+        [str(exe), "--after-update"],
         cwd=str(exe.parent),
+        env=env,
         close_fds=True,
-        creationflags=flags,
+        creationflags=_detached_creation_flags(),
     )
 
 
 def apply_extracted(source: Path, install_dir: Path, parent_pid: int) -> int:
-    del parent_pid
+    if spawn_detached_self():
+        return 0
     refuse_settings_target(install_dir)
+    if getattr(sys, "frozen", False):
+        wait_for_pid(parent_pid)
     try:
         return _finish_install(source, install_dir)
     except Exception:
@@ -217,6 +259,8 @@ def apply_extracted(source: Path, install_dir: Path, parent_pid: int) -> int:
 
 
 def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path | None = None) -> int:
+    if spawn_detached_self():
+        return 0
     refuse_settings_target(install_dir)
     sig = sig_path if sig_path is not None else sibling_sig_path(zip_path)
     try:
@@ -229,12 +273,13 @@ def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path
             except OSError:
                 pass
         return 1
-    del parent_pid
     refuse_settings_target(install_dir)
     staging = Path(tempfile.mkdtemp(prefix="cascade-unpack-"))
     try:
         assert_safe_zip(zip_path)
         extract_zip(zip_path, staging)
+        if getattr(sys, "frozen", False):
+            wait_for_pid(parent_pid)
         return _finish_install(staging, install_dir)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
@@ -321,7 +366,11 @@ def self_test() -> int:
                 if (install / "Cascade.exe").read_bytes() != b"new-exe":
                     print("fail: apply_extracted did not replace exe", file=sys.stderr)
                     return 1
-                if len(launched) != 1 or Path(launched[0][0][0]).name != "Cascade.exe":
+                if (
+                    len(launched) != 1
+                    or Path(launched[0][0][0]).name != "Cascade.exe"
+                    or launched[0][0][1:] != ["--after-update"]
+                ):
                     print("fail: apply_extracted did not relaunch", launched, file=sys.stderr)
                     return 1
                 if test_live_parent_applies(td, install, launched, real_popen) != 0:
@@ -392,7 +441,11 @@ def test_live_parent_applies(
         if alive.poll() is not None:
             print("fail: test_live_parent_applies parent exited before apply", file=sys.stderr)
             return 1
-        if len(launched) != 1 or Path(launched[0][0][0]).name != "Cascade.exe":
+        if (
+            len(launched) != 1
+            or Path(launched[0][0][0]).name != "Cascade.exe"
+            or launched[0][0][1:] != ["--after-update"]
+        ):
             print("fail: test_live_parent_applies did not start client", launched, file=sys.stderr)
             return 1
     finally:

@@ -696,7 +696,8 @@ class CascadeUI:
             power, width=196, height=196, bg=BG, highlightthickness=0, cursor="hand2"
         )
         self.connect_canvas.pack()
-        self.connect_canvas.bind("<Button-1>", lambda _e: self.controller.on_connect_click())
+        self.connect_canvas.bind("<ButtonPress-1>", self.controller.on_connect_press)
+        self.connect_canvas.bind("<ButtonRelease-1>", self.controller.on_connect_release)
         self.connect_canvas.bind("<Enter>", lambda _e: self._set_connect_hover(True))
         self.connect_canvas.bind("<Leave>", lambda _e: self._set_connect_hover(False))
         self.lamp_canvas = tk.Canvas(power, width=16, height=16, bg=BG, highlightthickness=0)
@@ -1131,6 +1132,57 @@ class CascadeUI:
             outline=color,
             width=4,
         )
+
+    def show_connect_hold_ring(self, progress: float) -> None:
+        size = 72
+        win = getattr(self, "_hold_win", None)
+        cv = getattr(self, "_hold_cv", None)
+        if win is None or not win.winfo_exists():
+            win = tk.Toplevel(self.root)
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            try:
+                win.attributes("-transparentcolor", BG)
+            except tk.TclError:
+                pass
+            win.configure(bg=BG)
+            cv = tk.Canvas(win, width=size, height=size, bg=BG, highlightthickness=0)
+            cv.pack()
+            self._hold_win = win
+            self._hold_cv = cv
+        try:
+            x = int(self.root.winfo_pointerx()) - size // 2
+            y = int(self.root.winfo_pointery()) - size // 2
+        except tk.TclError:
+            x, y = 80, 80
+        win.geometry(f"{size}x{size}+{x}+{y}")
+        cv.delete("all")
+        pad = 8
+        cv.create_oval(pad, pad, size - pad, size - pad, outline=MUTED, width=3)
+        extent = max(1.0, 359.9 * max(0.0, min(1.0, float(progress))))
+        cv.create_arc(
+            pad,
+            pad,
+            size - pad,
+            size - pad,
+            start=90,
+            extent=-extent,
+            style=tk.ARC,
+            outline=CYAN,
+            width=4,
+        )
+
+    def hide_connect_hold_ring(self) -> None:
+        win = getattr(self, "_hold_win", None)
+        self._hold_win = None
+        self._hold_cv = None
+        if win is None:
+            return
+        try:
+            if win.winfo_exists():
+                win.destroy()
+        except tk.TclError:
+            pass
 
     def render_profiles(self, profiles: list[dict], active_id: str) -> None:
         for child in self.list_box.winfo_children():

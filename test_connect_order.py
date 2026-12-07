@@ -43,8 +43,8 @@ def _sample() -> VlessProfile:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.3betatest.4", "APP_VERSION")
-    expect(version_text() == "ver. 0.0.3betatest.4", "version_text")
+    expect(APP_VERSION == "0.0.3betatest.5", "APP_VERSION")
+    expect(version_text() == "ver. 0.0.3betatest.5", "version_text")
     expect(is_newer("0.0.2fix", "0.0.2"), "0.0.2fix newer than 0.0.2")
     expect(t("update_body", "ru") == "Вам доступно обновление клиента. Хотите обновиться сейчас?", "ru update")
     expect(not may_steal_default_route(path_ready=False), "no steal before path")
@@ -176,6 +176,7 @@ def main() -> int:
     expect('t("tray_open"' in app_src, "tray open item")
     expect("add_separator" in app_src, "tray menu separators")
     expect(t("tray_open", "ru") == "Открыть", "ru tray open")
+    expect("stop_engine_images" in Path(__file__).with_name("engine_helper.py").read_text(encoding="utf-8"), "leftover sing-box cleanup kept")
     print("connect order tests ok")
     return 0
 

@@ -86,7 +86,10 @@ _LRESULT = ctypes.c_ssize_t
 _WNDPROC = ctypes.WINFUNCTYPE(
     _LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
 )
-CONNECT_CANCEL_LOCK_SEC = 2.0
+CONNECT_CANCEL_LOCK_SEC = 10.0
+CONNECT_HOLD_SHOW_SEC = 1.0
+CONNECT_HOLD_FILL_SEC = 2.0
+CONNECT_HOLD_TOTAL_SEC = CONNECT_HOLD_SHOW_SEC + CONNECT_HOLD_FILL_SEC
 
 
 class _WNDCLASSW(ctypes.Structure):
@@ -187,11 +190,21 @@ class Controller:
         self._tray_poll_armed = False
         self._connect_lock_until = 0.0
         self._quitting = False
+        self._hold_t0 = 0.0
+        self._hold_show_job = None
+        self._hold_tick_job = None
+        self._hold_abort_job = None
+        self._hold_fired = False
         root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         root.bind("<Unmap>", self._on_root_unmap, add="+")
         root.bind("<Map>", self._on_root_map, add="+")
         root.after(500, self._tick_probe)
-        if self.settings.get("autoconnect") and active_profile(self.settings):
+        skip_autoconnect = "--after-update" in sys.argv
+        if (
+            self.settings.get("autoconnect")
+            and active_profile(self.settings)
+            and not skip_autoconnect
+        ):
             root.after(400, self.connect)
 
     def refresh_list(self) -> None:
@@ -331,6 +344,66 @@ class Controller:
             self.cancel_connect()
             return
         self.toggle_connection()
+
+    def _cancel_hold_jobs(self) -> None:
+        for attr in ("_hold_show_job", "_hold_tick_job", "_hold_abort_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except (tk.TclError, ValueError):
+                    pass
+            setattr(self, attr, None)
+
+    def on_connect_press(self, _event=None) -> None:
+        self._cancel_hold_jobs()
+        self._hold_fired = False
+        self._hold_t0 = time.monotonic()
+        try:
+            self._hold_show_job = self.root.after(
+                int(CONNECT_HOLD_SHOW_SEC * 1000), self._hold_show_ring
+            )
+            self._hold_abort_job = self.root.after(
+                int(CONNECT_HOLD_TOTAL_SEC * 1000), self._hold_force_abort
+            )
+            self._hold_tick_job = self.root.after(40, self._hold_tick_ring)
+        except tk.TclError:
+            return
+
+    def _hold_fill(self) -> float:
+        elapsed = time.monotonic() - self._hold_t0
+        if elapsed < CONNECT_HOLD_SHOW_SEC:
+            return 0.0
+        return min(1.0, (elapsed - CONNECT_HOLD_SHOW_SEC) / CONNECT_HOLD_FILL_SEC)
+
+    def _hold_show_ring(self) -> None:
+        self._hold_show_job = None
+        self.ui.show_connect_hold_ring(self._hold_fill())
+
+    def _hold_tick_ring(self) -> None:
+        if self._hold_fired:
+            return
+        if time.monotonic() - self._hold_t0 >= CONNECT_HOLD_SHOW_SEC:
+            self.ui.show_connect_hold_ring(self._hold_fill())
+        try:
+            self._hold_tick_job = self.root.after(40, self._hold_tick_ring)
+        except tk.TclError:
+            self._hold_tick_job = None
+
+    def _hold_force_abort(self) -> None:
+        self._hold_abort_job = None
+        self._hold_fired = True
+        self._cancel_hold_jobs()
+        self.ui.hide_connect_hold_ring()
+        self.cancel_connect()
+
+    def on_connect_release(self, _event=None) -> None:
+        fired = self._hold_fired
+        self._cancel_hold_jobs()
+        self.ui.hide_connect_hold_ring()
+        if fired:
+            return
+        self.on_connect_click()
 
     def toggle_connection(self) -> None:
         if self._busy:

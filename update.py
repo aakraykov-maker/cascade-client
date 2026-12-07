@@ -31,6 +31,7 @@ from version import is_newer, is_test_version
 REPO = f"{GITHUB_OWNER}/{GITHUB_REPO}"
 LATEST_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 
 @dataclass
@@ -196,10 +197,15 @@ def apply_update(offer: UpdateOffer, install_dir: str | Path, on_stage=None) -> 
             str(dest),
             str(os.getpid()),
         ]
+    flags = CREATE_NO_WINDOW
+    if sys.platform == "win32":
+        flags |= int(getattr(subprocess, "DETACHED_PROCESS", 0))
+        flags |= int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        flags |= CREATE_BREAKAWAY_FROM_JOB
     subprocess.Popen(
         cmd,
         close_fds=True,
-        creationflags=CREATE_NO_WINDOW,
+        creationflags=flags,
     )
     stage("restart", 0, 0)
 
