@@ -23,7 +23,7 @@ def expect(cond: bool, msg: str) -> None:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.4betatest.1", "APP_VERSION")
+    expect(APP_VERSION == "0.0.4betatest.2", "APP_VERSION")
     expect(parse_version("0.0.2fix3") == (0, 0, 2, "fix", 3), "parse 0.0.2fix3")
     expect(parse_version("0.0.2fix4") == (0, 0, 2, "fix", 4), "parse 0.0.2fix4")
     expect(parse_version("0.0.2fix5") == (0, 0, 2, "fix", 5), "parse 0.0.2fix5")
@@ -92,6 +92,8 @@ def main() -> int:
     expect(compare("0.0.2FIX", "0.0.2fix") == 0, "casefold letters")
     expect(strip_release_tag("v0.0.2fix") == "0.0.2fix", "strip one v")
     expect(strip_release_tag("0.0.2fix") == "0.0.2fix", "already stripped")
+    expect(strip_release_tag("v0.0.4betatest.2") == "0.0.4betatest.2", "strip one v from test tag")
+    expect(is_newer("v0.0.4betatest.2", "0.0.4betatest.1"), "leading v still compares")
     with TemporaryDirectory() as raw:
         dest = Path(raw)
         expect(read_program_version(dest) is None, "missing version file")

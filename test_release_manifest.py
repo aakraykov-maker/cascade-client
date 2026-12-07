@@ -41,6 +41,7 @@ def main() -> int:
             sig = key.sign(raw_man).signature
             verified = verify_manifest(raw_man, sig)
             expect(verified == parsed, "signed manifest")
+            expect(parsed["version"] == "0.0.4betatest.1", "manifest has no leading v")
             accept_manifest(
                 parsed,
                 "v0.0.4betatest.1",

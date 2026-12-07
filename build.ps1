@@ -11,7 +11,7 @@ $tests = @(
   "test_update_check.py","test_engine_helper.py","test_connect_order.py","test_tray_menu.py",
   "test_live_parent_apply.py","test_setup_upgrade.py","test_singbox_config.py","test_helper_protocol.py",
   "test_engine_supervisor.py","test_connection.py","test_redact.py","test_clash_ready.py",
-  "test_connect_lock.py","test_release_manifest.py"
+  "test_connect_lock.py","test_release_manifest.py","test_qt_update.py","test_qt_ui.py"
 )
 foreach ($t in $tests) { py -3 $t }
 py -3 update.py --self-test

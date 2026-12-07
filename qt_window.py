@@ -58,6 +58,7 @@ from store import (
 )
 from theme_tokens import MUTED
 import update as update_mod
+from update import UpdateCheckStatus
 import winutil
 
 
@@ -95,6 +96,8 @@ class MainWindow(QMainWindow):
         *,
         start_timers: bool = True,
         apply_os_autostart: bool = True,
+        update_checker=None,
+        update_applier=None,
     ) -> None:
         super().__init__()
         self.setObjectName("cascade_main")
@@ -108,6 +111,10 @@ class MainWindow(QMainWindow):
         self._rtt_on = False
         self._undo_profile: dict | None = None
         self._page = 0
+        self._pending_offer = None
+        self._update_checked = False
+        self._update_checker = update_checker
+        self._update_applier = update_applier
         self.session = session or QtSession(self._post)
         self.session.on_changed = self._on_session
         self._build()
@@ -141,6 +148,7 @@ class MainWindow(QMainWindow):
                 and not skip_auto
             ):
                 QTimer.singleShot(400, self._autoconnect)
+            QTimer.singleShot(2500, self._startup_update_check)
 
     def _post(self, fn) -> None:
         QTimer.singleShot(0, fn)
@@ -649,36 +657,130 @@ class MainWindow(QMainWindow):
         elif autostart_is_registered():
             apply_autostart(False)
 
+    def _install_dir(self) -> Path:
+        if getattr(sys, "frozen", False):
+            return Path(sys.executable).resolve().parent
+        root = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+        return root / "Programs" / "Cascade"
+
+    def _startup_update_check(self) -> None:
+        if self._update_checked:
+            return
+        self._run_update_check(auto_apply=True, manual=False)
+
     def _check_updates(self) -> None:
+        self._run_update_check(auto_apply=False, manual=True)
+
+    def _run_update_check(self, *, auto_apply: bool, manual: bool) -> None:
         def work() -> None:
-            status = update_mod.check_for_update_status(
-                version.APP_VERSION,
-                allow_test=allows_test_update(active_profile(self.settings)),
-            )
-            self._post(lambda: self._update_result(status))
+            try:
+                if self._update_checker is not None:
+                    status = self._update_checker()
+                else:
+                    status = update_mod.check_for_update_status(
+                        version.APP_VERSION,
+                        allow_test=allows_test_update(active_profile(self.settings)),
+                    )
+            except Exception as exc:
+                gui_logger().error(
+                    "update check failed: %s",
+                    redact_text(f"{type(exc).__name__}: {exc}"),
+                )
+                status = UpdateCheckStatus(None, failed=True)
+            self._post(lambda: self._finish_update_check(status, auto_apply=auto_apply, manual=manual))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _update_result(self, status) -> None:
-        if status.failed:
-            self.error_row.show_error(
-                t("update_check_failed", get_language()),
-                t("update_check_failed", get_language()),
-            )
-            return
-        if status.offer is None:
+    def _finish_update_check(self, status, *, auto_apply: bool, manual: bool) -> None:
+        offer = getattr(status, "offer", None)
+        failed = bool(getattr(status, "failed", False))
+        if offer is None:
+            if not manual:
+                self._update_checked = True
+                return
+            if failed:
+                self.error_row.show_error(
+                    t("update_check_failed", get_language()),
+                    t("update_check_failed", get_language()),
+                )
+                return
             self.error_row.show_error(
                 t("update_none", get_language()), t("update_none", get_language())
             )
             return
-        self.banner.label.setText(t("update_body", get_language()))
-        self.banner.show()
+        if not version.is_newer(str(getattr(offer, "version", "")), version.APP_VERSION):
+            if not manual:
+                self._update_checked = True
+            return
+        self._pending_offer = offer
+        self._update_checked = True
+        if auto_apply:
+            self._begin_update_apply(offer)
+            return
+        self.banner.show_offer()
 
     def show_update_banner(self) -> None:
-        self.banner.show()
+        self.banner.show_offer()
 
     def _accept_update(self) -> None:
+        offer = self._pending_offer
+        if offer is None:
+            self.banner.hide()
+            return
+        self._begin_update_apply(offer)
+
+    def _begin_update_apply(self, offer) -> None:
+        self.banner.show_installing()
+        if self._update_applier is not None:
+            self._update_applier(offer)
+            return
+
+        def work() -> None:
+            try:
+                def on_stage(name: str, done: int, total: int) -> None:
+                    self._post(lambda n=name: self._on_update_stage(n))
+
+                update_mod.apply_update(
+                    offer,
+                    self._install_dir(),
+                    on_stage=on_stage,
+                    allow_test=allows_test_update(active_profile(self.settings)),
+                )
+            except Exception as exc:
+                gui_logger().error(
+                    "update apply failed: %s",
+                    redact_text(f"{type(exc).__name__}: {exc}"),
+                )
+                self._post(self._update_apply_failed)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_update_stage(self, name: str) -> None:
+        labels = {
+            "download": t("update_stage_download", get_language()),
+            "verify": t("update_stage_verify", get_language()),
+            "install": t("update_stage_install", get_language()),
+            "restart": t("update_stage_restart", get_language()),
+        }
+        self.banner.label.setText(labels.get(name) or t("update_installing", get_language()))
+        self.banner.show()
+        if name == "restart":
+            self._update_apply_takeover()
+
+    def _update_apply_failed(self) -> None:
         self.banner.hide()
+        self.error_row.show_error(
+            t("update_check_failed", get_language()),
+            t("update_check_failed", get_language()),
+        )
+
+    def _update_apply_takeover(self) -> None:
+        self._quitting = True
+        if self.session.connected() or self.session.connecting():
+            self.session.disconnect()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _save_report(self) -> None:
         path, _ok = QFileDialog.getSaveFileName(self, t("save_report", get_language()), "", "*.zip")

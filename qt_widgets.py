@@ -151,14 +151,26 @@ class UpdateBanner(QFrame):
         layout = QHBoxLayout(self)
         self.label = QLabel(t("update_body", get_language()))
         self.label.setWordWrap(True)
-        yes = QPushButton(t("update_now", get_language()))
-        later = QPushButton(t("update_later", get_language()))
-        yes.clicked.connect(self.accepted.emit)
-        later.clicked.connect(self._later)
+        self.yes = QPushButton(t("update_now", get_language()))
+        self.later = QPushButton(t("update_later", get_language()))
+        self.yes.clicked.connect(self.accepted.emit)
+        self.later.clicked.connect(self._later)
         layout.addWidget(self.label, 1)
-        layout.addWidget(yes)
-        layout.addWidget(later)
+        layout.addWidget(self.yes)
+        layout.addWidget(self.later)
         self.hide()
+
+    def show_offer(self) -> None:
+        self.label.setText(t("update_body", get_language()))
+        self.yes.show()
+        self.later.show()
+        self.show()
+
+    def show_installing(self) -> None:
+        self.label.setText(t("update_installing", get_language()))
+        self.yes.hide()
+        self.later.hide()
+        self.show()
 
     def _later(self) -> None:
         self.hide()
