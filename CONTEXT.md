@@ -8,11 +8,11 @@ Do **not** start the Cascade tunnel on this PC during tests or installs unless t
 
 ## Where work stopped (2026-12-07)
 
-Admin-only `test` suffix updates are in source and in `dist\Cascade-laptop\Cascade.exe` (packed `APP_VERSION` **0.0.3beta**, not a test build). No GitHub release was created: tray/close work was not live-clicked, and a test tag must not become GitHub latest for field clients. Do not start the tunnel on this PC. `dist\Cascade` was left running.
+GitHub **Latest** is `v0.0.3beta` (not prerelease). `v0.0.3betatest` is a prerelease and is not Latest. Field clients that follow `/releases/latest` stay on 0.0.3beta. This PC's installed `cascade.version` is **0.0.3betatest**. Laptop (SSH `user@192.168.1.97`, key `%USERPROFILE%\.ssh\cascade_laptop_ed25519`, hostname WIN-IMG4UO0S11T) installed **0.0.3beta**. Do not start the tunnel on this PC. Amnezia must stay. Work path to the laptop is that SSH; RustDesk is only on this PC and is not the work path.
 
-Laptop (SSH `user@192.168.1.97`, key file `%USERPROFILE%\.ssh\cascade_laptop_ed25519`, hostname WIN-IMG4UO0S11T) has per-user **0.0.2fix7**. One profile, autoconnect on. With the tunnel up, adapter `cascade` carried the default route. HTTPS: example.com 200, google.com 200, ya.ru 302. Then the laptop helper was stopped: tun gone, Wi-Fi is default again. GUI processes were still running and may still show connected. No crash, hang, or UAC loop on that run. Server probe before/during was reachable. Settings widgets (add-exe button, the two bypass explanations) were not readable via UI Automation.
+0.0.2fix8 in-app Accept did not install (parent stayed alive; helper timed out). The laptop busy-file install error was leftover `Cascade.exe --engine-helper` holding `%LOCALAPPDATA%\Programs\Cascade`. Source now has helper `op=quit`, GUI `_shutdown_helper_and_tunnel` / `--stop-helper`, and setup `stop_installed_helper` before rmtree. That fix is on the laptop payload (TCP `quit` exited the helper; install files unlocked). Killing the GUI without `quit` still left a helper until `--stop-helper` / TCP quit.
 
-Do **not** start the tunnel on this PC. The running `dist\Cascade\Cascade.exe` here was left on purpose; the user updates this PC later. Amnezia must stay.
+A 10-step laptop load study was **stopped**. Do not treat those rows as results: every sample had `running=False`. `load*` temp peers are not on the live xray list. Keep mylaptop. Do not start another load run unless asked.
 
 Old stop point (crash on connect, admin every launch, Not responding) was this PC on older builds. Do not treat that as the laptop result. The 0.0.2fix4 update button failed because the frozen exe imported nacl and missed `_cffi_backend`. From **0.0.2fix6** the check does not import nacl until a signature verify, and cffi is packed. fix7 includes that.
 
@@ -24,7 +24,7 @@ A version string that ends in the suffix `test` (example `0.0.3betatest`) is a t
 
 Old clients in the field still use GitHub `/releases/latest`, which ignores prereleases. A test release must be published as a GitHub prerelease (not as latest) so those clients never select it. Do not rely on replacing the asset after publish.
 
-On the user's main PC the installed client stays 0.0.2fix7 and does not update itself to 0.0.2fix8. fix8 was built and copied onto the laptop by hand (`%LOCALAPPDATA%\Programs\Cascade`). The in-app updater did not move this PC from fix7 to fix8. The cause was not investigated.
+On this PC the installed client is **0.0.3betatest** (admin test channel). Laptop is **0.0.3beta**. 0.0.2fix8 Accept did not apply on the old client.
 
 ## Decisions already made
 
@@ -33,7 +33,7 @@ On the user's main PC the installed client stays 0.0.2fix7 and does not update i
 - Installer download: https://github.com/aakraykov-maker/cascade-client/releases/latest/download/CascadeSetup.exe
 - All versions: https://github.com/aakraykov-maker/cascade-client/releases
 - README on the repo home has both links. Public text stays short English and does not say VPN, proxy, VLESS, sing-box, tunnel, or bypass.
-- Current published version: **0.0.2fix7** (tag `v0.0.2fix7`). Small updates bump only the number after `fix`. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`; later `fixN` tags are what GitHub latest serves.
+- Current published Latest: **0.0.3beta** (tag `v0.0.3beta`). `v0.0.3betatest` is a GitHub prerelease. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
 - Latest release assets: `Cascade-payload.zip`, `Cascade-payload.zip.sig`, and `CascadeSetup.exe`. Older tags through `v0.0.2fix4` had their assets removed after a payload was published with a user profile. Published payloads must stay clean: no settings, no pasted link, no private key. Payloads are Ed25519-signed. Installer and updater verify the signature before unpack and reject zip-slip. Download hosts are pinned to GitHub. No GitHub token on the normal path.
 - Private signing key file: `%LOCALAPPDATA%\CascadeClient\update-signing.key` (also a release-keys copy). Not in git. Drive upload was asked and not confirmed.
 - Install dir default: `%LOCALAPPDATA%\Programs\Cascade`. The installer can pick another folder, writes an HKCU uninstall key so the app shows in Windows Apps, then closes. Checkbox «Открыть клиент, когда установка будет завершена» defaults on and starts the client only if it stays checked. The installer always downloads the newest signed payload from GitHub; the user only runs `CascadeSetup.exe`. Settings, kept across upgrades: `%LOCALAPPDATA%\CascadeClient`. Desktop shortcut: `DarkM cascade-client.lnk`. Start Menu shortcut exists.
