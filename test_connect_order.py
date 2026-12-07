@@ -43,8 +43,8 @@ def _sample() -> VlessProfile:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.3betatest.7", "APP_VERSION")
-    expect(version_text() == "ver. 0.0.3betatest.7", "version_text")
+    expect(APP_VERSION == "0.0.3betatest.8", "APP_VERSION")
+    expect(version_text() == "ver. 0.0.3betatest.8", "version_text")
     expect(is_newer("0.0.2fix", "0.0.2"), "0.0.2fix newer than 0.0.2")
     expect(t("update_body", "ru") == "Вам доступно обновление клиента. Хотите обновиться сейчас?", "ru update")
     expect(not may_steal_default_route(path_ready=False), "no steal before path")
@@ -174,7 +174,8 @@ def main() -> int:
     expect("_go_to_tray" not in unmap_src, "minimize does not tray")
     expect("SetWindowLongPtrW" not in app_src, "no Tk HWND subclass")
     expect('t("tray_open"' in app_src, "tray open item")
-    expect("add_separator" in app_src, "tray menu separators")
+    expect("def _tray_menu_spec" in app_src, "tray menu spec")
+    expect("place_tray_menu" in app_src, "tray menu above taskbar")
     expect(t("tray_open", "ru") == "Открыть", "ru tray open")
     show_src = app_src[app_src.find("def _show_from_tray") : app_src.find("def _tray_toggle_connection")]
     expect("_remove_tray" not in show_src, "restore keeps tray icon")

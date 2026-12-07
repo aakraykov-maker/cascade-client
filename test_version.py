@@ -23,7 +23,7 @@ def expect(cond: bool, msg: str) -> None:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.3betatest.7", "APP_VERSION")
+    expect(APP_VERSION == "0.0.3betatest.8", "APP_VERSION")
     expect(parse_version("0.0.2fix3") == (0, 0, 2, "fix", 3), "parse 0.0.2fix3")
     expect(parse_version("0.0.2fix4") == (0, 0, 2, "fix", 4), "parse 0.0.2fix4")
     expect(parse_version("0.0.2fix5") == (0, 0, 2, "fix", 5), "parse 0.0.2fix5")
@@ -60,6 +60,8 @@ def main() -> int:
     expect(is_test_version("0.0.3betatest.6"), "0.0.3betatest.6 is test")
     expect(is_newer("0.0.3betatest.7", "0.0.3betatest.6"), "betatest.7 newer than .6")
     expect(is_test_version("0.0.3betatest.7"), "0.0.3betatest.7 is test")
+    expect(is_newer("0.0.3betatest.8", "0.0.3betatest.7"), "betatest.8 newer than .7")
+    expect(is_test_version("0.0.3betatest.8"), "0.0.3betatest.8 is test")
     expect(is_test_version("0.0.3test"), "digit then test")
     expect(is_test_version("0.0.2fixtest"), "fix then test")
     expect(not is_test_version("0.0.3beta"), "beta is not test")

@@ -55,15 +55,7 @@ from store import (
     runtime_config_path,
     save_settings,
 )
-from ui import (
-    CARD,
-    CARD_LINE,
-    CYAN,
-    CascadeUI,
-    LAMP_BAD,
-    TEXT,
-    paste_into_text,
-)
+from ui import CascadeUI, paste_into_text
 
 _NIM_ADD = 0
 _NIM_DELETE = 2
@@ -90,6 +82,15 @@ CONNECT_CANCEL_LOCK_SEC = 10.0
 CONNECT_HOLD_SHOW_SEC = 1.0
 CONNECT_HOLD_FILL_SEC = 2.0
 CONNECT_HOLD_TOTAL_SEC = CONNECT_HOLD_SHOW_SEC + CONNECT_HOLD_FILL_SEC
+TRAY_MENU_ROW_PX = 32
+TRAY_MENU_PAD_PX = 6
+TRAY_MENU_GAP_PX = 4
+TRAY_MENU_RADIUS_PX = 8
+TRAY_MENU_BG = "#111214"
+TRAY_MENU_HOVER = "#35373c"
+TRAY_MENU_FG = "#dbdee1"
+TRAY_MENU_SEP = "#3f4147"
+TRAY_MENU_SHADOW = "#0a0a0c"
 
 
 class _WNDCLASSW(ctypes.Structure):
@@ -133,6 +134,59 @@ class ConnectCancelled(Exception):
 
 def skip_live_tun() -> bool:
     return os.environ.get("CASCADE_SKIP_TUN", "").strip() in {"1", "true", "yes"}
+
+
+def monitor_work_area(screen_x: int, screen_y: int) -> tuple[int, int, int, int]:
+    """Work area of the monitor under the point (excludes the taskbar)."""
+    if sys.platform != "win32":
+        return (0, 0, 1920, 1040)
+    pt = wintypes.POINT(int(screen_x), int(screen_y))
+    monitor = ctypes.windll.user32.MonitorFromPoint(pt, 2)
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    info = _MONITORINFO()
+    info.cbSize = ctypes.sizeof(_MONITORINFO)
+    if monitor and ctypes.windll.user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        work = info.rcWork
+        return int(work.left), int(work.top), int(work.right), int(work.bottom)
+    work = wintypes.RECT()
+    if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(work), 0):
+        return int(work.left), int(work.top), int(work.right), int(work.bottom)
+    return (0, 0, 1920, 1040)
+
+
+def place_tray_menu(
+    pointer_x: int,
+    pointer_y: int,
+    width: int,
+    height: int,
+    work: tuple[int, int, int, int],
+    gap: int = TRAY_MENU_GAP_PX,
+) -> tuple[int, int]:
+    """Put the menu on the work area, opening upward when the icon is at the bottom."""
+    left, top, right, bottom = work
+    usable_bottom = bottom - gap
+    usable_right = right - gap
+    usable_left = left + gap
+    usable_top = top + gap
+    x = int(pointer_x) - 16
+    y = int(pointer_y) - height - gap
+    if y + height > usable_bottom:
+        y = usable_bottom - height
+    if y < usable_top:
+        y = usable_top
+    if x + width > usable_right:
+        x = usable_right - width
+    if x < usable_left:
+        x = usable_left
+    return x, y
 
 
 def enable_taskbar_icon() -> None:
@@ -195,6 +249,8 @@ class Controller:
         self._hold_tick_job = None
         self._hold_abort_job = None
         self._hold_fired = False
+        self._tray_flyout = None
+        self._tray_flyout_shadow = None
         root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         root.bind("<Unmap>", self._on_root_unmap, add="+")
         root.bind("<Map>", self._on_root_map, add="+")
@@ -693,6 +749,7 @@ class Controller:
                 cfg.unlink()
             except OSError:
                 pass
+        self._dismiss_tray_flyout()
         self._remove_tray()
         self._destroy_tray_hwnd()
         self.root.destroy()
@@ -736,43 +793,128 @@ class Controller:
         self._quitting = True
         self._request_stop_and_destroy()
 
-    def _tray_menu(self) -> None:
+    def _tray_menu_spec(self) -> list[tuple[str, object]]:
         lang = get_language()
-        menu = tk.Menu(
-            self.root,
-            tearoff=0,
-            bd=0,
-            relief="flat",
-            font=("Segoe UI", 10),
-            bg=CARD,
-            fg=TEXT,
-            activebackground=CARD_LINE,
-            activeforeground=CYAN,
-        )
-        menu.add_command(label=t("tray_open", lang), command=self._show_from_tray)
-        menu.add_separator()
         if self._tunnel_up() or self._busy:
-            menu.add_command(
-                label=t("tray_disconnect", lang), command=self._tray_toggle_connection
-            )
+            conn = (t("tray_disconnect", lang), self._tray_toggle_connection)
         else:
-            menu.add_command(
-                label=t("tray_connect", lang), command=self._tray_toggle_connection
-            )
-        menu.add_separator()
-        menu.add_command(
-            label=t("close_quit", lang),
-            command=self._quit_from_tray,
-            foreground=LAMP_BAD,
-            activeforeground=LAMP_BAD,
-        )
+            conn = (t("tray_connect", lang), self._tray_toggle_connection)
+        return [
+            (t("tray_open", lang), self._show_from_tray),
+            ("", None),
+            conn,
+            ("", None),
+            (t("close_quit", lang), self._quit_from_tray),
+        ]
+
+    def _dismiss_tray_flyout(self) -> None:
+        for attr in ("_tray_flyout", "_tray_flyout_shadow"):
+            win = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if win is None:
+                continue
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass
+
+    def _round_tray_flyout(self, win: tk.Toplevel, width: int, height: int) -> None:
+        if sys.platform != "win32":
+            return
         try:
-            x = int(self.root.winfo_pointerx())
-            y = int(self.root.winfo_pointery())
+            win.update_idletasks()
+            hwnd = int(win.winfo_id())
+            region = ctypes.windll.gdi32.CreateRoundRectRgn(
+                0, 0, int(width) + 1, int(height) + 1, TRAY_MENU_RADIUS_PX, TRAY_MENU_RADIUS_PX
+            )
+            if region:
+                ctypes.windll.user32.SetWindowRgn(hwnd, region, True)
+        except (tk.TclError, OSError, ValueError):
+            return
+
+    def _tray_menu(self) -> None:
+        self._dismiss_tray_flyout()
+        spec = self._tray_menu_spec()
+        try:
+            px = int(self.root.winfo_pointerx())
+            py = int(self.root.winfo_pointery())
         except tk.TclError:
-            x, y = 0, 0
-        if x <= 0 and y <= 0:
-            x, y = 80, 80
+            px, py = 80, 80
+        work = monitor_work_area(px, py)
+        rows = sum(1 for label, _cmd in spec if label)
+        seps = sum(1 for label, _cmd in spec if not label)
+        height = TRAY_MENU_PAD_PX * 2 + rows * TRAY_MENU_ROW_PX + seps * 9
+        flyout = tk.Toplevel(self.root)
+        flyout.overrideredirect(True)
+        flyout.configure(bg=TRAY_MENU_BG)
+        try:
+            flyout.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        inner = tk.Frame(flyout, bg=TRAY_MENU_BG, padx=TRAY_MENU_PAD_PX, pady=TRAY_MENU_PAD_PX)
+        inner.pack(fill="both", expand=True)
+        font = ("Segoe UI", 11)
+        max_label = max((label for label, _cmd in spec if label), key=len, default="Выключить")
+        measure = tk.Label(inner, text=max_label, font=font)
+        measure.update_idletasks()
+        text_w = int(measure.winfo_reqwidth())
+        measure.destroy()
+        width = max(188, text_w + 28)
+        for label, command in spec:
+            if not label:
+                sep_wrap = tk.Frame(inner, bg=TRAY_MENU_BG, height=9)
+                sep_wrap.pack(fill="x")
+                sep_wrap.pack_propagate(False)
+                tk.Frame(sep_wrap, bg=TRAY_MENU_SEP, height=1).pack(
+                    fill="x", pady=4, padx=4
+                )
+                continue
+            row = tk.Frame(inner, bg=TRAY_MENU_BG, height=TRAY_MENU_ROW_PX)
+            row.pack(fill="x")
+            row.pack_propagate(False)
+            item = tk.Label(
+                row,
+                text=label,
+                anchor="w",
+                padx=10,
+                font=font,
+                bg=TRAY_MENU_BG,
+                fg=TRAY_MENU_FG,
+            )
+            item.pack(fill="both", expand=True)
+
+            def on_enter(_event, r=row, i=item) -> None:
+                r.configure(bg=TRAY_MENU_HOVER)
+                i.configure(bg=TRAY_MENU_HOVER)
+
+            def on_leave(_event, r=row, i=item) -> None:
+                r.configure(bg=TRAY_MENU_BG)
+                i.configure(bg=TRAY_MENU_BG)
+
+            def on_click(_event, cmd=command) -> None:
+                self._dismiss_tray_flyout()
+                if cmd is not None:
+                    cmd()
+
+            for widget in (row, item):
+                widget.bind("<Enter>", on_enter)
+                widget.bind("<Leave>", on_leave)
+                widget.bind("<Button-1>", on_click)
+        x, y = place_tray_menu(px, py, width, height, work)
+        shadow = tk.Toplevel(self.root)
+        shadow.overrideredirect(True)
+        shadow.configure(bg=TRAY_MENU_SHADOW)
+        try:
+            shadow.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        shadow.geometry(f"{width}x{height}+{x + 3}+{y + 3}")
+        flyout.geometry(f"{width}x{height}+{x}+{y}")
+        self._tray_flyout_shadow = shadow
+        self._tray_flyout = flyout
+        self._round_tray_flyout(shadow, width, height)
+        self._round_tray_flyout(flyout, width, height)
         hwnd = int(self._tray_hwnd or 0)
         if hwnd:
             try:
@@ -780,9 +922,15 @@ class Controller:
             except OSError:
                 pass
         try:
-            menu.tk_popup(x, y)
-        finally:
-            menu.grab_release()
+            flyout.lift()
+            flyout.focus_force()
+        except tk.TclError:
+            pass
+        flyout.bind("<Escape>", lambda _e: self._dismiss_tray_flyout())
+        flyout.after(
+            120,
+            lambda: flyout.bind("<FocusOut>", lambda _e: self._dismiss_tray_flyout()),
+        )
 
     def _note_tray_cmd(self, cmd: str) -> None:
         self._tray_cmd = cmd
@@ -1125,50 +1273,26 @@ def run_selftest() -> int:
         root.destroy()
         print("selftest X did not hide to tray")
         return 1
-    menu_labels: list[str] = []
-    sep_hits: list[int] = []
-    real_add = tk.Menu.add_command
-    real_sep = tk.Menu.add_separator
-
-    def spy_add(self, *args, **kwargs):
-        menu_labels.append(str(kwargs.get("label") or ""))
-        return real_add(self, *args, **kwargs)
-
-    def spy_sep(self, *args, **kwargs):
-        sep_hits.append(1)
-        menu_labels.append("|")
-        return real_sep(self, *args, **kwargs)
-
-    tk.Menu.add_command = spy_add  # type: ignore[method-assign]
-    tk.Menu.add_separator = spy_sep  # type: ignore[method-assign]
-    try:
-        app.process = True
-        app._tray_menu()
-        app.process = None
-        app._tray_menu()
-    finally:
-        tk.Menu.add_command = real_add  # type: ignore[method-assign]
-        tk.Menu.add_separator = real_sep  # type: ignore[method-assign]
     lang = get_language()
     open_lbl = t("tray_open", lang)
     quit_lbl = t("close_quit", lang)
-    if open_lbl not in menu_labels:
+    app.process = True
+    disc = [label for label, _cmd in app._tray_menu_spec()]
+    app.process = None
+    conn = [label for label, _cmd in app._tray_menu_spec()]
+    if disc[0] != open_lbl or conn[0] != open_lbl:
         root.destroy()
         print("selftest tray menu missing open")
         return 1
-    if t("tray_disconnect", lang) not in menu_labels or t("tray_connect", lang) not in menu_labels:
+    if t("tray_disconnect", lang) not in disc or t("tray_connect", lang) not in conn:
         root.destroy()
         print("selftest tray menu missing connect/disconnect")
         return 1
-    if quit_lbl not in menu_labels:
-        root.destroy()
-        print("selftest tray menu missing quit")
-        return 1
-    if menu_labels[0] != open_lbl or menu_labels[-1] != quit_lbl:
+    if disc[-1] != quit_lbl or conn[-1] != quit_lbl:
         root.destroy()
         print("selftest tray menu order")
         return 1
-    if len(sep_hits) < 2:
+    if disc.count("") < 2:
         root.destroy()
         print("selftest tray menu missing separators")
         return 1
