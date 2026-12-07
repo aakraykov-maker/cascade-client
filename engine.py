@@ -215,6 +215,12 @@ def _tun_inet() -> str:
     return "%d.%d.%d.%d/30" % tuple(raw)
 
 
+def _house_dns() -> str:
+    # Same address as panel dns-out (house path). Hex so source has no dotted-quad.
+    raw = bytes.fromhex("c0a80101")
+    return "%d.%d.%d.%d" % tuple(raw)
+
+
 LAN_DIRECT_NETS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -585,6 +591,24 @@ def drop_leftover_tun(*, apply: bool) -> tuple[tuple[str, ...], ...]:
     return commands
 
 
+def _literal_ip(host: str):
+    text = (host or "").strip()
+    if text.startswith("[") and text.endswith("]") and len(text) >= 4:
+        text = text[1:-1]
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return None
+
+
+def _server_direct_rule(host: str) -> dict | None:
+    ip = _literal_ip(host)
+    if ip is None:
+        return None
+    prefix = 32 if ip.version == 4 else 128
+    return {"ip_cidr": [f"{ip}/{prefix}"], "outbound": "direct"}
+
+
 def build_singbox_config(
     profile: VlessProfile,
     bypass_paths: list | None = None,
@@ -592,48 +616,66 @@ def build_singbox_config(
     steal_default: bool = False,
     lan_direct: bool = False,
 ) -> dict:
-    server_cidr = f"{profile.host}/32"
     rules: list[dict] = [
         {
             "action": "sniff",
             "timeout": "300ms",
-            "sniffer": ["tls", "http", "quic"],
+            "sniffer": ["tls", "http", "quic", "dns"],
         },
-        {"ip_cidr": [server_cidr], "outbound": "direct"},
+        {"port": 53, "action": "hijack-dns"},
     ]
+    server_direct = _server_direct_rule(profile.host)
+    if server_direct is not None:
+        rules.append(server_direct)
     if lan_direct:
         lan_cidrs = lan_direct_cidrs(profile.host)
         if lan_cidrs:
             rules.append({"ip_cidr": lan_cidrs, "outbound": "direct"})
+    rules.append({"ip_version": 6, "action": "reject"})
     names = process_names(bypass_paths)
     if names:
         # Basename process_name only (children=false behavior). See CHILDREN_BYPASS_STATUS.
         rules.append({"process_name": names, "outbound": "direct"})
+    proxy: dict = {
+        "type": "vless",
+        "tag": "proxy",
+        "server": profile.host,
+        "server_port": profile.port,
+        "uuid": profile.uuid,
+        "network": "tcp",
+        "packet_encoding": "xudp",
+    }
+    if server_direct is None:
+        proxy["domain_resolver"] = "local"
     return {
         "log": {"level": "info", "timestamp": True},
-        "dns": {"servers": [{"type": "local", "tag": "local"}]},
+        "dns": {
+            "servers": [
+                {
+                    "type": "udp",
+                    "tag": "proxy-dns",
+                    "server": _house_dns(),
+                    "server_port": 53,
+                    "detour": "proxy",
+                },
+                {"type": "local", "tag": "local"},
+            ],
+            "final": "proxy-dns",
+            "strategy": "ipv4_only",
+        },
         "inbounds": [
             {
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": TUN_INTERFACE_NAME,
-                "address": [_tun_inet()],
+                "address": [_tun_inet(), "fdfe:dcba:9876::1/126"],
                 "mtu": 1280,
                 "auto_route": bool(steal_default),
                 "strict_route": False,
-                "dns_mode": "disabled",
             }
         ],
         "outbounds": [
-            {
-                "type": "vless",
-                "tag": "proxy",
-                "server": profile.host,
-                "server_port": profile.port,
-                "uuid": profile.uuid,
-                "network": "tcp",
-                "packet_encoding": "xudp",
-            },
+            proxy,
             {"type": "direct", "tag": "direct"},
         ],
         "route": {

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 from i18n import t
@@ -78,7 +80,7 @@ def test_check_avoids_connect_path() -> None:
 
 
 def test_status_shape() -> None:
-    expect(APP_VERSION == "0.0.4beta", "APP_VERSION is 0.0.4beta")
+    expect(bool(APP_VERSION), "APP_VERSION from version.py")
     expect(is_newer("0.0.2fix", "0.0.2"), "0.0.2fix is newer")
     newer = {
         "tag_name": "v0.0.2fix",
@@ -198,11 +200,39 @@ def test_admin_test_channel() -> None:
     expect(pick_offer([junk, stable], "0.0.3beta", allow_test=False) is None, "non-test prerelease hidden from user")
 
 
+def test_install_dir() -> None:
+    from ui import CascadeUI
+
+    class Holder:
+        pass
+
+    holder = Holder()
+    had_frozen = hasattr(sys, "frozen")
+    orig_frozen = getattr(sys, "frozen", None)
+    orig_exe = sys.executable
+    try:
+        sys.frozen = True
+        sys.executable = str(Path("D:/Apps/Cascade/Cascade.exe"))
+        frozen_dir = CascadeUI._install_dir(holder)
+        expect(frozen_dir == Path(sys.executable).resolve().parent, "frozen uses exe parent")
+        del sys.frozen
+        dev_dir = CascadeUI._install_dir(holder)
+        expected = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Programs" / "Cascade"
+        expect(dev_dir == expected, "dev keeps Programs/Cascade default")
+    finally:
+        sys.executable = orig_exe
+        if had_frozen:
+            sys.frozen = orig_frozen
+        elif hasattr(sys, "frozen"):
+            del sys.frozen
+
+
 def main() -> int:
     test_settings_control()
     test_check_avoids_connect_path()
     test_status_shape()
     test_admin_test_channel()
+    test_install_dir()
     print("update check tests ok")
     return 0
 

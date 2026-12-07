@@ -404,6 +404,8 @@ class CascadeUI:
         self.rebuild()
 
     def _install_dir(self) -> Path:
+        if getattr(sys, "frozen", False):
+            return Path(sys.executable).resolve().parent
         root = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
         return root / "Programs" / "Cascade"
 

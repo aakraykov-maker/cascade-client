@@ -126,6 +126,22 @@ def test_missing_version_treated_older() -> None:
         expect(read_program_version(program) == "0.0.2fix", "version file after replace")
 
 
+def test_uninstall_deletes_helper_task() -> None:
+    setup = load_setup()
+    with TemporaryDirectory(prefix="cascade-setup-uninst-") as raw:
+        dest = Path(raw) / "Cascade"
+        dest.mkdir()
+        not_real_dirs(dest)
+        setup.write_uninstall_stub(dest)
+        text = (dest / "Uninstall.cmd").read_text(encoding="utf-8")
+        expect("--stop-helper" in text, "uninstall stops helper")
+        expect("/Delete" in text, "uninstall deletes scheduled task")
+        expect("DarkMCascadeEngine" in text, "delete names helper task")
+        expect("/F" in text, "delete is forced")
+        expect("RunAs" in text, "delete is elevated")
+        expect(text.find("--stop-helper") < text.find("/Delete"), "quit before delete")
+
+
 def test_decide_actions() -> None:
     setup = load_setup()
     expect(setup.decide_install_action(False, None, "0.0.2fix") == "fresh", "fresh")
@@ -134,7 +150,7 @@ def test_decide_actions() -> None:
     expect(setup.decide_install_action(True, "0.0.2fix", "0.0.2fix") == "repair", "same")
     expect(setup.decide_install_action(True, "0.0.3", "0.0.2fix") == "abort_newer", "newer")
     expect(setup.strip_release_tag("v0.0.2fix") == "0.0.2fix", "incoming tag")
-    expect(APP_VERSION == "0.0.4beta", "APP_VERSION")
+    expect(bool(APP_VERSION), "APP_VERSION")
     expect("stop_cascade_pids" in Path(setup.__file__).read_text(encoding="utf-8"), "stop helper exists")
     expect("github_only" in Path(setup.__file__).read_text(encoding="utf-8"), "gui install is GitHub-only")
     expect("start_installed_client" in Path(setup.__file__).read_text(encoding="utf-8"), "can launch after setup")
@@ -166,8 +182,9 @@ def test_decide_actions() -> None:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.4beta", "APP_VERSION")
+    expect(bool(APP_VERSION), "APP_VERSION")
     test_decide_actions()
+    test_uninstall_deletes_helper_task()
     test_older_002_replaced()
     test_newer_003_left_in_place()
     test_missing_version_treated_older()

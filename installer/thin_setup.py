@@ -470,6 +470,12 @@ def write_uninstall_stub(dest: Path) -> None:
         f'rmdir /s /q "{start_dir}" >nul 2>&1',
         f'"{dest}\\{EXE_NAME}" --stop-helper >nul 2>&1',
         f'schtasks /End /TN {HELPER_TASK} >nul 2>&1',
+        (
+            "powershell -NoProfile -WindowStyle Hidden -Command "
+            "\"Start-Process -FilePath schtasks -ArgumentList "
+            f"'/Delete','/TN','{HELPER_TASK}','/F' "
+            "-Verb RunAs -Wait -WindowStyle Hidden\""
+        ),
         "cd /d %TEMP%",
         f'rmdir /s /q "{dest}" >nul 2>&1',
     ]
