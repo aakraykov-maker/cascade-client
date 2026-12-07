@@ -198,6 +198,7 @@ class Controller:
         root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         root.bind("<Unmap>", self._on_root_unmap, add="+")
         root.bind("<Map>", self._on_root_map, add="+")
+        self._ensure_always_tray()
         root.after(500, self._tick_probe)
         skip_autoconnect = "--after-update" in sys.argv
         if (
@@ -696,22 +697,24 @@ class Controller:
         self._destroy_tray_hwnd()
         self.root.destroy()
 
+    def _ensure_always_tray(self) -> None:
+        if self._quitting:
+            return
+        self._add_tray()
+        self._arm_tray_poll()
+
     def _go_to_tray(self) -> None:
         if self._in_tray:
             return
-        if not self._add_tray():
-            return
+        self._ensure_always_tray()
         self._in_tray = True
         try:
             self.root.withdraw()
         except tk.TclError:
             self._in_tray = False
-            self._remove_tray()
-            return
-        self._arm_tray_poll()
 
     def _show_from_tray(self) -> None:
-        if not self._in_tray:
+        if self._quitting:
             return
         self._in_tray = False
         self._taskbar_min = False
@@ -723,8 +726,6 @@ class Controller:
             self.root.focus_force()
         except tk.TclError:
             self._in_tray = True
-            return
-        self._remove_tray()
 
     def _tray_toggle_connection(self) -> None:
         self.toggle_connection()
@@ -806,7 +807,7 @@ class Controller:
     def _poll_tray_cmd(self) -> None:
         try:
             self._dispatch_tray_cmd()
-            if self._in_tray and not self._quitting:
+            if self._tray_added and not self._quitting:
                 self.root.after(50, self._poll_tray_cmd)
             else:
                 self._tray_poll_armed = False
@@ -1033,6 +1034,10 @@ def run_selftest() -> int:
         root.destroy()
         print("selftest custom minimize button still present")
         return 1
+    if not app._tray_added or not app._tray_hwnd:
+        root.destroy()
+        print("selftest tray icon missing while window is open")
+        return 1
     app.hide_to_tray()
     root.update_idletasks()
     root.update()
@@ -1048,6 +1053,10 @@ def run_selftest() -> int:
         root.destroy()
         print("selftest tray restore from callback failed")
         return 1
+    if not app._tray_added or not app._tray_hwnd:
+        root.destroy()
+        print("selftest tray icon dropped after restore")
+        return 1
     app.hide_to_tray()
     root.update_idletasks()
     root.update()
@@ -1058,6 +1067,10 @@ def run_selftest() -> int:
     if app._in_tray:
         root.destroy()
         print("selftest tray restore from double-click failed")
+        return 1
+    if not app._tray_added:
+        root.destroy()
+        print("selftest tray icon dropped after double-click restore")
         return 1
     if hasattr(app.ui, "minimize_on_close_var") or hasattr(app, "on_minimize_on_close"):
         root.destroy()
@@ -1083,6 +1096,10 @@ def run_selftest() -> int:
     if app.root.state() not in {"iconic", "icon"}:
         root.destroy()
         print("selftest minimize failed")
+        return 1
+    if not app._tray_added:
+        root.destroy()
+        print("selftest tray icon missing while minimized")
         return 1
     app.root.deiconify()
     root.update_idletasks()
