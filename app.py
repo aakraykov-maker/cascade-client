@@ -55,7 +55,15 @@ from store import (
     runtime_config_path,
     save_settings,
 )
-from ui import CascadeUI, paste_into_text
+from ui import (
+    CARD,
+    CARD_LINE,
+    CYAN,
+    CascadeUI,
+    LAMP_BAD,
+    TEXT,
+    paste_into_text,
+)
 
 _NIM_ADD = 0
 _NIM_DELETE = 2
@@ -179,7 +187,7 @@ class Controller:
         self._tray_poll_armed = False
         self._connect_lock_until = 0.0
         self._quitting = False
-        root.protocol("WM_DELETE_WINDOW", self._minimize_to_taskbar)
+        root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         root.bind("<Unmap>", self._on_root_unmap, add="+")
         root.bind("<Map>", self._on_root_map, add="+")
         root.after(500, self._tick_probe)
@@ -587,14 +595,7 @@ class Controller:
             return
         if self._in_tray or self._quitting:
             return
-        if self._taskbar_min:
-            return
-        try:
-            state = self.root.state()
-        except tk.TclError:
-            return
-        if state == "iconic":
-            self._go_to_tray()
+        # System minimize stays on the taskbar. X uses WM_DELETE_WINDOW → tray.
 
     def _on_root_map(self, event) -> None:
         if event.widget is not self.root:
@@ -663,7 +664,19 @@ class Controller:
 
     def _tray_menu(self) -> None:
         lang = get_language()
-        menu = tk.Menu(self.root, tearoff=0)
+        menu = tk.Menu(
+            self.root,
+            tearoff=0,
+            bd=0,
+            relief="flat",
+            font=("Segoe UI", 10),
+            bg=CARD,
+            fg=TEXT,
+            activebackground=CARD_LINE,
+            activeforeground=CYAN,
+        )
+        menu.add_command(label=t("tray_open", lang), command=self._show_from_tray)
+        menu.add_separator()
         if self._tunnel_up() or self._busy:
             menu.add_command(
                 label=t("tray_disconnect", lang), command=self._tray_toggle_connection
@@ -672,12 +685,20 @@ class Controller:
             menu.add_command(
                 label=t("tray_connect", lang), command=self._tray_toggle_connection
             )
-        menu.add_command(label=t("close_quit", lang), command=self._quit_from_tray)
+        menu.add_separator()
+        menu.add_command(
+            label=t("close_quit", lang),
+            command=self._quit_from_tray,
+            foreground=LAMP_BAD,
+            activeforeground=LAMP_BAD,
+        )
         try:
             x = int(self.root.winfo_pointerx())
             y = int(self.root.winfo_pointery())
         except tk.TclError:
             x, y = 0, 0
+        if x <= 0 and y <= 0:
+            x, y = 80, 80
         hwnd = int(self._tray_hwnd or 0)
         if hwnd:
             try:
@@ -984,7 +1005,7 @@ def run_selftest() -> int:
     app._go_to_tray = real_go  # type: ignore[method-assign]
     if tray_hits:
         root.destroy()
-        print("selftest X hid to tray")
+        print("selftest minimize hid to tray")
         return 1
     if app.root.state() not in {"iconic", "icon"}:
         root.destroy()
@@ -996,25 +1017,40 @@ def run_selftest() -> int:
     app.root.iconify()
     root.update_idletasks()
     root.update()
-    if not app._in_tray:
-        root.destroy()
-        print("selftest system minimize did not tray")
-        return 1
-    app._show_from_tray()
-    root.update_idletasks()
-    root.update()
     if app._in_tray:
         root.destroy()
-        print("selftest restore after system minimize failed")
+        print("selftest system minimize went to tray")
+        return 1
+    if app.root.state() not in {"iconic", "icon"}:
+        root.destroy()
+        print("selftest system minimize left the taskbar")
+        return 1
+    app.root.deiconify()
+    root.update_idletasks()
+    root.update()
+    app.hide_to_tray()
+    root.update_idletasks()
+    root.update()
+    if not app._in_tray:
+        root.destroy()
+        print("selftest X did not hide to tray")
         return 1
     menu_labels: list[str] = []
+    sep_hits: list[int] = []
     real_add = tk.Menu.add_command
+    real_sep = tk.Menu.add_separator
 
     def spy_add(self, *args, **kwargs):
         menu_labels.append(str(kwargs.get("label") or ""))
         return real_add(self, *args, **kwargs)
 
+    def spy_sep(self, *args, **kwargs):
+        sep_hits.append(1)
+        menu_labels.append("|")
+        return real_sep(self, *args, **kwargs)
+
     tk.Menu.add_command = spy_add  # type: ignore[method-assign]
+    tk.Menu.add_separator = spy_sep  # type: ignore[method-assign]
     try:
         app.process = True
         app._tray_menu()
@@ -1022,14 +1058,29 @@ def run_selftest() -> int:
         app._tray_menu()
     finally:
         tk.Menu.add_command = real_add  # type: ignore[method-assign]
+        tk.Menu.add_separator = real_sep  # type: ignore[method-assign]
     lang = get_language()
+    open_lbl = t("tray_open", lang)
+    quit_lbl = t("close_quit", lang)
+    if open_lbl not in menu_labels:
+        root.destroy()
+        print("selftest tray menu missing open")
+        return 1
     if t("tray_disconnect", lang) not in menu_labels or t("tray_connect", lang) not in menu_labels:
         root.destroy()
         print("selftest tray menu missing connect/disconnect")
         return 1
-    if t("close_quit", lang) not in menu_labels:
+    if quit_lbl not in menu_labels:
         root.destroy()
         print("selftest tray menu missing quit")
+        return 1
+    if menu_labels[0] != open_lbl or menu_labels[-1] != quit_lbl:
+        root.destroy()
+        print("selftest tray menu order")
+        return 1
+    if len(sep_hits) < 2:
+        root.destroy()
+        print("selftest tray menu missing separators")
         return 1
     stop_hits: list[str] = []
     app._request_stop_and_destroy = lambda: stop_hits.append("stop")  # type: ignore[method-assign]
