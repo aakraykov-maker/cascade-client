@@ -9,6 +9,7 @@ Do not commit sing-box.exe.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import ipaddress
 import json
@@ -358,6 +359,7 @@ class _StderrDrain:
         self.keep_draining = keep_draining
         self.ready = threading.Event()
         self.errors: list[BaseException] = []
+        self.log_text = ""
         self._lock = threading.Lock()
         self._reader_started = False
 
@@ -382,6 +384,7 @@ class _StderrDrain:
                     continue
                 piece = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
                 buf += piece
+                self.log_text = (self.log_text + piece)[-8000:]
                 if not self.ready.is_set() and log_shows_engine_ready(buf):
                     self.ready.set()
                     if not self.keep_draining:
@@ -393,6 +396,7 @@ class _StderrDrain:
 
 _drain_lock = threading.Lock()
 _drains: dict[int, _StderrDrain] = {}
+last_engine_error = ""
 
 
 def _drain_for(
@@ -460,9 +464,99 @@ def wait_for_engine_ready(
     if drain.ready.is_set():
         return "ready"
     if proc is not None and proc.poll() is not None:
+        _remember_engine_error(drain)
         _drop_drain(proc)
         return "dead"
     return "starting"
+
+
+def _remember_engine_error(drain: _StderrDrain) -> None:
+    global last_engine_error
+    lines = [item.strip() for item in drain.log_text.splitlines() if item.strip()]
+    last_engine_error = (lines[-1] if lines else "")[:300]
+
+
+def engine_fail_text() -> str:
+    text = last_engine_error.strip()
+    return text or "engine exited before ready"
+
+
+def list_engine_image_pids() -> list[int]:
+    """PIDs whose image is this app's sing-box.exe. Does not start the engine."""
+    exe = engine_exe()
+    try:
+        exe = exe.resolve()
+    except OSError:
+        return []
+    if not exe.is_file() or sys.platform != "win32":
+        return []
+    kernel32 = ctypes.windll.kernel32
+    from ctypes import wintypes
+
+    th32cs_snapprocess = 0x00000002
+    query_limited = 0x1000
+    invalid = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+    if snapshot == invalid:
+        return []
+    pids: list[int] = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            return []
+        while True:
+            if entry.szExeFile.lower() == exe.name.lower():
+                handle = kernel32.OpenProcess(query_limited, False, entry.th32ProcessID)
+                if handle:
+                    try:
+                        buf = ctypes.create_unicode_buffer(32768)
+                        size = wintypes.DWORD(len(buf))
+                        ok = kernel32.QueryFullProcessImageNameW(
+                            handle, 0, buf, ctypes.byref(size)
+                        )
+                        if ok and Path(buf.value).resolve() == exe:
+                            pids.append(int(entry.th32ProcessID))
+                    finally:
+                        kernel32.CloseHandle(handle)
+            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                break
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return pids
+
+
+def stop_engine_images(*, keep_pid: int | None = None) -> None:
+    """Terminate leftover sing-box.exe for this install. Does not start a tunnel."""
+    if sys.platform != "win32":
+        return
+    kernel32 = ctypes.windll.kernel32
+    me = os.getpid()
+    for pid in list_engine_image_pids():
+        if pid in {me, keep_pid}:
+            continue
+        handle = kernel32.OpenProcess(0x0001, False, int(pid))
+        if not handle:
+            continue
+        try:
+            kernel32.TerminateProcess(handle, 1)
+        finally:
+            kernel32.CloseHandle(handle)
 
 
 def stop_engine(proc: subprocess.Popen | None) -> None:

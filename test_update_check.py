@@ -78,7 +78,7 @@ def test_check_avoids_connect_path() -> None:
 
 
 def test_status_shape() -> None:
-    expect(APP_VERSION == "0.0.3betatest.2", "APP_VERSION is 0.0.3betatest.2")
+    expect(APP_VERSION == "0.0.3betatest.3", "APP_VERSION is 0.0.3betatest.3")
     expect(is_newer("0.0.2fix", "0.0.2"), "0.0.2fix is newer")
     newer = {
         "tag_name": "v0.0.2fix",

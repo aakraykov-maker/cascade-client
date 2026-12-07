@@ -92,10 +92,19 @@ def main() -> int:
     expect(ensure.find("recover_stale_path") < ensure.find("_watch_gui"), "recover before watch")
     serve_src = _method(helper_src, "serve")
     expect("threading.Thread" in serve_src, "helper accepts ping while start runs")
+    expect("stop_engine_images" in serve_src, "helper boot kills leftover sing-box")
+    expect(
+        serve_src.find("stop_engine_images") < serve_src.find("drop_leftover_tun"),
+        "boot kills image before drop tun",
+    )
     expect("drop_leftover_tun" in serve_src, "helper boot drops leftover tun")
+    expect("engine_fail_text" in helper_src, "dead start returns engine log")
     expect("def teardown_vpn_session" in helper_src, "quit teardown API")
     expect("def recover_stale_path" in helper_src, "crash recover API")
     expect('op == "recover"' in helper_src, "recover helper op")
+    stop_src = _method(helper_src, "_stop_locked")
+    expect("stop_engine_images" in stop_src, "stop kills leftover sing-box image")
+    expect(stop_src.find("stop_engine_images") < stop_src.find("drop_leftover_tun"), "kill image before drop tun")
     start_src = _method(helper_src, "_start_locked")
     expect("_stop_locked" in start_src, "start tears down leftover first")
     expect("_probe_path" in start_src, "probe after leftover drop")

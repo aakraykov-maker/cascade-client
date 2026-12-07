@@ -14,6 +14,7 @@ from engine import (
     build_singbox_config,
     connect_sequence,
     drop_leftover_tun,
+    engine_fail_text,
     failure_cleanup_sequence,
     lan_direct_cidrs,
     log_shows_engine_ready,
@@ -42,8 +43,8 @@ def _sample() -> VlessProfile:
 
 
 def main() -> int:
-    expect(APP_VERSION == "0.0.3beta", "APP_VERSION")
-    expect(version_text() == "ver. 0.0.3beta", "version_text")
+    expect(APP_VERSION == "0.0.3betatest.3", "APP_VERSION")
+    expect(version_text() == "ver. 0.0.3betatest.3", "version_text")
     expect(is_newer("0.0.2fix", "0.0.2"), "0.0.2fix newer than 0.0.2")
     expect(t("update_body", "ru") == "Вам доступно обновление клиента. Хотите обновиться сейчас?", "ru update")
     expect(not may_steal_default_route(path_ready=False), "no steal before path")
@@ -95,6 +96,24 @@ def main() -> int:
     while drained.reads < 3 and time.time() < deadline:
         time.sleep(0.02)
     expect(drained.reads >= 3, "stderr must keep draining after ready")
+
+    class DeadProc:
+        def poll(self) -> int:
+            return 1
+
+    class FailStream:
+        def __init__(self) -> None:
+            self.sent = False
+
+        def readline(self) -> bytes:
+            if not self.sent:
+                self.sent = True
+                return b"FATAL configure tun interface: already exists\n"
+            return b""
+
+    dead = wait_for_engine_ready(FailStream(), timeout=2.0, proc=DeadProc())
+    expect(dead == "dead", "exited process is dead")
+    expect("already exists" in engine_fail_text(), "dead path keeps engine log")
     with TemporaryDirectory() as raw:
         dest = Path(raw) / "run.json"
         from engine import write_runtime_config

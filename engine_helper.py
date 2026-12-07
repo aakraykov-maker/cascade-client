@@ -15,9 +15,11 @@ from pathlib import Path
 import engine
 from engine import (
     drop_leftover_tun,
+    engine_fail_text,
     may_steal_default_route,
     start_engine_when_ready,
     stop_engine,
+    stop_engine_images,
     wait_for_engine_ready,
 )
 
@@ -343,6 +345,7 @@ class EngineSession:
     def _stop_locked(self) -> None:
         stop_engine(self.proc)
         self.proc = None
+        stop_engine_images()
         drop_leftover_tun(apply=True)
 
 
@@ -391,7 +394,7 @@ def handle_message(session: EngineSession, message: object) -> dict:
                 "state": "unreachable",
                 "error": "outbound path is not ready",
             }
-        return {"ok": False, "state": "dead", "error": "engine exited before ready"}
+        return {"ok": False, "state": "dead", "error": engine_fail_text()}
     if op == "wait":
         try:
             state = session.wait_ready()
@@ -405,7 +408,7 @@ def handle_message(session: EngineSession, message: object) -> dict:
                 "state": "starting",
                 "error": "engine did not become ready",
             }
-        return {"ok": False, "state": "dead", "error": "engine exited before ready"}
+        return {"ok": False, "state": "dead", "error": engine_fail_text()}
     if op == "stop":
         session.stop()
         return {"ok": True}
@@ -445,6 +448,7 @@ def serve() -> int:
     sock.listen(8)
     sock.settimeout(1.0)
     session.listen_sock = sock
+    stop_engine_images()
     drop_leftover_tun(apply=True)
     try:
         while True:
