@@ -16,6 +16,7 @@ from app import (  # noqa: E402
     CONNECT_HOLD_TOTAL_SEC,
     Controller,
 )
+from ui import hide_connect_spinner  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 
@@ -30,6 +31,22 @@ def main() -> int:
     expect(CONNECT_HOLD_SHOW_SEC == 1.0, "ring after 1 second")
     expect(CONNECT_HOLD_FILL_SEC == 2.0, "ring fills over 2 seconds")
     expect(CONNECT_HOLD_TOTAL_SEC == 3.0, "force-stop at 3 seconds")
+    expect(
+        hide_connect_spinner(lock_active=True, hovering=True),
+        "hover during lock hides spinner",
+    )
+    expect(
+        not hide_connect_spinner(lock_active=True, hovering=False),
+        "leave during lock shows spinner",
+    )
+    expect(
+        not hide_connect_spinner(lock_active=False, hovering=True),
+        "hover without lock keeps spinner",
+    )
+    paint_src = ROOT.joinpath("ui.py").read_text(encoding="utf-8")
+    expect("hide_connect_spinner" in paint_src, "paint uses hover helper")
+    expect("if lock_on:" in paint_src, "lock stays for the rest of lock time")
+    expect("if not hide_connect_spinner" in paint_src, "spinner skipped only on lock hover")
     app_src = ROOT.joinpath("app.py").read_text(encoding="utf-8")
     expect("--after-update" in app_src, "relaunch skips autoconnect")
     ui_src = ROOT.joinpath("ui.py").read_text(encoding="utf-8")

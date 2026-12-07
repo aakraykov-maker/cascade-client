@@ -23,6 +23,11 @@ def t(key: str) -> str:
 def version_text() -> str:
     return f"ver. {version.APP_VERSION}"
 
+
+def hide_connect_spinner(*, lock_active: bool, hovering: bool) -> bool:
+    """During the connect lock, hover shows only the lock; leave restores the spinner."""
+    return bool(lock_active) and bool(hovering)
+
 BG = "#0c1016"
 VK_V = 86
 VK_APPS = 93
@@ -1087,24 +1092,26 @@ class CascadeUI:
         for color, radius in halos:
             c.create_oval(cx - radius, cy - radius, cx + radius, cy + radius, fill=color, outline="")
         c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=ring, width=ring_width, fill=fill)
-        sweep = 280
-        start = 230
-        if state == "connecting":
-            start = (230 + self._connect_pulse * 8) % 360
-            sweep = 220
-        c.create_arc(
-            cx - 28,
-            cy - 24,
-            cx + 28,
-            cy + 32,
-            start=start,
-            extent=sweep,
-            style=tk.ARC,
-            outline=icon,
-            width=6,
-        )
-        c.create_line(cx, cy - 36, cx, cy + 2, fill=icon, width=6, capstyle=tk.ROUND)
-        if state == "connecting" and self._connect_hover and self.controller.connect_lock_active():
+        lock_on = state == "connecting" and self.controller.connect_lock_active()
+        if not hide_connect_spinner(lock_active=lock_on, hovering=self._connect_hover):
+            sweep = 280
+            start = 230
+            if state == "connecting":
+                start = (230 + self._connect_pulse * 8) % 360
+                sweep = 220
+            c.create_arc(
+                cx - 28,
+                cy - 24,
+                cx + 28,
+                cy + 32,
+                start=start,
+                extent=sweep,
+                style=tk.ARC,
+                outline=icon,
+                width=6,
+            )
+            c.create_line(cx, cy - 36, cx, cy + 2, fill=icon, width=6, capstyle=tk.ROUND)
+        if lock_on:
             self._paint_connect_lock(c, cx, cy, icon, fill)
         self.status_var.set(status)
         self.status_label.configure(fg=status_fg)
