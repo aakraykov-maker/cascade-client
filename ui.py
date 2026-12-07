@@ -13,7 +13,7 @@ from tkinter import filedialog, messagebox
 
 import version
 from i18n import t as i18n_t
-from store import APP_NAME, active_profile, get_language, is_admin_vpn_config, set_language
+from store import APP_NAME, active_profile, allows_test_update, get_language, set_language
 
 
 def t(key: str) -> str:
@@ -421,7 +421,7 @@ class CascadeUI:
                 profile = active_profile(settings) if isinstance(settings, dict) else None
                 status = update_mod.check_for_update_status(
                     version.APP_VERSION,
-                    allow_test=is_admin_vpn_config(profile),
+                    allow_test=allows_test_update(profile),
                 )
                 offer = status.offer
                 failed = bool(status.failed)

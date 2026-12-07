@@ -282,17 +282,29 @@ def active_profile(data: dict) -> dict | None:
 
 
 ADMIN_PROFILE_NAME = "admin"
+TEST_UPDATE_PROFILE_NAMES = frozenset({ADMIN_PROFILE_NAME, "mylaptop"})
 
 
-def is_admin_vpn_config(profile: dict | None) -> bool:
-    """True when this VPN config is the owner profile named admin (remark / stored name)."""
+def _exact_config_label(profile: dict | None, allowed: frozenset[str]) -> bool:
+    """True when stored name or vless remark equals one allowed label (casefold, not a substring)."""
     if not isinstance(profile, dict):
         return False
-    name = str(profile.get("name") or "").strip()
-    if name.casefold() == ADMIN_PROFILE_NAME:
+    wanted = {item.casefold() for item in allowed}
+    name = str(profile.get("name") or "").strip().casefold()
+    if name in wanted:
         return True
     body = str(profile.get("body") or "").strip()
     if not body:
         return False
-    remark = unquote(urlparse(body).fragment or "").strip()
-    return remark.casefold() == ADMIN_PROFILE_NAME
+    remark = unquote(urlparse(body).fragment or "").strip().casefold()
+    return remark in wanted
+
+
+def is_admin_vpn_config(profile: dict | None) -> bool:
+    """True when this VPN config is the owner profile named admin (remark / stored name)."""
+    return _exact_config_label(profile, frozenset({ADMIN_PROFILE_NAME}))
+
+
+def allows_test_update(profile: dict | None) -> bool:
+    """True when a *test GitHub release may be offered for this VPN config."""
+    return _exact_config_label(profile, TEST_UPDATE_PROFILE_NAMES)

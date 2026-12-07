@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from i18n import t
-from store import is_admin_vpn_config
+from store import allows_test_update, is_admin_vpn_config
 from update import (
     check_for_update,
     check_for_update_status,
@@ -68,7 +68,7 @@ def test_check_avoids_connect_path() -> None:
         expect(marker not in update_src, f"update.py has {marker}")
     expect("api.github.com" in update_src or "list_releases" in update_src, "check talks to GitHub")
     expect("allow_test" in update_src, "test versions are gated")
-    expect("is_admin_vpn_config" in ROOT.joinpath("ui.py").read_text(encoding="utf-8"), "ui uses admin config")
+    expect("allows_test_update" in ROOT.joinpath("ui.py").read_text(encoding="utf-8"), "ui uses test-update allow list")
     expect("def check_for_update_status" in update_src, "status helper")
     expect("check_for_update_status" in ROOT.joinpath("ui.py").read_text(encoding="utf-8"), "ui uses status")
     expect("def check_for_update_status" in update_src, "exported")
@@ -78,7 +78,7 @@ def test_check_avoids_connect_path() -> None:
 
 
 def test_status_shape() -> None:
-    expect(APP_VERSION == "0.0.3beta", "APP_VERSION stays 0.0.3beta")
+    expect(APP_VERSION == "0.0.3betatest.2", "APP_VERSION is 0.0.3betatest.2")
     expect(is_newer("0.0.2fix", "0.0.2"), "0.0.2fix is newer")
     newer = {
         "tag_name": "v0.0.2fix",
@@ -138,6 +138,14 @@ def test_admin_test_channel() -> None:
     expect(not is_admin_vpn_config(other), "other config is not admin")
     expect(not is_admin_vpn_config(None), "missing profile is not admin")
     expect(not is_admin_vpn_config({"id": "x", "name": "administrator", "body": ""}), "administrator is not admin")
+    expect(not is_admin_vpn_config({"id": "x", "name": "mylaptop", "body": ""}), "mylaptop is not the admin owner config")
+    laptop = {"id": "3", "name": "mylaptop", "body": "vless://00000000-0000-0000-0000-000000000000@h:1#mylaptop"}
+    expect(allows_test_update(admin), "admin is on the test-update allow list")
+    expect(allows_test_update(laptop), "name mylaptop is on the test-update allow list")
+    expect(allows_test_update({"id": "x", "name": "x", "body": "vless://u@h:1#mylaptop"}), "remark mylaptop is on the test-update allow list")
+    expect(not allows_test_update(other), "phone is not on the test-update allow list")
+    expect(not allows_test_update({"id": "x", "name": "mylaptops", "body": ""}), "mylaptops substring is not allowed")
+    expect(not allows_test_update({"id": "x", "name": "my", "body": "vless://u@h:1#notmylaptop"}), "partial mylaptop is not allowed")
 
     stable = _release("v0.0.3beta", prerelease=False, created="2026-02-01T00:00:00Z")
     test = _release("v0.0.3betatest", prerelease=True, created="2026-03-01T00:00:00Z")
