@@ -326,11 +326,6 @@ class CascadeUI:
     def _build(self) -> None:
         self.header = tk.Frame(self.root, bg=BG)
         self.header.pack(fill="x", pady=(18, 0))
-        chrome = tk.Frame(self.header, bg=BG)
-        chrome.pack(fill="x", padx=12)
-        self._ghost_button(chrome, t("hide_to_tray"), self.controller.hide_to_tray).pack(
-            side="right"
-        )
         tk.Label(
             self.header,
             text=APP_NAME,

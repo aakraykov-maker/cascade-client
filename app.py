@@ -66,9 +66,11 @@ _WM_TRAY = 0x8001
 _WM_LBUTTONUP = 0x0202
 _WM_LBUTTONDBLCLK = 0x0203
 _WM_RBUTTONUP = 0x0205
-_HWND_MESSAGE = -3
 _ERROR_CLASS_ALREADY_EXISTS = 1410
 _TRAY_CLASS = "CascadeClientTrayWnd"
+_WS_POPUP = 0x80000000
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_NOACTIVATE = 0x08000000
 _IMAGE_ICON = 1
 _LR_LOADFROMFILE = 0x0010
 _LR_DEFAULTSIZE = 0x0040
@@ -391,7 +393,6 @@ class Controller:
             self.ui.info(t("add_config_first", get_language()))
             return
         if skip_live_tun():
-            self.ui.info(t("skip_tun", get_language()))
             return
         self._busy = True
         self._run_id += 1
@@ -748,15 +749,15 @@ class Controller:
         ]
         hwnd = int(
             user32.CreateWindowExW(
-                0,
+                _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE,
                 _TRAY_CLASS,
                 "CascadeTray",
+                _WS_POPUP,
                 0,
                 0,
                 0,
                 0,
-                0,
-                wintypes.HWND(_HWND_MESSAGE),
+                None,
                 None,
                 hinst,
                 None,
@@ -885,6 +886,24 @@ def run_selftest() -> int:
     if hasattr(app, "_hook_shell_wndproc") or hasattr(app, "_quit_app"):
         root.destroy()
         print("selftest shell wndproc hook still present")
+        return 1
+    hide_label = t("hide_to_tray", get_language())
+
+    def widget_has_hide_label(widget) -> bool:
+        try:
+            text = str(widget.cget("text"))
+        except tk.TclError:
+            text = ""
+        if text == hide_label:
+            return True
+        for child in widget.winfo_children():
+            if widget_has_hide_label(child):
+                return True
+        return False
+
+    if widget_has_hide_label(root):
+        root.destroy()
+        print("selftest custom minimize button still present")
         return 1
     app.hide_to_tray()
     root.update_idletasks()
