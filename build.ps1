@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
-$pinned = "61b1041bf371c8c275fca15987419110a1a4f4fae3221d89b40c6b4b84cb9924"
+$pinned = "314ef85ceff7a847c8c44d99cbfabfb906b1c00e227655ad38b1dbbb2aa563a3"
 $exe = Join-Path $PSScriptRoot "bin\sing-box.exe"
 if (-not (Test-Path $exe)) { throw "missing bin\sing-box.exe" }
 $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
