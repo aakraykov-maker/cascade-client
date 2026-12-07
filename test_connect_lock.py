@@ -41,6 +41,8 @@ def main() -> int:
     expect("CREATE_BREAKAWAY_FROM_JOB" in updater_src, "breakaway from old UI job")
     expect("--after-update" in updater_src, "installed exe relaunch flag")
     expect("wait_for_pid(parent_pid)" in updater_src, "frozen apply waits for old UI")
+    expect("def unlock_install_exe" in updater_src, "apply unlocks leftover helper exe")
+    expect("unlock_install_exe(install_dir)" in updater_src, "unlock before copy")
     helper_src = ROOT.joinpath("engine_helper.py").read_text(encoding="utf-8")
     expect("stop_engine_images" in helper_src, "close still clears leftover sing-box")
 

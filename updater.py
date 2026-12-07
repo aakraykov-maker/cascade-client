@@ -14,6 +14,8 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+import ctypes
+from ctypes import wintypes
 
 from payload_security import (
     PayloadError,
@@ -171,6 +173,85 @@ def copy_files(source: Path, dest: Path) -> None:
             os.replace(tmp, dst_file)
 
 
+def pids_for_image(exe: Path) -> list[int]:
+    """PIDs whose image is exe. Used to unlock install_dir\\Cascade.exe before copy."""
+    try:
+        target = Path(exe).resolve()
+    except OSError:
+        return []
+    if not target.is_file() or sys.platform != "win32":
+        return []
+    kernel32 = ctypes.windll.kernel32
+    th32cs_snapprocess = 0x00000002
+    query_limited = 0x1000
+    invalid = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+    if snapshot == invalid:
+        return []
+    pids: list[int] = []
+    me = os.getpid()
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            return []
+        while True:
+            if entry.szExeFile.lower() == target.name.lower():
+                pid = int(entry.th32ProcessID)
+                if pid != me:
+                    handle = kernel32.OpenProcess(query_limited, False, pid)
+                    if handle:
+                        try:
+                            buf = ctypes.create_unicode_buffer(32768)
+                            size = wintypes.DWORD(len(buf))
+                            ok = kernel32.QueryFullProcessImageNameW(
+                                handle, 0, buf, ctypes.byref(size)
+                            )
+                            if ok and Path(buf.value).resolve() == target:
+                                pids.append(pid)
+                        finally:
+                            kernel32.CloseHandle(handle)
+            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                break
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return pids
+
+
+def stop_image_pids(exe: Path) -> None:
+    if sys.platform != "win32":
+        return
+    kernel32 = ctypes.windll.kernel32
+    for pid in pids_for_image(exe):
+        handle = kernel32.OpenProcess(0x0001, False, int(pid))
+        if not handle:
+            continue
+        try:
+            kernel32.TerminateProcess(handle, 1)
+        finally:
+            kernel32.CloseHandle(handle)
+
+
+def unlock_install_exe(install_dir: Path) -> None:
+    """Stop leftover install-dir Cascade.exe (helper) so the new files can replace it."""
+    stop_image_pids(Path(install_dir) / "Cascade.exe")
+
+
 def _finish_install(source: Path, install_dir: Path) -> int:
     """Copy payload into install_dir even if the UI pid is still alive.
 
@@ -181,6 +262,7 @@ def _finish_install(source: Path, install_dir: Path) -> int:
     deadline = time.time() + COPY_RETRY_SEC
     while True:
         try:
+            unlock_install_exe(install_dir)
             copy_files(payload_root(source), install_dir)
             write_program_version(install_dir, APP_VERSION)
             _write_uninstall_registry(install_dir, APP_VERSION)
