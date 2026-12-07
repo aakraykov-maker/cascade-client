@@ -4,11 +4,15 @@ Own Windows per-user app. Path `E:\Projects\cascade-client`. Not a build of amne
 
 ## Hard rule (this PC)
 
-Do **not** start the Cascade tunnel on this PC during tests or installs unless the user explicitly asks. Launching `Cascade.exe` can autoconnect and steal the network. Amnezia must stay. Silent reinstall over the per-user install is allowed. Starting the app or clicking Connect is **not**, unless they explicitly ask again.
+Do **not** start the Cascade tunnel on this PC during tests or installs unless the user explicitly asks. Do **not** press Connect during tests. Launching `Cascade.exe` can autoconnect and steal the network. Amnezia must stay. Silent reinstall over the per-user install is allowed. Starting the app or clicking Connect is **not**, unless they explicitly ask again.
 
-## Where work stopped (2026-12-07)
+## Where work stopped (2026-12-08)
 
-GitHub **Latest** is `v0.0.3beta` (not prerelease). `v0.0.3betatest` is a prerelease and is not Latest. Field clients that follow `/releases/latest` stay on 0.0.3beta. This PC's installed `cascade.version` is **0.0.3betatest**. Laptop (SSH `user@192.168.1.97`, key `%USERPROFILE%\.ssh\cascade_laptop_ed25519`, hostname WIN-IMG4UO0S11T) installed **0.0.3beta**. Do not start the tunnel on this PC. Amnezia must stay. Work path to the laptop is that SSH; RustDesk is only on this PC and is not the work path.
+Installed desktop client `%LOCALAPPDATA%\Programs\Cascade` is **0.0.3betatest.9** via the in-app GitHub update. Current test prerelease is `v0.0.3betatest.9`. GitHub **Latest** stays `v0.0.3beta`. Test tags are prereleases, not Latest. Field clients that follow `/releases/latest` stay on 0.0.3beta. After that update the window was **Отключено** and sing-box was not running. Do **not** press Connect during tests. Do not start the tunnel on this PC. Amnezia must stay.
+
+Laptop profile name is **mylaptop**. It was installed once over SSH onto **0.0.3betatest.2** so later test prereleases can be taken by the client. A later SSH to the laptop timed out. Do not copy builds over the laptop by hand unless the user asks. Next test release must stay a prerelease. Work path to the laptop is SSH `user@192.168.1.97`, key `%USERPROFILE%\.ssh\cascade_laptop_ed25519`, hostname WIN-IMG4UO0S11T; RustDesk is only on this PC and is not the work path.
+
+Source and .9 include the Discord-like window, tray menu, update restarter, connect lock, and lock-hover spinner rule. User has not yet confirmed the tray menu look or the lock hover by eye in this chat after .8 and .9.
 
 0.0.2fix8 in-app Accept did not install (parent stayed alive; helper timed out). The laptop busy-file install error was leftover `Cascade.exe --engine-helper` holding `%LOCALAPPDATA%\Programs\Cascade`. Source now has helper `op=quit`, GUI `_shutdown_helper_and_tunnel` / `--stop-helper`, and setup `stop_installed_helper` before rmtree. That fix is on the laptop payload (TCP `quit` exited the helper; install files unlocked). Killing the GUI without `quit` still left a helper until `--stop-helper` / TCP quit.
 
@@ -20,11 +24,13 @@ Old stop point (crash on connect, admin every launch, Not responding) was this P
 
 Every VPN user, including the owner, installs with the one installer and then receives builds only through the in-app updater. Full builds are not handed out separately.
 
-A version string that ends in the suffix `test` (example `0.0.3betatest`) is a test version. Words that only contain those letters (`latest`, `contest`) are not. After this client is installed, the updater offers a test version only when the active VPN config name/remark is exactly `admin` (the owner). Any other config, and any build that is not that config, skips test versions and stays on the newest version that does not end in `test`. When the owner approves, the `test` suffix is removed (`0.0.3beta`) and that version is offered to everyone.
+A version string that ends in the suffix `test` (example `0.0.3betatest`) is a test version. Words that only contain those letters (`latest`, `contest`) are not. `allows_test_update` is an exact casefold match of the profile name or vless remark, **only** `admin` or `mylaptop`. Any other config skips test versions and stays on the newest version that does not end in `test`. When the owner approves, the `test` suffix is removed (`0.0.3beta`) and that version is offered to everyone.
 
 Old clients in the field still use GitHub `/releases/latest`, which ignores prereleases. A test release must be published as a GitHub prerelease (not as latest) so those clients never select it. Do not rely on replacing the asset after publish.
 
-On this PC the installed client is **0.0.3betatest** (admin test channel). Laptop is **0.0.3beta**. 0.0.2fix8 Accept did not apply on the old client.
+On this PC the installed client is **0.0.3betatest.9** (admin test channel). Laptop was put on **0.0.3betatest.2** once over SSH (profile mylaptop). 0.0.2fix8 Accept did not apply on the old client.
+
+**Update apply:** the old client started the payload restarter as a non-detached child and then exited, so Windows killed apply; a leftover install-dir `Cascade.exe --engine-helper` also locked the exe (`Cascade.exe.new` left behind, version unchanged). The payload restarter now detaches, waits, terminates leftover install-dir `Cascade.exe`, copies, and relaunches with `--after-update` and no autoconnect. Git tag and release `v0.0.3betatest.5` were removed because that payload still failed the helper lock. **Do not recreate .5.**
 
 ## Decisions already made
 
@@ -46,6 +52,10 @@ On this PC the installed client is **0.0.3betatest** (admin test channel). Lapto
 - Add server with «+» and one pasted line. Do not print the full link. Ctrl+V must use virtual key code **86** so the Russian layout works. Shift+Insert works. Right-click posts a real Tk menu «Вставить».
 - Two bypasses, each with a short explanation in settings. «Напрямую, без каскада»: chosen `.exe` goes direct; everything else via the cascade. «Локальная сеть напрямую» (`lan_direct`, default off): 10/8, 172.16/12, and 192.168/16 go direct for every program, except the cascade server host and the TUN subnet. Home and settings say «VPN подключение», not «личный каскад». The line «DNS Windows менять не нужно» is gone. While idle, a lamp by the power button probes the profile server (green/red) and does not mark the app connected. Not all of these were confirmed on the laptop screen (Tk exposes no widget text).
 - Autostart and autoconnect remain. Window is not always-on-top (`HWND_NOTOPMOST`).
+- Window matches Discord on Windows. Tray icon stays while the process runs. Minimize iconifies to the taskbar and the tray icon stays. X withdraws to the tray only: no taskbar button, no quit, no disconnect. Tray click and double-click restore. No custom Свернуть button. Do **not** subclass the Tk HWND with `SetWindowLongPtrW`.
+- Tray right-click is a Discord-like dark flat flyout (`place_tray_menu`), placed on the monitor work area so it opens above the taskbar. Items: Открыть, Подключить or Отключить, Выключить. Выключить is a normal last row, not a red button. Выключить disconnects and exits.
+- Engine exited before ready: a leftover sing-box kept the cascade TUN, so the next autoconnect's engine exited immediately. The helper kills leftover sing-box for this install before starting, then drops leftover TUN.
+- Connect button: lock for 10s while an attempt has not succeeded. Success clears it. After 10s a click cancels the attempt. Holding the button force-stops at 3s even during the lock: ring appears after 1s and fills over the next 2s. Release before 3s keeps the lock. While the lock is showing, hover hides the spinner (`hide_connect_spinner`) and mouse-leave shows it again.
 - A partial recolor exists (obsidian background, cyan power button) but the layout is still the old one. The user rejected that as the finished design.
 - Mobile mockups only, not the app: `E:\Projects\cascade-client\design\mobile-ui\` (`00` overview through `05` bypass). Not a Figma file.
 
@@ -70,7 +80,7 @@ New functions if they say yes:
 1. Live download and upload speed from the tunnel. Idle is 0, not a stuck number.
 2. Saved server list. Each row shows ping. One selected server is connected.
 3. Add a server only by pasting the line. No file, no JSON.
-4. Tray icon: closing the window must not drop the connection.
+4. Tray icon: closing the window must not drop the connection. **Done 2026-12-08** (X withdraws to tray, no disconnect; see Decisions). User has not confirmed the flyout look by eye after .8/.9.
 5. Current connection time and a short Russian error if connect fails.
 6. Bytes down and up for this session.
 
