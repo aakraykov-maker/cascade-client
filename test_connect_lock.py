@@ -9,20 +9,6 @@ from pathlib import Path
 
 os.environ["CASCADE_SKIP_TUN"] = "1"
 
-from tempfile import TemporaryDirectory
-
-_DATA = TemporaryDirectory(prefix="cascade-lock-test-")
-os.environ["CASCADE_DATA_DIR"] = _DATA.name
-
-import store as store_mod  # noqa: E402
-
-store_mod.apply_autostart = lambda enabled: None
-store_mod.autostart_is_registered = lambda: False
-store_mod.autostart_is_approved = lambda: True
-store_mod.autostart_approved_first_byte = lambda: None
-store_mod.autostart_run_command = lambda: ""
-store_mod.set_autostart_run_command = lambda command: None
-
 from app import (  # noqa: E402
     CONNECT_CANCEL_LOCK_SEC,
     CONNECT_HOLD_FILL_SEC,
@@ -73,7 +59,7 @@ def main() -> int:
     expect("--after-update" in updater_src, "installed exe relaunch flag")
     expect("wait_for_pid(parent_pid)" in updater_src, "frozen apply waits for old UI")
     expect("def unlock_install_exe" in updater_src, "apply unlocks leftover helper exe")
-    expect("unlock_install_exe(dest)" in updater_src, "unlock before copy")
+    expect("unlock_install_exe(install_dir)" in updater_src, "unlock before copy")
     helper_src = ROOT.joinpath("engine_helper.py").read_text(encoding="utf-8")
     expect("stop_engine_images" in helper_src, "close still clears leftover sing-box")
 

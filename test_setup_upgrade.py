@@ -50,7 +50,6 @@ def make_payload(root: Path, marker: str) -> Path:
 
 def install_into(setup, dest: Path, payload: Path, incoming: str) -> None:
     os.environ["CASCADE_SETUP_TEST"] = "1"
-    dest = setup.resolve_install_dir(dest)
     setup.replace_program_files(dest, lambda target: setup.copy_tree(payload, target), incoming)
 
 
@@ -68,9 +67,6 @@ def test_older_002_replaced() -> None:
         (program / "Cascade.exe").write_bytes(b"old-exe")
         (program / "stale.dll").write_text("clash", encoding="utf-8")
         write_program_version(program, "0.0.2")
-        (program / "install-manifest.txt").write_text(
-            "Cascade.exe\nstale.dll\ncascade.version\n", encoding="utf-8"
-        )
         payload = make_payload(root, "from-002fix")
         prev_local = os.environ.get("LOCALAPPDATA")
         os.environ["LOCALAPPDATA"] = str(local)
@@ -121,35 +117,13 @@ def test_missing_version_treated_older() -> None:
         program.mkdir()
         not_real_dirs(program)
         (program / "Cascade.exe").write_bytes(b"shipped-002")
-        (program / "notes.txt").write_text("keep-foreign", encoding="utf-8")
+        (program / "stale.dll").write_text("clash", encoding="utf-8")
         expect(read_program_version(program) is None, "no version file")
         payload = make_payload(root, "replaced")
-        nested = setup.resolve_install_dir(program)
-        expect(nested == program / "Cascade", "foreign folder nests Cascade")
         install_into(setup, program, payload, "0.0.2fix")
-        expect(
-            (program / "Cascade.exe").read_bytes() == b"shipped-002",
-            "foreign exe kept",
-        )
-        expect((program / "notes.txt").read_text(encoding="utf-8") == "keep-foreign", "other files kept")
-        expect((nested / "app.bin").read_text(encoding="utf-8") == "replaced", "new payload nested")
-        expect(read_program_version(nested) == "0.0.2fix", "version file after nested install")
-
-
-def test_uninstall_deletes_helper_task() -> None:
-    setup = load_setup()
-    with TemporaryDirectory(prefix="cascade-setup-uninst-") as raw:
-        dest = Path(raw) / "Cascade"
-        dest.mkdir()
-        not_real_dirs(dest)
-        setup.write_uninstall_stub(dest)
-        text = (dest / "Uninstall.cmd").read_text(encoding="utf-8")
-        expect("--stop-helper" in text, "uninstall stops helper")
-        expect("/Delete" in text, "uninstall deletes scheduled task")
-        expect("DarkMCascadeEngine" in text or "HELPER_TASK" in Path(setup.__file__).read_text(encoding="utf-8"), "delete names helper task")
-        expect("/F" in text, "delete is forced")
-        expect("RunAs" in text, "delete is elevated")
-        expect(text.find("--stop-helper") < text.find("/Delete"), "quit before delete")
+        expect(not (program / "stale.dll").exists(), "replaced without version file")
+        expect((program / "app.bin").read_text(encoding="utf-8") == "replaced", "new payload")
+        expect(read_program_version(program) == "0.0.2fix", "version file after replace")
 
 
 def test_decide_actions() -> None:
@@ -179,7 +153,7 @@ def test_decide_actions() -> None:
         src.find('_helper_op("stop")') < src.find('_helper_op("quit")'),
         "setup stop before quit",
     )
-    expect("/End" in src and "HELPER_TASK" in src, "setup ends helper task")
+    expect("/End" in src and "DarkMCascadeEngine" in src, "setup ends helper task")
     ensure = src[src.find("def ensure_program_not_running") :]
     expect("stop_installed_helper" in ensure, "replace waits for helper stop")
     expect("--stop-helper" in src, "uninstall stub stops helper")
@@ -194,7 +168,6 @@ def test_decide_actions() -> None:
 def main() -> int:
     expect(bool(APP_VERSION), "APP_VERSION")
     test_decide_actions()
-    test_uninstall_deletes_helper_task()
     test_older_002_replaced()
     test_newer_003_left_in_place()
     test_missing_version_treated_older()

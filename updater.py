@@ -17,7 +17,6 @@ from pathlib import Path
 import ctypes
 from ctypes import wintypes
 
-from client_log import gui_logger
 from payload_security import (
     PayloadError,
     assert_safe_zip,
@@ -26,7 +25,6 @@ from payload_security import (
     zip_entry_unsafe,
 )
 from version import APP_VERSION, write_program_version
-import winutil
 
 WAIT_TIMEOUT_SEC = 60.0
 COPY_RETRY_SEC = 60.0
@@ -48,7 +46,7 @@ def _is_inside(path: Path, root: Path) -> bool:
         return False
 
 
-UNINSTALL_KEY = winutil.UNINSTALL_KEY
+UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\CascadeClient"
 
 
 def _write_uninstall_registry(install_dir: Path, version: str) -> None:
@@ -63,10 +61,18 @@ def _write_uninstall_registry(install_dir: Path, version: str) -> None:
         return
     except ValueError:
         pass
+    import winreg
+
+    stub = dest / "Uninstall.cmd"
     try:
-        winutil.write_uninstall_registry(
-            dest, version, display_name="DarkM cascade-client"
-        )
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
+            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "DarkM cascade-client")
+            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, version)
+            winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "DarkM")
+            winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(dest))
+            winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, str(stub))
+            winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
     except OSError:
         return
 
@@ -169,11 +175,76 @@ def copy_files(source: Path, dest: Path) -> None:
 
 def pids_for_image(exe: Path) -> list[int]:
     """PIDs whose image is exe. Used to unlock install_dir\\Cascade.exe before copy."""
-    return winutil.pids_for_image(exe, skip_pid=os.getpid())
+    try:
+        target = Path(exe).resolve()
+    except OSError:
+        return []
+    if not target.is_file() or sys.platform != "win32":
+        return []
+    kernel32 = ctypes.windll.kernel32
+    th32cs_snapprocess = 0x00000002
+    query_limited = 0x1000
+    invalid = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+    if snapshot == invalid:
+        return []
+    pids: list[int] = []
+    me = os.getpid()
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            return []
+        while True:
+            if entry.szExeFile.lower() == target.name.lower():
+                pid = int(entry.th32ProcessID)
+                if pid != me:
+                    handle = kernel32.OpenProcess(query_limited, False, pid)
+                    if handle:
+                        try:
+                            buf = ctypes.create_unicode_buffer(32768)
+                            size = wintypes.DWORD(len(buf))
+                            ok = kernel32.QueryFullProcessImageNameW(
+                                handle, 0, buf, ctypes.byref(size)
+                            )
+                            if ok and Path(buf.value).resolve() == target:
+                                pids.append(pid)
+                        finally:
+                            kernel32.CloseHandle(handle)
+            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                break
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return pids
 
 
 def stop_image_pids(exe: Path) -> None:
-    winutil.terminate_pids(pids_for_image(exe))
+    if sys.platform != "win32":
+        return
+    kernel32 = ctypes.windll.kernel32
+    for pid in pids_for_image(exe):
+        handle = kernel32.OpenProcess(0x0001, False, int(pid))
+        if not handle:
+            continue
+        try:
+            kernel32.TerminateProcess(handle, 1)
+        finally:
+            kernel32.CloseHandle(handle)
 
 
 def unlock_install_exe(install_dir: Path) -> None:
@@ -181,89 +252,24 @@ def unlock_install_exe(install_dir: Path) -> None:
     stop_image_pids(Path(install_dir) / "Cascade.exe")
 
 
-def prev_install_dir(install_dir: Path) -> Path:
-    return Path(install_dir).resolve().parent / "Cascade.prev"
-
-
-def _is_pe(path: Path) -> bool:
-    try:
-        return path.read_bytes()[:2] == b"MZ"
-    except OSError:
-        return False
-
-
-def _wait_new_exe(proc: subprocess.Popen | None, exe: Path) -> bool:
-    if proc is None or not _is_pe(exe):
-        return True
-    handle = getattr(proc, "_handle", None)
-    if not handle:
-        return proc.poll() is None
-    result = ctypes.windll.kernel32.WaitForSingleObject(int(handle), 10_000)
-    if result == 0:
-        return int(proc.poll() or 0) == 0
-    return True
-
-
-def _payload_relatives(source: Path) -> set[str]:
-    root = payload_root(source)
-    names = {
-        str(path.relative_to(root)).replace("\\", "/")
-        for path in root.rglob("*")
-        if path.is_file()
-    }
-    names.update({"cascade.version", "install-manifest.txt", "Uninstall.cmd"})
-    return names
-
-
-def _remove_absent(source: Path, dest: Path) -> None:
-    wanted = _payload_relatives(source)
-    for path in dest.rglob("*"):
-        if not path.is_file():
-            continue
-        rel = str(path.relative_to(dest)).replace("\\", "/")
-        if rel not in wanted:
-            path.unlink()
-
-
-def _restore_prev(prev: Path, dest: Path) -> None:
-    if not prev.exists():
-        return
-    if dest.exists():
-        shutil.rmtree(dest)
-    shutil.copytree(prev, dest)
-    start_installed_client(dest)
-
-
-def _finish_install(source: Path, install_dir: Path, version: str | None = None) -> int:
+def _finish_install(source: Path, install_dir: Path) -> int:
     """Copy payload into install_dir even if the UI pid is still alive.
 
     Locked files are retried until COPY_RETRY_SEC. The helper does not return 1
     only because wait_for_pid saw a live parent.
     """
     refuse_settings_target(install_dir)
-    incoming = version or APP_VERSION
-    dest = Path(install_dir)
-    prev = prev_install_dir(dest)
     deadline = time.time() + COPY_RETRY_SEC
     while True:
         try:
-            unlock_install_exe(dest)
-            if prev.exists():
-                shutil.rmtree(prev)
-            if dest.exists():
-                shutil.copytree(dest, prev)
-            copy_files(payload_root(source), dest)
-            write_program_version(dest, incoming)
-            _remove_absent(source, dest)
-            _write_uninstall_registry(dest, incoming)
-            proc = start_installed_client(dest)
-            if not _wait_new_exe(proc, dest / "Cascade.exe"):
-                _restore_prev(prev, dest)
-                return 1
+            unlock_install_exe(install_dir)
+            copy_files(payload_root(source), install_dir)
+            write_program_version(install_dir, APP_VERSION)
+            _write_uninstall_registry(install_dir, APP_VERSION)
+            start_installed_client(install_dir)
             return 0
         except OSError:
             if time.time() >= deadline:
-                _restore_prev(prev, dest)
                 return 1
             time.sleep(COPY_RETRY_SLEEP_SEC)
 
@@ -307,13 +313,13 @@ def spawn_detached_self() -> bool:
     return True
 
 
-def start_installed_client(install_dir: Path) -> subprocess.Popen | None:
+def start_installed_client(install_dir: Path) -> None:
     exe = Path(install_dir) / "Cascade.exe"
     if not exe.is_file():
-        return None
+        return
     env = os.environ.copy()
     env.pop(DETACHED_APPLY_ENV, None)
-    return subprocess.Popen(
+    subprocess.Popen(
         [str(exe), "--after-update"],
         cwd=str(exe.parent),
         env=env,
@@ -322,19 +328,15 @@ def start_installed_client(install_dir: Path) -> subprocess.Popen | None:
     )
 
 
-def apply_extracted(
-    source: Path, install_dir: Path, parent_pid: int, version: str | None = None
-) -> int:
+def apply_extracted(source: Path, install_dir: Path, parent_pid: int) -> int:
     if spawn_detached_self():
         return 0
     refuse_settings_target(install_dir)
     if getattr(sys, "frozen", False):
         wait_for_pid(parent_pid)
     try:
-        return _finish_install(source, install_dir, version)
+        return _finish_install(source, install_dir)
     except Exception:
-        gui_logger().exception("apply extracted failed")
-        _restore_prev(prev_install_dir(install_dir), Path(install_dir))
         return 1
 
 
@@ -351,7 +353,7 @@ def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path
                 if path.is_file():
                     path.unlink()
             except OSError:
-                gui_logger().exception("refused zip unlink")
+                pass
         return 1
     refuse_settings_target(install_dir)
     staging = Path(tempfile.mkdtemp(prefix="cascade-unpack-"))
@@ -360,20 +362,12 @@ def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path
         extract_zip(zip_path, staging)
         if getattr(sys, "frozen", False):
             wait_for_pid(parent_pid)
-        return _finish_install(staging, install_dir, APP_VERSION)
+        return _finish_install(staging, install_dir)
     except Exception:
-        gui_logger().exception("apply zip failed")
-        try:
-            shutil.rmtree(staging)
-        except OSError:
-            gui_logger().exception("staging rmtree")
+        shutil.rmtree(staging, ignore_errors=True)
         return 1
     finally:
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError:
-            gui_logger().exception("staging rmtree")
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def _snapshot(path: Path) -> tuple[tuple[str, int, int], ...]:
@@ -419,11 +413,9 @@ def self_test() -> int:
                 return 1
             hello = (install / "hello.txt").read_text(encoding="utf-8")
             nested = (install / "nested" / "a.txt").read_text(encoding="utf-8")
-            if hello != "from-zip" or nested != "nested-ok":
+            keep = (install / "keep.txt").read_text(encoding="utf-8")
+            if hello != "from-zip" or nested != "nested-ok" or keep != "keep-me":
                 print("fail: install dir contents", file=sys.stderr)
-                return 1
-            if Path(install / "keep.txt").exists():
-                print("fail: files not in payload must be removed", file=sys.stderr)
                 return 1
             if (install / "Cascade.exe").exists():
                 print("fail: test zip must not contain Cascade.exe", file=sys.stderr)
@@ -549,9 +541,9 @@ def main(argv: list[str] | None = None) -> int:
     if args == ["--self-test"]:
         return self_test()
     if args[:1] == ["--apply-extracted"]:
-        if len(args) not in {4, 5}:
+        if len(args) != 4:
             print(
-                "usage: updater.py --apply-extracted <dir> <install_dir> <parent_pid> [version]",
+                "usage: updater.py --apply-extracted <dir> <install_dir> <parent_pid>",
                 file=sys.stderr,
             )
             return 2
@@ -564,8 +556,7 @@ def main(argv: list[str] | None = None) -> int:
         if not source.is_dir():
             print("extracted dir not found", file=sys.stderr)
             return 2
-        version = args[4] if len(args) == 5 else None
-        return apply_extracted(source, Path(args[2]), parent_pid, version)
+        return apply_extracted(source, Path(args[2]), parent_pid)
     if len(args) not in {3, 4}:
         print("usage: updater.py <zip> <install_dir> <parent_pid> [sig]", file=sys.stderr)
         print("       updater.py --apply-extracted <dir> <install_dir> <parent_pid>", file=sys.stderr)

@@ -28,7 +28,6 @@ def main() -> int:
         dest = Path(raw) / "Cascade-payload.zip"
         pack_payload(src, dest)
         expect(dest.is_file() and dest.stat().st_size > 0, "zip written")
-        expect(dest.with_name("manifest.json").is_file(), "manifest written")
         (src / "settings.json").write_text("{}", encoding="utf-8")
         try:
             pack_payload(src, dest)

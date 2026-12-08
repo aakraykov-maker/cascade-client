@@ -7,9 +7,6 @@ import sys
 import zipfile
 from pathlib import Path
 
-from release_manifest import MANIFEST_NAME, build_manifest, manifest_bytes
-from version import APP_VERSION
-
 FORBIDDEN_NAMES = {
     "settings.json",
     "run.json",
@@ -66,8 +63,6 @@ def pack_payload(src: Path, dest: Path) -> Path:
             data = path.read_bytes()
             assert_clean_bytes(rel, data)
             archive.writestr(rel.as_posix(), data)
-    man_path = dest.with_name(MANIFEST_NAME)
-    man_path.write_bytes(manifest_bytes(build_manifest(APP_VERSION, dest)))
     return dest
 
 

@@ -20,8 +20,6 @@ a = Analysis(
         '_cffi_backend',
         'cffi',
         'version',
-        'helper_protocol',
-        'winutil',
         *nacl_hidden,
         *cffi_hidden,
     ],

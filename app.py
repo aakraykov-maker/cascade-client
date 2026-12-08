@@ -9,32 +9,16 @@ import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
-from tempfile import TemporaryDirectory
-
-if "--selftest" in sys.argv:
-    os.environ["CASCADE_SKIP_TUN"] = "1"
-    _SELFTEST_DATA = TemporaryDirectory(prefix="cascade-selftest-")
-    os.environ["CASCADE_DATA_DIR"] = _SELFTEST_DATA.name
 
 import tkinter as tk
-from tkinter import filedialog
 
 import version
-from client_log import gui_logger, write_report_zip
-from connection import (
-    ConnState,
-    apply_status_poll,
-    health_lost,
-    profile_change_while_connected,
-    tray_disconnect_action,
-)
 from engine import (
     ProfileError,
     check_config,
     ensure_engine,
     icon_path,
     parse_profile_text,
-    process_names,
     probe_server,
     write_runtime_config,
 )
@@ -51,8 +35,6 @@ from engine_helper import (
     try_run_existing_task,
     wait_for_helper,
 )
-from engine_service import service_main
-from helper_protocol import proto_is_current
 from i18n import t
 from store import (
     APP_NAME,
@@ -73,9 +55,7 @@ from store import (
     runtime_config_path,
     save_settings,
 )
-from ui import CascadeUI
-from ui_dispatch import ASK_ON_MAIN_TIMEOUT_SEC, UiPump
-from winutil import enable_taskbar_icon
+from ui import CascadeUI, paste_into_text
 
 _NIM_ADD = 0
 _NIM_DELETE = 2
@@ -209,6 +189,13 @@ def place_tray_menu(
     return x, y
 
 
+def enable_taskbar_icon() -> None:
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Cascade.Client")
+    except OSError:
+        pass
+
+
 def apply_window_icon(root: tk.Tk) -> None:
     path = icon_path()
     if path is None:
@@ -225,7 +212,6 @@ class Controller:
         self.settings = load_settings()
         self.ui = CascadeUI(root, self)
         apply_window_icon(root)
-        self.conn = ConnState.DISCONNECTED
         self.process = None
         self._busy = False
         self._run_id = 0
@@ -253,6 +239,7 @@ class Controller:
         self._old_tray_wndproc = None
         self._tray_wndclass = None
         self._in_tray = False
+        self._taskbar_min = False
         self._tray_cmd = ""
         self._tray_poll_armed = False
         self._connect_lock_until = 0.0
@@ -264,8 +251,6 @@ class Controller:
         self._hold_fired = False
         self._tray_flyout = None
         self._tray_flyout_shadow = None
-        self.pump = UiPump(root, idle=self._dispatch_tray_cmd)
-        self.pump.start()
         root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         root.bind("<Unmap>", self._on_root_unmap, add="+")
         root.bind("<Map>", self._on_root_map, add="+")
@@ -296,40 +281,33 @@ class Controller:
     def _tick_probe(self) -> None:
         self._probe_token += 1
         token = self._probe_token
-        if self._busy or self._tunnel_up():
-            self.root.after(45000, self._tick_probe)
-            return
-        try:
-            visible = bool(self.root.winfo_viewable()) and not self._in_tray
-        except tk.TclError:
-            visible = False
-        if not visible:
-            self.root.after(45000, self._tick_probe)
+        if self._busy or self.process is not None:
+            self.root.after(4000, self._tick_probe)
             return
         item = active_profile(self.settings)
         if item is None:
             self.ui.set_reach_lamp(False, connecting=False)
-            self.root.after(45000, self._tick_probe)
+            self.root.after(4000, self._tick_probe)
             return
         try:
             profile = parse_profile_text(str(item.get("body") or ""))
         except Exception:
             self.ui.set_reach_lamp(False, connecting=False)
-            self.root.after(45000, self._tick_probe)
+            self.root.after(4000, self._tick_probe)
             return
         host, port = profile.host, profile.port
 
         def work() -> None:
             ok = probe_server(host, port)
-            self.pump.post(lambda: self._probe_done(token, ok))
+            self.root.after(0, lambda: self._probe_done(token, ok))
 
         threading.Thread(target=work, daemon=True).start()
-        self.root.after(45000, self._tick_probe)
+        self.root.after(4000, self._tick_probe)
 
     def _probe_done(self, token: int, ok: bool) -> None:
         if token != self._probe_token:
             return
-        if self._busy or self._tunnel_up():
+        if self._busy or self.process is not None:
             return
         self.ui.set_reach_lamp(ok, connecting=False)
 
@@ -349,13 +327,9 @@ class Controller:
         self._reapply_if_connected()
 
     def select_profile(self, pid: str) -> None:
-        previous = str(self.settings.get("active_id") or "")
         self.settings["active_id"] = pid
         save_settings(self.settings)
         self.refresh_list()
-        if previous != pid and profile_change_while_connected(connected=self._tunnel_up()) == "reconnect":
-            self._after_disconnect = self.connect
-            self.disconnect()
 
     def delete_profile(self, pid: str) -> None:
         pid = str(pid or "")
@@ -366,7 +340,7 @@ class Controller:
         if self._busy:
             self.ui.info(t("delete_wait", get_language()))
             return
-        if self._tunnel_up() and str(self.settings.get("active_id") or "") == pid:
+        if self.process is not None and str(self.settings.get("active_id") or "") == pid:
             self._after_disconnect = lambda: self._delete_profile_now(pid)
             self.disconnect()
             return
@@ -389,9 +363,6 @@ class Controller:
         add_profile(self.settings, profile.remark, raw.strip())
         self.settings = load_settings()
         self.refresh_list()
-        if profile_change_while_connected(connected=self._tunnel_up()) == "reconnect":
-            self._after_disconnect = self.connect
-            self.disconnect()
 
     def add_bypass(self) -> None:
         path = self.ui.ask_exe()
@@ -415,20 +386,16 @@ class Controller:
         self._reapply_if_connected()
 
     def _reapply_if_connected(self) -> None:
-        if not self._tunnel_up() or self._busy:
+        if self.process is None or self._busy:
             return
         self._after_disconnect = self.connect
         self.disconnect()
 
     def connect_lock_active(self) -> bool:
-        return (
-            self._busy
-            and self.conn is not ConnState.CONNECTED
-            and time.monotonic() < self._connect_lock_until
-        )
+        return self._busy and self.process is None and time.monotonic() < self._connect_lock_until
 
     def on_connect_click(self) -> None:
-        if self._busy and not self._tunnel_up():
+        if self._busy and self.process is None:
             if self.connect_lock_active():
                 return
             self.cancel_connect()
@@ -497,16 +464,14 @@ class Controller:
 
     def toggle_connection(self) -> None:
         if self._busy:
-            self.cancel_connect()
             return
-        if self._tunnel_up():
+        if self.process is not None:
             self.disconnect()
             return
         self.connect()
 
     def cancel_connect(self) -> None:
-        self._after_disconnect = None
-        if not self._busy or self._tunnel_up():
+        if not self._busy or self.process is not None:
             return
         self._run_id += 1
         run_id = self._run_id
@@ -515,9 +480,9 @@ class Controller:
 
     def _cancel_connect_worker(self, run_id: int) -> None:
         self._stop_engine()
-        self.pump.post(lambda rid=run_id: self._connect_failed(None, rid))
+        self.root.after(0, lambda rid=run_id: self._connect_failed(None, rid))
 
-    def _ask_on_main(self, fn, timeout: float = ASK_ON_MAIN_TIMEOUT_SEC):
+    def _ask_on_main(self, fn):
         box: list = []
         done = threading.Event()
 
@@ -527,10 +492,8 @@ class Controller:
             finally:
                 done.set()
 
-        self.pump.post(run)
-        if not done.wait(timeout):
-            gui_logger().error("ask on main timed out")
-            raise ConnectCancelled()
+        self.root.after(0, run)
+        done.wait()
         return box[0] if box else None
 
     def _scheduled_task_present(self) -> bool:
@@ -563,7 +526,7 @@ class Controller:
         self.ui.set_reach_lamp(False, connecting=True)
 
     def connect(self) -> None:
-        if self._busy or self._tunnel_up():
+        if self._busy or self.process is not None:
             return
         item = active_profile(self.settings)
         if item is None:
@@ -572,7 +535,6 @@ class Controller:
         if skip_live_tun():
             return
         self._busy = True
-        self.conn = ConnState.CONNECTING
         self._run_id += 1
         run_id = self._run_id
         self._connect_lock_until = time.monotonic() + CONNECT_CANCEL_LOCK_SEC
@@ -590,44 +552,59 @@ class Controller:
         if reply.get("ok"):
             return "ready"
         state = str(reply.get("state") or "")
-        if state in {"timeout", "engine_exited", "unreachable", "dead"}:
+        if state in {"starting", "dead", "unreachable"}:
             return state
         return "dead"
 
-    def _start_error_text(self, reply: dict) -> str:
-        lang = get_language()
-        state = self._reply_state(reply)
-        if state == "unreachable":
-            return t("conn_unreachable", lang)
-        if state == "timeout":
-            return t("conn_timeout", lang)
-        if state == "engine_exited":
-            return t("conn_engine_exited", lang)
-        return str(reply.get("error") or t("conn_engine_exited", lang))[:400]
+    def _notify_retry(self) -> None:
+        self.root.after(0, self.ui.show_retry_notice)
 
-    def _start_engine(self, profile, bypass: list, lan_direct: bool) -> dict:
-        return helper_call(
-            {
-                "op": "start",
-                "host": profile.host,
-                "port": int(profile.port),
-                "uuid": profile.uuid,
-                "bypass": process_names(bypass),
-                "lan_direct": bool(lan_direct),
-            }
-        )
+    def _start_engine(self, cfg: Path) -> dict:
+        return helper_call({"op": "start", "config": str(cfg)})
+
+    def _wait_engine(self) -> dict:
+        return helper_call({"op": "wait"}, timeout=45.0)
 
     def _stop_engine(self) -> None:
         teardown_vpn_session(timeout=20.0)
 
-    def _connect_start(self, profile, bypass: list, lan_direct: bool, run_id: int) -> dict:
-        reply = self._start_engine(profile, bypass, lan_direct)
+    def _fresh_start(self, cfg: Path, run_id: int) -> dict:
+        self._stop_engine()
+        if run_id != self._run_id:
+            return {"ok": False, "error": "cancelled"}
+        reply = self._start_engine(cfg)
         state = self._reply_state(reply)
         if state == "ready":
             self._watch_gui()
             return reply
+        if state == "starting":
+            self._notify_retry()
+            waited = self._wait_engine()
+            if self._reply_state(waited) == "ready":
+                self._watch_gui()
+                return waited
+            self._stop_engine()
+            return waited
         self._stop_engine()
         return reply
+
+    def _connect_start(self, cfg: Path, run_id: int) -> dict:
+        reply = self._start_engine(cfg)
+        state = self._reply_state(reply)
+        if state == "ready":
+            self._watch_gui()
+            return reply
+        if state == "unreachable":
+            self._stop_engine()
+            return reply
+        if state == "starting":
+            self._notify_retry()
+            waited = self._wait_engine()
+            if self._reply_state(waited) == "ready":
+                self._watch_gui()
+                return waited
+            return self._fresh_start(cfg, run_id)
+        return self._fresh_start(cfg, run_id)
 
     def _connect_worker(
         self, item: dict, bypass: list[str], lan_direct: bool, run_id: int
@@ -656,47 +633,42 @@ class Controller:
                 profile, cfg, bypass, steal_default=False, lan_direct=lan_direct
             )
             check_config(cfg)
-            reply = self._connect_start(profile, bypass, lan_direct, run_id)
+            reply = self._connect_start(cfg, run_id)
             if run_id != self._run_id:
                 self._stop_engine()
                 return
             if self._reply_state(reply) != "ready":
-                raise RuntimeError(self._start_error_text(reply))
+                raise RuntimeError(str(reply.get("error") or "helper start failed"))
         except ConnectCancelled:
             engine_thread.join()
             self._stop_engine()
-            self.pump.post(lambda rid=run_id: self._connect_failed(None, rid))
+            self.root.after(0, lambda rid=run_id: self._connect_failed(None, rid))
             return
         except Exception as exc:
             engine_thread.join()
             self._stop_engine()
-            gui_logger().exception("connect failed")
-            self.pump.post(lambda e=exc, rid=run_id: self._connect_failed(e, rid))
+            self.root.after(0, lambda e=exc, rid=run_id: self._connect_failed(e, rid))
             return
         if run_id != self._run_id:
             self._stop_engine()
             return
-        self.pump.post(lambda rid=run_id: self._connect_ok(rid))
+        self.root.after(0, lambda rid=run_id: self._connect_ok(rid))
 
     def _connect_ok(self, run_id: int) -> None:
         if run_id != self._run_id:
             return
-        self.conn = ConnState.CONNECTED
         self.process = True
         self._busy = False
         self._connect_lock_until = 0.0
         self.ui.draw_connect("on")
         self.ui.set_reach_lamp(True, connecting=False)
-        self._arm_conn_monitors()
 
     def _connect_failed(self, exc: Exception | None, run_id: int) -> None:
         if run_id != self._run_id:
             return
         self._busy = False
-        self.conn = ConnState.ERROR if exc is not None else ConnState.DISCONNECTED
         self.process = None
         self._connect_lock_until = 0.0
-        self._cancel_conn_monitors()
         self.ui.draw_connect("off")
         self.ui.set_reach_lamp(False, connecting=False)
         if exc is not None:
@@ -705,8 +677,6 @@ class Controller:
     def disconnect(self) -> None:
         self._run_id += 1
         run_id = self._run_id
-        self._cancel_conn_monitors()
-        self.conn = ConnState.DISCONNECTED
         self.process = None
         self._busy = True
         if self._after_disconnect is None:
@@ -720,13 +690,12 @@ class Controller:
             try:
                 cfg.unlink()
             except OSError:
-                gui_logger().exception("runtime config unlink")
-        self.pump.post(lambda rid=run_id: self._disconnect_done(rid))
+                pass
+        self.root.after(0, lambda rid=run_id: self._disconnect_done(rid))
 
     def _disconnect_done(self, run_id: int) -> None:
         if run_id != self._run_id:
             return
-        self.conn = ConnState.DISCONNECTED
         self.process = None
         self._busy = False
         self.ui.draw_connect("off")
@@ -737,103 +706,7 @@ class Controller:
             follow()
 
     def _tunnel_up(self) -> bool:
-        return self.conn is ConnState.CONNECTED
-
-    def _arm_conn_monitors(self) -> None:
-        self._cancel_conn_monitors()
-        self._status_job = self.root.after(5000, self._poll_helper_status)
-        self._health_job = self.root.after(60000, self._poll_health)
-
-    def _cancel_conn_monitors(self) -> None:
-        for attr in ("_status_job", "_health_job"):
-            job = getattr(self, attr, None)
-            if job is not None:
-                try:
-                    self.root.after_cancel(job)
-                except (tk.TclError, ValueError):
-                    pass
-            setattr(self, attr, None)
-
-    def _enter_conn_error(self, reason_key: str) -> None:
-        self.conn = ConnState.ERROR
-        self.process = None
-        self._busy = False
-        self._cancel_conn_monitors()
-        self.ui.draw_connect("off")
-        self.ui.set_reach_lamp(False, connecting=False)
-        self.ui.error(t(reason_key, get_language()))
-        threading.Thread(target=self._stop_engine, daemon=True).start()
-
-    def _poll_helper_status(self) -> None:
-        self._status_job = None
-        if self.conn is not ConnState.CONNECTED:
-            return
-
-        def work() -> None:
-            try:
-                reply = helper_call({"op": "status"}, timeout=3.0, retry=False)
-            except Exception:
-                gui_logger().exception("status poll failed")
-                self.pump.post(lambda: self._enter_conn_error("conn_engine_exited"))
-                return
-            helper_state = str(reply.get("state") or "")
-            nxt = apply_status_poll(self.conn, helper_state)
-            if nxt is ConnState.ERROR:
-                self.pump.post(lambda: self._enter_conn_error("conn_engine_exited"))
-                return
-            if nxt is not ConnState.CONNECTED:
-                self.pump.post(lambda: self._enter_conn_error("conn_engine_exited"))
-                return
-            self.pump.post(self._arm_conn_monitors_status_only)
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _arm_conn_monitors_status_only(self) -> None:
-        if self.conn is not ConnState.CONNECTED:
-            return
-        self._status_job = self.root.after(5000, self._poll_helper_status)
-
-    def _poll_health(self) -> None:
-        self._health_job = None
-        if self.conn is not ConnState.CONNECTED:
-            return
-        item = active_profile(self.settings)
-        if item is None:
-            self._enter_conn_error("conn_health_lost")
-            return
-        try:
-            profile = parse_profile_text(str(item.get("body") or ""))
-        except Exception:
-            self._enter_conn_error("conn_health_lost")
-            return
-        host, port = profile.host, profile.port
-
-        def work() -> None:
-            ok = probe_server(host, port)
-            if not ok and health_lost(self.conn) is ConnState.ERROR:
-                self.pump.post(lambda: self._enter_conn_error("conn_health_lost"))
-                return
-            self.pump.post(self._rearm_health)
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _rearm_health(self) -> None:
-        if self.conn is not ConnState.CONNECTED:
-            return
-        self._health_job = self.root.after(60000, self._poll_health)
-
-    def save_report(self) -> None:
-        dest = filedialog.asksaveasfilename(
-            defaultextension=".zip",
-            filetypes=[("ZIP", "*.zip")],
-        )
-        if not dest:
-            return
-        try:
-            write_report_zip(Path(dest))
-        except OSError:
-            gui_logger().exception("save report failed")
-            self.ui.error(t("update_check_failed", get_language()))
+        return self.process is not None
 
     def hide_to_tray(self) -> None:
         self._go_to_tray()
@@ -841,10 +714,11 @@ class Controller:
     def _minimize_to_taskbar(self) -> None:
         if self._in_tray or self._quitting:
             return
+        self._taskbar_min = True
         try:
             self.root.iconify()
         except tk.TclError:
-            return
+            self._taskbar_min = False
 
     def _on_root_unmap(self, event) -> None:
         if event.widget is not self.root:
@@ -856,38 +730,25 @@ class Controller:
     def _on_root_map(self, event) -> None:
         if event.widget is not self.root:
             return
+        self._taskbar_min = False
 
     def _shutdown_helper_and_tunnel(self) -> None:
         teardown_vpn_session(timeout=20.0)
         stop_helper_process(timeout=12.0)
 
     def _request_stop_and_destroy(self) -> None:
-        if getattr(self, "_stop_requested", False):
-            return
-        self._stop_requested = True
         self._probe_token += 1
         self._run_id += 1
-        self._cancel_conn_monitors()
-        self.conn = ConnState.DISCONNECTED
         self.process = None
-        try:
-            self.ui._show_update_progress("restart", 0, 0)
-        except tk.TclError:
-            gui_logger().exception("quit overlay")
-
-        def work() -> None:
-            self._shutdown_helper_and_tunnel()
-            cfg = runtime_config_path()
-            if cfg.is_file():
-                try:
-                    cfg.unlink()
-                except OSError:
-                    gui_logger().exception("runtime config unlink")
-            self.pump.post(self._finish_destroy)
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _finish_destroy(self) -> None:
+        stopper = threading.Thread(target=self._shutdown_helper_and_tunnel, daemon=True)
+        stopper.start()
+        stopper.join(32.0)
+        cfg = runtime_config_path()
+        if cfg.is_file():
+            try:
+                cfg.unlink()
+            except OSError:
+                pass
         self._dismiss_tray_flyout()
         self._remove_tray()
         self._destroy_tray_hwnd()
@@ -897,6 +758,7 @@ class Controller:
         if self._quitting:
             return
         self._add_tray()
+        self._arm_tray_poll()
 
     def _go_to_tray(self) -> None:
         if self._in_tray:
@@ -911,6 +773,8 @@ class Controller:
     def _show_from_tray(self) -> None:
         if self._quitting:
             return
+        self._in_tray = False
+        self._taskbar_min = False
         try:
             self.root.deiconify()
             self.root.state("normal")
@@ -919,9 +783,6 @@ class Controller:
             self.root.focus_force()
         except tk.TclError:
             self._in_tray = True
-            return
-        self._in_tray = False
-        self._tick_probe()
 
     def _tray_toggle_connection(self) -> None:
         self.toggle_connection()
@@ -934,8 +795,7 @@ class Controller:
 
     def _tray_menu_spec(self) -> list[tuple[str, object]]:
         lang = get_language()
-        action = tray_disconnect_action(connecting=self._busy, connected=self._tunnel_up())
-        if action in {"cancel", "disconnect"}:
+        if self._tunnel_up() or self._busy:
             conn = (t("tray_disconnect", lang), self._tray_toggle_connection)
         else:
             conn = (t("tray_connect", lang), self._tray_toggle_connection)
@@ -1082,6 +942,25 @@ class Controller:
             self._show_from_tray()
         elif cmd == "menu":
             self._tray_menu()
+
+    def _arm_tray_poll(self) -> None:
+        if self._tray_poll_armed:
+            return
+        self._tray_poll_armed = True
+        try:
+            self.root.after(50, self._poll_tray_cmd)
+        except tk.TclError:
+            self._tray_poll_armed = False
+
+    def _poll_tray_cmd(self) -> None:
+        try:
+            self._dispatch_tray_cmd()
+            if self._tray_added and not self._quitting:
+                self.root.after(50, self._poll_tray_cmd)
+            else:
+                self._tray_poll_armed = False
+        except tk.TclError:
+            self._tray_poll_armed = False
 
     def _def_window_proc(self, h, msg, wparam, lparam):
         call = ctypes.windll.user32.DefWindowProcW
@@ -1236,7 +1115,258 @@ class Controller:
             self._tray_hicon = None
 
 
-import selftest
+def run_selftest() -> int:
+    enable_taskbar_icon()
+    fake = (
+        "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:443"
+        "?encryption=none&security=none&type=tcp#selftest"
+    )
+    parse_profile_text(fake)
+    os.environ["CASCADE_SKIP_TUN"] = "1"
+    root = tk.Tk()
+    app = Controller(root)
+    root.update_idletasks()
+    root.update()
+    expected_title = f"{APP_NAME}  ver. {version.APP_VERSION}"
+    if root.title() != expected_title:
+        root.destroy()
+        print("selftest window mismatch")
+        return 1
+    probe = "vless://paste-selftest-not-a-real-link"
+    root.clipboard_clear()
+    root.clipboard_append(probe)
+    box = tk.Text(root)
+    paste_into_text(box)
+    pasted = box.get("1.0", "end").strip()
+    box.destroy()
+    root.clipboard_clear()
+    if pasted != probe:
+        root.destroy()
+        print("selftest paste mismatch")
+        return 1
+    app.ui.autostart_var.set(False)
+    app.on_autostart()
+    app.ui.autostart_var.set(True)
+    app.on_autostart()
+    app.ui.autoconnect_var.set(False)
+    app.on_autoconnect()
+    app.ui.autoconnect_var.set(True)
+    app.on_autoconnect()
+    if not autostart_is_registered() or not autostart_is_approved():
+        root.destroy()
+        print("selftest autostart not registered")
+        return 1
+    if autostart_run_command() != launch_command():
+        root.destroy()
+        print("selftest autostart command mismatch")
+        return 1
+    if hasattr(app, "_hook_shell_wndproc") or hasattr(app, "_quit_app"):
+        root.destroy()
+        print("selftest shell wndproc hook still present")
+        return 1
+    hide_label = t("hide_to_tray", get_language())
+
+    def widget_has_hide_label(widget) -> bool:
+        try:
+            text = str(widget.cget("text"))
+        except tk.TclError:
+            text = ""
+        if text == hide_label:
+            return True
+        for child in widget.winfo_children():
+            if widget_has_hide_label(child):
+                return True
+        return False
+
+    if widget_has_hide_label(root):
+        root.destroy()
+        print("selftest custom minimize button still present")
+        return 1
+    if not app._tray_added or not app._tray_hwnd:
+        root.destroy()
+        print("selftest tray icon missing while window is open")
+        return 1
+    app.hide_to_tray()
+    root.update_idletasks()
+    root.update()
+    if not app._in_tray or not app._tray_hwnd or app._tray_wndproc_ref is None:
+        root.destroy()
+        print("selftest tray hide failed")
+        return 1
+    app._tray_wndproc_ref(app._tray_hwnd, _WM_TRAY, 1, _WM_LBUTTONUP)
+    app._dispatch_tray_cmd()
+    root.update_idletasks()
+    root.update()
+    if app._in_tray:
+        root.destroy()
+        print("selftest tray restore from callback failed")
+        return 1
+    if not app._tray_added or not app._tray_hwnd:
+        root.destroy()
+        print("selftest tray icon dropped after restore")
+        return 1
+    app.hide_to_tray()
+    root.update_idletasks()
+    root.update()
+    app._tray_wndproc_ref(app._tray_hwnd, _WM_TRAY, 1, _WM_LBUTTONDBLCLK)
+    app._dispatch_tray_cmd()
+    root.update_idletasks()
+    root.update()
+    if app._in_tray:
+        root.destroy()
+        print("selftest tray restore from double-click failed")
+        return 1
+    if not app._tray_added:
+        root.destroy()
+        print("selftest tray icon dropped after double-click restore")
+        return 1
+    if hasattr(app.ui, "minimize_on_close_var") or hasattr(app, "on_minimize_on_close"):
+        root.destroy()
+        print("selftest minimize_on_close still present")
+        return 1
+    app.settings["minimize_on_close"] = True
+    tray_hits: list[int] = []
+    real_go = app._go_to_tray
+
+    def trap_go() -> None:
+        tray_hits.append(1)
+        real_go()
+
+    app._go_to_tray = trap_go  # type: ignore[method-assign]
+    app._minimize_to_taskbar()
+    root.update_idletasks()
+    root.update()
+    app._go_to_tray = real_go  # type: ignore[method-assign]
+    if tray_hits:
+        root.destroy()
+        print("selftest minimize hid to tray")
+        return 1
+    if app.root.state() not in {"iconic", "icon"}:
+        root.destroy()
+        print("selftest minimize failed")
+        return 1
+    if not app._tray_added:
+        root.destroy()
+        print("selftest tray icon missing while minimized")
+        return 1
+    app.root.deiconify()
+    root.update_idletasks()
+    root.update()
+    app.root.iconify()
+    root.update_idletasks()
+    root.update()
+    if app._in_tray:
+        root.destroy()
+        print("selftest system minimize went to tray")
+        return 1
+    if app.root.state() not in {"iconic", "icon"}:
+        root.destroy()
+        print("selftest system minimize left the taskbar")
+        return 1
+    app.root.deiconify()
+    root.update_idletasks()
+    root.update()
+    app.hide_to_tray()
+    root.update_idletasks()
+    root.update()
+    if not app._in_tray:
+        root.destroy()
+        print("selftest X did not hide to tray")
+        return 1
+    lang = get_language()
+    open_lbl = t("tray_open", lang)
+    quit_lbl = t("close_quit", lang)
+    app.process = True
+    disc = [label for label, _cmd in app._tray_menu_spec()]
+    app.process = None
+    conn = [label for label, _cmd in app._tray_menu_spec()]
+    if disc[0] != open_lbl or conn[0] != open_lbl:
+        root.destroy()
+        print("selftest tray menu missing open")
+        return 1
+    if t("tray_disconnect", lang) not in disc or t("tray_connect", lang) not in conn:
+        root.destroy()
+        print("selftest tray menu missing connect/disconnect")
+        return 1
+    if disc[-1] != quit_lbl or conn[-1] != quit_lbl:
+        root.destroy()
+        print("selftest tray menu order")
+        return 1
+    if disc.count("") < 2:
+        root.destroy()
+        print("selftest tray menu missing separators")
+        return 1
+    stop_hits: list[str] = []
+    app._request_stop_and_destroy = lambda: stop_hits.append("stop")  # type: ignore[method-assign]
+    app._quit_from_tray()
+    if stop_hits != ["stop"]:
+        root.destroy()
+        print("selftest full quit did not disconnect")
+        return 1
+    app._quitting = False
+    app._connect_lock_until = time.monotonic() + CONNECT_CANCEL_LOCK_SEC
+    app._busy = True
+    if not app.connect_lock_active():
+        root.destroy()
+        print("selftest connect lock inactive")
+        return 1
+    app.on_connect_click()
+    if not app._busy:
+        root.destroy()
+        print("selftest lockout allowed cancel")
+        return 1
+    before = app._run_id
+    app._connect_lock_until = 0.0
+    app.on_connect_click()
+    if app._run_id <= before:
+        root.destroy()
+        print("selftest cancel did not bump run")
+        return 1
+    app._busy = False
+    ensure_engine()
+    if icon_path() is None:
+        root.destroy()
+        print("selftest icon missing")
+        return 1
+    from tempfile import TemporaryDirectory
+
+    from engine import VlessProfile, build_singbox_config, process_names, write_runtime_config
+
+    sample = VlessProfile(
+        host="127.0.0.1",
+        port=443,
+        uuid="00000000-0000-0000-0000-000000000000",
+        remark="selftest",
+    )
+    if process_names([r"D:\Games\dota2.exe", r"D:\Games\DOTA2.EXE", "readme.txt"]) != ["dota2.exe"]:
+        root.destroy()
+        print("selftest process name")
+        return 1
+    plain = build_singbox_config(sample, [])
+    if any("process_name" in rule for rule in plain["route"]["rules"]):
+        root.destroy()
+        print("selftest empty bypass added a process rule")
+        return 1
+    routed = build_singbox_config(sample, [r"D:\Games\dota2.exe"])
+    matched = [
+        rule
+        for rule in routed["route"]["rules"]
+        if rule.get("process_name") == ["dota2.exe"] and rule.get("outbound") == "direct"
+    ]
+    if len(matched) != 1 or routed["route"]["final"] != "proxy":
+        root.destroy()
+        print("selftest bypass rule missing")
+        return 1
+    with TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / "run.json"
+        write_runtime_config(sample, cfg)
+        check_config(cfg)
+        bypass_cfg = Path(tmp) / "bypass.json"
+        write_runtime_config(sample, bypass_cfg, [r"D:\Games\dota2.exe"])
+        check_config(bypass_cfg)
+    root.destroy()
+    print("selftest ok")
+    return 0
 
 
 def main() -> int:
@@ -1248,9 +1378,7 @@ def main() -> int:
         from updater import main as apply_main
 
         return apply_main(["--apply-extracted", *sys.argv[2:]])
-    if "--engine-helper" in sys.argv or "--engine-service" in sys.argv:
-        if "--engine-service" in sys.argv:
-            return service_main()
+    if "--engine-helper" in sys.argv:
         return serve_engine_helper()
     if "--stop-helper" in sys.argv:
         teardown_vpn_session(timeout=20.0)
@@ -1259,10 +1387,12 @@ def main() -> int:
     if "--install-helper" in sys.argv:
         return install_helper_elevated()
     if "--selftest" in sys.argv:
-        return selftest.run_selftest()
-    from qt_window import run_client
-
-    return run_client()
+        return run_selftest()
+    enable_taskbar_icon()
+    root = tk.Tk()
+    Controller(root)
+    root.mainloop()
+    return 0
 
 
 if __name__ == "__main__":

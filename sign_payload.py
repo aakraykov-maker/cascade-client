@@ -9,7 +9,6 @@ from pathlib import Path
 from nacl.signing import SigningKey
 
 from payload_security import verify_detached_signature, zip_entry_unsafe
-from release_manifest import MANIFEST_NAME, MANIFEST_SIG_NAME
 import zipfile
 
 
@@ -41,12 +40,6 @@ def sign_file(zip_path: Path, sig_path: Path | None = None) -> Path:
     signature = load_signing_key().sign(payload).signature
     dest.write_bytes(signature)
     verify_detached_signature(payload, dest.read_bytes())
-    man = zip_path.with_name(MANIFEST_NAME)
-    if man.is_file():
-        raw = man.read_bytes()
-        man_sig = zip_path.with_name(MANIFEST_SIG_NAME)
-        man_sig.write_bytes(load_signing_key().sign(raw).signature)
-        verify_detached_signature(raw, man_sig.read_bytes())
     return dest
 
 

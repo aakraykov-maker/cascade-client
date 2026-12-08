@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-APP_VERSION = "0.0.4betatest.2"
+APP_VERSION = "0.0.4betatest.3"
 VERSION_FILENAME = "cascade.version"
 _TOKEN = re.compile(r"(\d+|[A-Za-z]+)")
 _TEST_SUFFIX = re.compile(r"(?:\d|beta|fix)test(?:\.\d+)?$", re.IGNORECASE)
