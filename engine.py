@@ -623,7 +623,14 @@ def build_singbox_config(
         lan_cidrs = lan_direct_cidrs(profile.host)
         if lan_cidrs:
             rules.append({"ip_cidr": lan_cidrs, "outbound": "direct"})
-    rules.append({"ip_version": 6, "action": "reject"})
+    rules.append(
+        {
+            "ip_version": 6,
+            "action": "reject",
+            "method": "default",
+            "no_drop": True,
+        }
+    )
     names = process_names(bypass_paths)
     if names:
         # Basename process_name only (children=false behavior). See CHILDREN_BYPASS_STATUS.

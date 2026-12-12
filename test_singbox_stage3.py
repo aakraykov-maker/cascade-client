@@ -55,7 +55,18 @@ def _assert_common(conf: dict) -> None:
     reject_at = _reject_index(rules)
     last_direct = _last_direct_ip_index(rules)
     expect(reject_at > last_direct, "reject after server-direct and lan-direct")
-    expect(rules[reject_at] == {"ip_version": 6, "action": "reject"}, "reject shape")
+    expect(
+        rules[reject_at]
+        == {
+            "ip_version": 6,
+            "action": "reject",
+            "method": "default",
+            "no_drop": True,
+        },
+        "reject is immediate RST/ICMP, not drop",
+    )
+    expect(rules[reject_at].get("method") != "drop", "ipv6 is not silently dropped")
+    expect(rules[reject_at].get("no_drop") is True, "flood still replies unreachable")
     proxy = next(item for item in conf["outbounds"] if item.get("tag") == "proxy")
     return proxy
 
