@@ -222,8 +222,25 @@ LAN_DIRECT_NETS = (
 )
 
 
+TUN_IPV6_ULA = "fdfe:dcba:9876::1/126"
+
+
 def tun_network() -> ipaddress.IPv4Network:
     return ipaddress.ip_interface(_tun_inet()).network
+
+
+def server_direct_cidr(host: str) -> str | None:
+    """Return /32 or /128 when host is an IP literal; otherwise None."""
+    text = (host or "").strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv4Address):
+        return f"{ip}/32"
+    return f"{ip}/128"
 
 
 def lan_direct_cidrs(server_host: str) -> list[str]:
@@ -592,23 +609,36 @@ def build_singbox_config(
     steal_default: bool = False,
     lan_direct: bool = False,
 ) -> dict:
-    server_cidr = f"{profile.host}/32"
+    server_cidr = server_direct_cidr(profile.host)
     rules: list[dict] = [
         {
             "action": "sniff",
             "timeout": "300ms",
             "sniffer": ["tls", "http", "quic"],
         },
-        {"ip_cidr": [server_cidr], "outbound": "direct"},
     ]
+    if server_cidr:
+        rules.append({"ip_cidr": [server_cidr], "outbound": "direct"})
     if lan_direct:
         lan_cidrs = lan_direct_cidrs(profile.host)
         if lan_cidrs:
             rules.append({"ip_cidr": lan_cidrs, "outbound": "direct"})
+    rules.append({"ip_version": 6, "action": "reject"})
     names = process_names(bypass_paths)
     if names:
         # Basename process_name only (children=false behavior). See CHILDREN_BYPASS_STATUS.
         rules.append({"process_name": names, "outbound": "direct"})
+    proxy: dict = {
+        "type": "vless",
+        "tag": "proxy",
+        "server": profile.host,
+        "server_port": profile.port,
+        "uuid": profile.uuid,
+        "network": "tcp",
+        "packet_encoding": "xudp",
+    }
+    if server_cidr is None:
+        proxy["domain_resolver"] = "local"
     return {
         "log": {"level": "info", "timestamp": True},
         "dns": {"servers": [{"type": "local", "tag": "local"}]},
@@ -617,7 +647,7 @@ def build_singbox_config(
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": TUN_INTERFACE_NAME,
-                "address": [_tun_inet()],
+                "address": [_tun_inet(), TUN_IPV6_ULA],
                 "mtu": 1280,
                 "auto_route": bool(steal_default),
                 "strict_route": False,
@@ -625,15 +655,7 @@ def build_singbox_config(
             }
         ],
         "outbounds": [
-            {
-                "type": "vless",
-                "tag": "proxy",
-                "server": profile.host,
-                "server_port": profile.port,
-                "uuid": profile.uuid,
-                "network": "tcp",
-                "packet_encoding": "xudp",
-            },
+            proxy,
             {"type": "direct", "tag": "direct"},
         ],
         "route": {

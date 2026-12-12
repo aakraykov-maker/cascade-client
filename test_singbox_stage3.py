@@ -1,0 +1,143 @@
+"""Stage 3 sing-box config: hostname vs IP, ULA, IPv6 reject. No TUN start."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from engine import (
+    TUN_IPV6_ULA,
+    VlessProfile,
+    build_singbox_config,
+    check_config,
+    server_direct_cidr,
+    write_runtime_config,
+)
+
+
+DOC_V4 = "192.0.2.1"
+DOC_V6 = "2001:db8::1"
+DOC_HOST = "example.invalid"
+DUMMY_ID = "00000000-0000-0000-0000-000000000000"
+
+
+def expect(cond: bool, msg: str) -> None:
+    if not cond:
+        raise SystemExit(f"fail: {msg}")
+
+
+def _profile(host: str) -> VlessProfile:
+    return VlessProfile(host=host, port=443, uuid=DUMMY_ID, remark="t")
+
+
+def _reject_index(rules: list[dict]) -> int:
+    for i, rule in enumerate(rules):
+        if rule.get("ip_version") == 6 and rule.get("action") == "reject":
+            return i
+    raise SystemExit("fail: missing ipv6 reject")
+
+
+def _last_direct_ip_index(rules: list[dict]) -> int:
+    last = 0
+    for i, rule in enumerate(rules):
+        if rule.get("outbound") == "direct" and rule.get("ip_cidr"):
+            last = i
+    return last
+
+
+def _assert_common(conf: dict) -> None:
+    tun = conf["inbounds"][0]
+    expect(TUN_IPV6_ULA in tun["address"], "tun has ipv6 ula")
+    expect(tun["strict_route"] is False, "strict_route false")
+    expect(conf["route"]["auto_detect_interface"] is True, "auto_detect_interface")
+    rules = conf["route"]["rules"]
+    reject_at = _reject_index(rules)
+    last_direct = _last_direct_ip_index(rules)
+    expect(reject_at > last_direct, "reject after server-direct and lan-direct")
+    expect(rules[reject_at] == {"ip_version": 6, "action": "reject"}, "reject shape")
+    proxy = next(item for item in conf["outbounds"] if item.get("tag") == "proxy")
+    return proxy
+
+
+def _check(profile: VlessProfile, *, lan_direct: bool, label: str) -> None:
+    with TemporaryDirectory(prefix="cascade-s3-") as raw:
+        dest = Path(raw) / "run.json"
+        write_runtime_config(profile, dest, lan_direct=lan_direct, steal_default=False)
+        try:
+            check_config(dest)
+        except RuntimeError as exc:
+            raise SystemExit(f"fail: sing-box check {label}: {exc}") from exc
+        loaded = json.loads(dest.read_text(encoding="utf-8"))
+        expect(loaded["inbounds"][0]["auto_route"] is False, f"{label} check did not enable tun")
+
+
+def main() -> int:
+    expect(server_direct_cidr(DOC_V4) == f"{DOC_V4}/32", "v4 /32")
+    expect(server_direct_cidr(DOC_V6) == f"{DOC_V6}/128", "v6 /128")
+    expect(server_direct_cidr(f"[{DOC_V6}]") == f"{DOC_V6}/128", "bracket v6 /128")
+    expect(server_direct_cidr(DOC_HOST) is None, "hostname has no cidr")
+
+    v4 = build_singbox_config(_profile(DOC_V4), [], lan_direct=False)
+    proxy_v4 = _assert_common(v4)
+    expect("domain_resolver" not in proxy_v4, "ip outbound has no domain_resolver")
+    expect(
+        any(rule.get("ip_cidr") == [f"{DOC_V4}/32"] for rule in v4["route"]["rules"]),
+        "ipv4 server-direct /32",
+    )
+    expect(not any(DOC_HOST in str(rule) for rule in v4["route"]["rules"]), "no hostname cidr on v4")
+
+    v6 = build_singbox_config(_profile(DOC_V6), [], lan_direct=False)
+    proxy_v6 = _assert_common(v6)
+    expect("domain_resolver" not in proxy_v6, "ipv6 outbound has no domain_resolver")
+    expect(
+        any(rule.get("ip_cidr") == [f"{DOC_V6}/128"] for rule in v6["route"]["rules"]),
+        "ipv6 server-direct /128",
+    )
+    expect(
+        not any(rule.get("ip_cidr") == [f"{DOC_V6}/32"] for rule in v6["route"]["rules"]),
+        "ipv6 is not /32",
+    )
+
+    host = build_singbox_config(_profile(DOC_HOST), [], lan_direct=False)
+    proxy_host = _assert_common(host)
+    expect(proxy_host.get("domain_resolver") == "local", "hostname domain_resolver local")
+    expect(
+        not any(f"{DOC_HOST}/32" in (rule.get("ip_cidr") or []) for rule in host["route"]["rules"]),
+        "hostname has no ip_cidr server-direct",
+    )
+    expect(
+        not any(rule.get("ip_cidr") for rule in host["route"]["rules"] if rule.get("outbound") == "direct"),
+        "hostname lan-off has no direct ip_cidr",
+    )
+
+    lan_on = build_singbox_config(_profile(DOC_V4), [], lan_direct=True)
+    _assert_common(lan_on)
+    rules_on = lan_on["route"]["rules"]
+    reject_at = _reject_index(rules_on)
+    lan_at = next(
+        i for i, rule in enumerate(rules_on) if "10.0.0.0/8" in (rule.get("ip_cidr") or [])
+    )
+    server_at = next(
+        i for i, rule in enumerate(rules_on) if rule.get("ip_cidr") == [f"{DOC_V4}/32"]
+    )
+    expect(server_at < lan_at < reject_at, "server-direct then lan-direct then reject")
+
+    lan_off = build_singbox_config(_profile(DOC_V4), [], lan_direct=False)
+    expect(
+        not any("10.0.0.0/8" in (rule.get("ip_cidr") or []) for rule in lan_off["route"]["rules"]),
+        "lan off has no lan cidrs",
+    )
+    expect(_reject_index(lan_off["route"]["rules"]) > 0, "reject still present when lan off")
+
+    _check(_profile(DOC_V4), lan_direct=False, label="ipv4")
+    _check(_profile(DOC_V6), lan_direct=False, label="ipv6")
+    _check(_profile(DOC_HOST), lan_direct=False, label="hostname")
+    _check(_profile(DOC_V4), lan_direct=True, label="lan_on")
+    _check(_profile(DOC_V4), lan_direct=False, label="lan_off")
+    print("sing-box stage3 tests ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
