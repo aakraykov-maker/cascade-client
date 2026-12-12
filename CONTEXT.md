@@ -6,13 +6,25 @@ Own Windows per-user app. Path `E:\Projects\cascade-client`. Not a build of amne
 
 Do **not** start the Cascade tunnel on this PC during tests or installs unless the user explicitly asks. Do **not** press Connect during tests. Launching `Cascade.exe` can autoconnect and steal the network. Amnezia must stay. Silent reinstall over the per-user install is allowed. Starting the app or clicking Connect is **not**, unless they explicitly ask again.
 
-## Where work stopped (2026-12-08)
+## Where work stopped (2026-12-13)
 
-Installed desktop client `%LOCALAPPDATA%\Programs\Cascade` is **0.0.3betatest.9** via the in-app GitHub update. Current test prerelease is `v0.0.3betatest.9`. GitHub **Latest** stays `v0.0.3beta`. Test tags are prereleases, not Latest. Field clients that follow `/releases/latest` stay on 0.0.3beta. After that update the window was **Отключено** and sing-box was not running. Do **not** press Connect during tests. Do not start the tunnel on this PC. Amnezia must stay.
+Owner accepted stages **1–3**. The next chat will get the original 12-stage prompt plus a note that 1–3 are done. **Do not redo stages 1–3. Start at stage 4.** Stage 4 is the reliable engine only: job object, clash API readiness, no log-text readiness, no sniff rule, no stack override. Do not treat Discord/Steam voice as stage 4.
+
+GitHub **Latest** stays **`v0.0.4beta`**. Test tags are prereleases. Field clients on `/releases/latest` stay on 0.0.4beta. Per-user install version file is **0.0.4betatest.9**. Do **not** press Connect. Do not start the tunnel on this PC. Amnezia must stay. Do not install **v0.0.4betatest.4** or **.5** (incomplete).
+
+**Stage 1** (client): shipped **`v0.0.4betatest.6`** (commits through `7f7df3a`). Rotating redacted logs 1 MB × 3 under `%LOCALAPPDATA%\CascadeClient\logs` (`gui.log`, `helper.log`). Redaction covers UUIDs, `vless://` bodies, IP literals (including compressed and IPv4-mapped IPv6), and exception tracebacks. Atomic settings: tmp + `os.replace` + `settings.json.bak`; a corrupt file that cannot be moved aside must not overwrite a good bak. Language is cached in memory. Settings button «Сохранить отчёт».
+
+**Stage 2** is the panel, not this repo.
+
+**Stage 3** (client): shipped and owner-confirmed **`v0.0.4betatest.9`** (`39c49f1`). IP-literal servers get server-direct `/32` or `/128` only. Hostnames get no `ip_cidr` rule, `domain_resolver` `"local"`, `auto_detect_interface` stays true. TUN keeps the existing ULA `/126` plus the existing IPv4 address. `strict_route` stays false. IPv6 reject stays after server-direct and lan-direct, method default, `no_drop` true. YouTube and Twitch were restored by limiting `route_address` to that ULA prefix so `auto_route` does not install an IPv6 default route. **.7** and **.8** did not fix video. test-ipv6.com showing IPv4 only and score 0/10 is the intended closed leak, not a bug. Phone on V2Box was never broken on this work.
+
+**Open, later than stage 4:** Discord and Steam voice did not connect before stage 3. Not fixed. Not part of stages 1–3.
+
+Older UI stop (2026-12-08): Discord-like window, tray, update restarter, connect lock. User has not confirmed the tray look or lock hover by eye after .8/.9 of the 0.0.3 line.
 
 Laptop profile name is **mylaptop**. It was installed once over SSH onto **0.0.3betatest.2** so later test prereleases can be taken by the client. A later SSH to the laptop timed out. Do not copy builds over the laptop by hand unless the user asks. Next test release must stay a prerelease. Work path to the laptop is SSH `user@192.168.1.97`, key `%USERPROFILE%\.ssh\cascade_laptop_ed25519`, hostname WIN-IMG4UO0S11T; RustDesk is only on this PC and is not the work path.
 
-Source and .9 include the Discord-like window, tray menu, update restarter, connect lock, and lock-hover spinner rule. User has not yet confirmed the tray menu look or the lock hover by eye in this chat after .8 and .9.
+The 0.0.3betatest.9 source already had the Discord-like window, tray menu, update restarter, connect lock, and lock-hover spinner rule. User has not confirmed the tray look or lock hover by eye after that line.
 
 0.0.2fix8 in-app Accept did not install (parent stayed alive; helper timed out). The laptop busy-file install error was leftover `Cascade.exe --engine-helper` holding `%LOCALAPPDATA%\Programs\Cascade`. Source now has helper `op=quit`, GUI `_shutdown_helper_and_tunnel` / `--stop-helper`, and setup `stop_installed_helper` before rmtree. That fix is on the laptop payload (TCP `quit` exited the helper; install files unlocked). Killing the GUI without `quit` still left a helper until `--stop-helper` / TCP quit.
 
@@ -28,7 +40,7 @@ A version string that ends in the suffix `test` (example `0.0.3betatest`) is a t
 
 Old clients in the field still use GitHub `/releases/latest`, which ignores prereleases. A test release must be published as a GitHub prerelease (not as latest) so those clients never select it. Do not rely on replacing the asset after publish.
 
-On this PC the installed client is **0.0.3betatest.9** (admin test channel). Laptop was put on **0.0.3betatest.2** once over SSH (profile mylaptop). 0.0.2fix8 Accept did not apply on the old client.
+On this PC the install version file is **0.0.4betatest.9** (admin test channel). Laptop was put on **0.0.3betatest.2** once over SSH (profile mylaptop). 0.0.2fix8 Accept did not apply on the old client.
 
 **Update apply:** the old client started the payload restarter as a non-detached child and then exited, so Windows killed apply; a leftover install-dir `Cascade.exe --engine-helper` also locked the exe (`Cascade.exe.new` left behind, version unchanged). The payload restarter now detaches, waits, terminates leftover install-dir `Cascade.exe`, copies, and relaunches with `--after-update` and no autoconnect. Git tag and release `v0.0.3betatest.5` were removed because that payload still failed the helper lock. **Do not recreate .5.**
 
@@ -39,7 +51,7 @@ On this PC the installed client is **0.0.3betatest.9** (admin test channel). Lap
 - Installer download: https://github.com/aakraykov-maker/cascade-client/releases/latest/download/CascadeSetup.exe
 - All versions: https://github.com/aakraykov-maker/cascade-client/releases
 - README on the repo home has both links. Public text stays short English and does not say VPN, proxy, VLESS, sing-box, tunnel, or bypass.
-- Current published Latest: **0.0.3beta** (tag `v0.0.3beta`). `v0.0.3betatest` is a GitHub prerelease. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
+- Current published Latest: **0.0.4beta** (tag `v0.0.4beta`). Current test prerelease is `v0.0.4betatest.9`. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
 - Latest release assets: `Cascade-payload.zip`, `Cascade-payload.zip.sig`, and `CascadeSetup.exe`. Older tags through `v0.0.2fix4` had their assets removed after a payload was published with a user profile. Published payloads must stay clean: no settings, no pasted link, no private key. Payloads are Ed25519-signed. Installer and updater verify the signature before unpack and reject zip-slip. Download hosts are pinned to GitHub. No GitHub token on the normal path.
 - Private signing key file: `%LOCALAPPDATA%\CascadeClient\update-signing.key` (also a release-keys copy). Not in git. Drive upload was asked and not confirmed.
 - Install dir default: `%LOCALAPPDATA%\Programs\Cascade`. The installer can pick another folder, writes an HKCU uninstall key so the app shows in Windows Apps, then closes. Checkbox «Открыть клиент, когда установка будет завершена» defaults on and starts the client only if it stays checked. The installer always downloads the newest signed payload from GitHub; the user only runs `CascadeSetup.exe`. Settings, kept across upgrades: `%LOCALAPPDATA%\CascadeClient`. Desktop shortcut: `DarkM cascade-client.lnk`. Start Menu shortcut exists.
