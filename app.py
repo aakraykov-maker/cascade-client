@@ -12,7 +12,9 @@ from pathlib import Path
 
 import tkinter as tk
 
+import store
 import version
+from client_log import gui_logger
 from engine import (
     ProfileError,
     check_config,
@@ -209,9 +211,12 @@ def apply_window_icon(root: tk.Tk) -> None:
 class Controller:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
+        gui_logger().info("client start %s", version.APP_VERSION)
         self.settings = load_settings()
         self.ui = CascadeUI(root, self)
         apply_window_icon(root)
+        if store.LOAD_WARNING:
+            self.ui.info(store.LOAD_WARNING)
         self.process = None
         self._busy = False
         self._run_id = 0

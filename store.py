@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
+import time
 import uuid
 import winreg
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from client_log import gui_logger
 from i18n import t
+
+_language_cache: str | None = None
+LOAD_WARNING = ""
 
 APP_NAME = "DarkM cascade-client"
 RUN_VALUE = "CascadeClient"
@@ -45,18 +51,47 @@ def default_settings() -> dict:
     }
 
 
+def _parse_settings_file(path: Path) -> dict | None:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    return loaded
+
+
 def load_settings() -> dict:
+    global LOAD_WARNING, _language_cache
+    LOAD_WARNING = ""
     path = settings_path()
     if not path.is_file():
         data = default_settings()
         save_settings(data)
         return data
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return default_settings()
-    if not isinstance(loaded, dict):
-        return default_settings()
+    loaded = _parse_settings_file(path)
+    if loaded is None:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        corrupt = path.with_name(f"settings.corrupt-{stamp}.json")
+        try:
+            path.replace(corrupt)
+        except OSError:
+            gui_logger().exception("settings corrupt rename")
+        bak = path.with_name("settings.json.bak")
+        loaded = _parse_settings_file(bak)
+        LOAD_WARNING = t("settings_corrupt", "ru")
+        if loaded is None:
+            data = default_settings()
+            _language_cache = data["language"]
+            return data
+        recovered = _settings_from_loaded(loaded)
+        save_settings(recovered)
+        return recovered
+    return _settings_from_loaded(loaded)
+
+
+def _settings_from_loaded(loaded: dict) -> dict:
+    global _language_cache
     data = default_settings()
     data["autostart"] = bool(loaded.get("autostart", True))
     data["autoconnect"] = bool(loaded.get("autoconnect", True))
@@ -71,6 +106,7 @@ def load_settings() -> dict:
         if key not in data:
             data[key] = value
     data.pop("minimize_on_close", None)
+    _language_cache = data["language"]
     return data
 
 
@@ -82,20 +118,25 @@ def _parse_language(raw: object) -> str:
 
 
 def get_language() -> str:
+    global _language_cache
+    if _language_cache is not None:
+        return _language_cache
     if not settings_path().is_file():
+        _language_cache = "ru"
         return "ru"
-    try:
-        loaded = json.loads(settings_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    loaded = _parse_settings_file(settings_path())
+    if loaded is None or "language" not in loaded:
+        _language_cache = "ru"
         return "ru"
-    if not isinstance(loaded, dict) or "language" not in loaded:
-        return "ru"
-    return _parse_language(loaded.get("language"))
+    _language_cache = _parse_language(loaded.get("language"))
+    return _language_cache
 
 
 def set_language(code: str) -> None:
+    global _language_cache
     data = load_settings()
     data["language"] = _parse_language(code)
+    _language_cache = data["language"]
     save_settings(data)
 
 
@@ -129,6 +170,7 @@ def _clean_bypass(raw: object) -> list[dict]:
 
 
 def save_settings(data: dict) -> None:
+    global _language_cache
     path = settings_path()
     merged: dict = {}
     if path.is_file():
@@ -137,17 +179,27 @@ def save_settings(data: dict) -> None:
             if isinstance(existing, dict):
                 merged.update(existing)
         except (OSError, json.JSONDecodeError):
-            pass
+            gui_logger().exception("settings merge read")
     merged.update(data)
     merged["language"] = _parse_language(merged.get("language"))
     merged.pop("minimize_on_close", None)
     if "bypass_exes" in merged:
         merged["bypass_exes"] = _clean_bypass(merged.get("bypass_exes"))
-    path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    text = json.dumps(merged, ensure_ascii=False, indent=2)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    bak = path.with_name("settings.json.bak")
+    if path.is_file():
+        try:
+            shutil.copy2(path, bak)
+        except OSError:
+            gui_logger().exception("settings backup copy")
+    os.replace(tmp, path)
     try:
         os.chmod(path, 0o600)
     except OSError:
         pass
+    _language_cache = _parse_language(merged.get("language"))
 
 
 def launch_executable() -> str:

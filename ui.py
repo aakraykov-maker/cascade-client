@@ -12,6 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import version
+from client_log import gui_logger, write_report_zip
 from i18n import t as i18n_t
 from store import APP_NAME, active_profile, allows_test_update, get_language, set_language
 
@@ -415,6 +416,24 @@ class CascadeUI:
     def _on_check_updates(self) -> None:
         self._run_update_check(manual=True)
 
+    def _on_save_report(self) -> None:
+        chosen = filedialog.asksaveasfilename(
+            parent=self.root,
+            title=t("save_report"),
+            defaultextension=".zip",
+            filetypes=[("ZIP", "*.zip")],
+            initialfile="cascade-report.zip",
+        )
+        if not chosen:
+            return
+        try:
+            write_report_zip(Path(chosen))
+        except OSError:
+            gui_logger().exception("save report failed")
+            self.info(t("save_report_failed"))
+            return
+        self.info(t("save_report_done"))
+
     def _run_update_check(self, manual: bool) -> None:
         def work() -> None:
             offer = None
@@ -431,6 +450,7 @@ class CascadeUI:
                 offer = status.offer
                 failed = bool(status.failed)
             except Exception:
+                gui_logger().exception("update check failed")
                 failed = True
             self.root.after(
                 0,
@@ -478,6 +498,7 @@ class CascadeUI:
 
                 update_mod.apply_update(offer, self._install_dir(), on_stage=on_stage)
             except Exception:
+                gui_logger().exception("update apply failed")
                 self.root.after(0, lambda: self._update_apply_failed(manual))
 
         threading.Thread(target=work, daemon=True).start()
@@ -992,6 +1013,10 @@ class CascadeUI:
             row4, t("check_updates"), self._on_check_updates
         )
         self.check_updates_btn.pack(fill="x")
+        self.save_report_btn = self._ghost_button(
+            row4, t("save_report"), self._on_save_report
+        )
+        self.save_report_btn.pack(fill="x", pady=(8, 0))
 
         lan_wrap = SoftCard(self.settings_other)
         lan_wrap.pack(fill="x", pady=(8, 8))

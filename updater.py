@@ -17,6 +17,7 @@ from pathlib import Path
 import ctypes
 from ctypes import wintypes
 
+from client_log import gui_logger
 from payload_security import (
     PayloadError,
     assert_safe_zip,
@@ -337,6 +338,7 @@ def apply_extracted(source: Path, install_dir: Path, parent_pid: int) -> int:
     try:
         return _finish_install(source, install_dir)
     except Exception:
+        gui_logger().exception("apply extracted failed")
         return 1
 
 
@@ -348,6 +350,7 @@ def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path
     try:
         verify_files(zip_path, sig)
     except PayloadError:
+        gui_logger().exception("payload verify failed")
         for path in (zip_path, sig):
             try:
                 if path.is_file():
@@ -364,6 +367,7 @@ def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path
             wait_for_pid(parent_pid)
         return _finish_install(staging, install_dir)
     except Exception:
+        gui_logger().exception("apply zip failed")
         shutil.rmtree(staging, ignore_errors=True)
         return 1
     finally:

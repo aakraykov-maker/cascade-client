@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 
+from client_log import helper_logger
 import engine
 from engine import (
     drop_leftover_tun,
@@ -288,6 +289,7 @@ class EngineSession:
                 config_path, path_ready=True, apply_cleanup=True
             )
         except Exception:
+            helper_logger().exception("helper engine start")
             self.proc = None
             raise
         self.proc = engine.started_engine_proc
@@ -314,6 +316,7 @@ class EngineSession:
                     proc.stderr, keep_draining=True, proc=proc
                 )
             except Exception:
+                helper_logger().exception("helper wait ready")
                 if proc.poll() is None:
                     return "starting"
                 self.proc = None
@@ -378,6 +381,7 @@ def handle_message(session: EngineSession, message: object) -> dict:
         try:
             state = session.start(path)
         except Exception as exc:
+            helper_logger().exception("helper start op")
             session.stop()
             return {"ok": False, "state": "dead", "error": str(exc)[:300]}
         if state == "ready":
@@ -399,6 +403,7 @@ def handle_message(session: EngineSession, message: object) -> dict:
         try:
             state = session.wait_ready()
         except Exception as exc:
+            helper_logger().exception("helper wait op")
             return {"ok": False, "state": "dead", "error": str(exc)[:300]}
         if state == "ready":
             return {"ok": True, "state": "ready"}
@@ -430,13 +435,14 @@ def _serve_conn(session: EngineSession, conn: socket.socket) -> None:
         message = _recv_json(conn)
         _send_json(conn, handle_message(session, message))
     except (OSError, ValueError, json.JSONDecodeError):
-        pass
+        helper_logger().exception("helper connection")
     finally:
         conn.close()
         _watch_gui(session)
 
 
 def serve() -> int:
+    helper_logger().info("helper listen")
     session = EngineSession()
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
