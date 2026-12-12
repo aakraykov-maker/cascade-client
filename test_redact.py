@@ -50,6 +50,28 @@ def main() -> int:
     expect("::ffff:192.0.2.1" not in mapped, "ipv4-mapped whole literal")
     expect("::ffff:" not in mapped, "ipv4-mapped prefix masked")
     expect("192.0.2.1" not in mapped, "ipv4-mapped ipv4 masked")
+    expect(mapped == "map [redacted-ip] x", "ipv4-mapped one token")
+
+    mapped_hex = redact_text("map ::ffff:c000:201 x")
+    expect(mapped_hex == "map [redacted-ip] x", "ipv4-mapped two hextets one token")
+    expect("c000:201" not in mapped_hex, "mapped hextet tail masked")
+
+    expanded = "0:0:0:0:0:ffff:192.0.2.1"
+    expanded_out = redact_text(f"x {expanded} y")
+    expect(expanded_out == "x [redacted-ip] y", "expanded ipv4-mapped one token")
+    expect("0:0:0:0:0:ffff:" not in expanded_out, "expanded mapped prefix masked")
+    expect("ffff:" not in expanded_out, "expanded mapped hextets masked")
+    expect("192.0.2.1" not in expanded_out, "expanded mapped dotted masked")
+    expect(".0.2.1" not in expanded_out, "expanded mapped octets not left")
+
+    v4tail = "2001:db8::192.0.2.1"
+    v4tail_out = redact_text(f"x {v4tail} y")
+    expect(v4tail_out == "x [redacted-ip] y", "compressed dotted-quad tail one token")
+    expect("2001:db8::" not in v4tail_out, "compressed v4-embed prefix masked")
+    expect("2001:db8" not in v4tail_out, "compressed v4-embed hextets masked")
+    expect("192.0.2.1" not in v4tail_out, "compressed v4-embed dotted masked")
+    expect(".0.2.1" not in v4tail_out, "compressed v4-embed octets not left")
+    expect("192" not in v4tail_out, "first dotted octet not left as hextet")
 
     with TemporaryDirectory(prefix="cascade-redact-log-") as raw:
         os.environ["LOCALAPPDATA"] = raw
