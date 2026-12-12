@@ -170,6 +170,25 @@ def main() -> int:
             set_helper_root(None)
     xml = helper_task_xml()
     expect(task_xml_matches(xml), "generated task xml matches")
+    expect("<LogonType>ServiceAccount</LogonType>" in xml, "service logon, not interactive")
+    expect("<LogonTrigger>" in xml, "starts at logon")
+    expect("InteractiveToken" not in xml, "no interactive highest token")
+    expect("<UserId>S-1-5-18</UserId>" in xml, "SYSTEM account")
+    expect(not task_xml_matches(xml.replace("<LogonTrigger>", "<IdleTrigger>").replace("</LogonTrigger>", "</IdleTrigger>")), "missing logon trigger")
+    expect(not task_xml_matches(xml.replace("PT0S", "PT72H")), "72h limit is not current")
+    battery_block = xml.replace(
+        "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+        "<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>",
+    ).replace(
+        "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+        "<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>",
+    )
+    expect(not task_xml_matches(battery_block), "battery block is not current")
+    interactive = xml.replace("ServiceAccount", "InteractiveToken").replace(
+        "<UserId>S-1-5-18</UserId>",
+        "<UserId>S-1-5-21-0-0-0-1000</UserId>",
+    )
+    expect(not task_xml_matches(interactive), "interactive principal cannot start at logon")
     expect("<Password>" not in xml, "task xml has no password")
     expect("helper.secret" not in xml, "task xml has no secret path")
     expect("unit-test-helper-auth" not in xml, "task xml has no test secret")
@@ -219,6 +238,7 @@ def main() -> int:
     helper_src = ROOT.joinpath("engine_helper.py").read_text(encoding="utf-8")
     install = _method(helper_src, "install_helper_elevated")
     expect("task_register_args" in install, "install registers from xml")
+    expect("Popen" not in install, "install does not start a session-only helper")
     expect("_allow_helper_task_on_battery" not in helper_src, "no battery patch on the hot path")
     expect("Set-ScheduledTask" not in helper_src, "no powershell task patch")
     expect("SO_EXCLUSIVEADDRUSE" in helper_src, "exclusive listen")
@@ -227,7 +247,8 @@ def main() -> int:
     expect("127.0.0.1" in helper_src, "loopback helper")
     expect('"/End"' in helper_src, "dead helper is ended")
     run_existing = _method(helper_src, "try_run_existing_task")
-    expect("end_helper_task" in run_existing, "end before /Run when ping failed")
+    expect("_task_is_running" in run_existing, "end only a stuck running task")
+    expect(run_existing.find("wait_for_helper") < run_existing.find("end_helper_task"), "do not end a logon start first")
     expect("returncode" in run_existing, "/Run result is checked")
     expect("return wait_for_helper(" in run_existing, "True only when helper accepts")
     req = _method(helper_src, "request_install_helper")

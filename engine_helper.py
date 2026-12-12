@@ -142,6 +142,7 @@ def helper_task_xml() -> str:
   <Principals>
     <Principal id="Author">
       <UserId>S-1-5-18</UserId>
+      <LogonType>ServiceAccount</LogonType>
       <RunLevel>HighestAvailable</RunLevel>
     </Principal>
   </Principals>
@@ -173,6 +174,7 @@ def helper_task_xml() -> str:
     <Exec>
       <Command>{exe}</Command>
       <Arguments>{args}</Arguments>
+      <WorkingDirectory>{_xml_escape(str(Path(command[0]).parent))}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
@@ -180,20 +182,33 @@ def helper_task_xml() -> str:
 
 
 def task_xml_matches(xml: str) -> bool:
+    """True only for a task that can start at logon with no interactive token."""
     folded = "".join(xml.split()).casefold()
-    required = (
-        "<multipleinstancespolicy>ignorenew</multipleinstancespolicy>",
-        "<disallowstartifonbatteries>false</disallowstartifonbatteries>",
-        "<stopifgoingonbatteries>false</stopifgoingonbatteries>",
-        "<executiontimelimit>pt0s</executiontimelimit>",
-        "<restartonfailure>",
-        "<interval>pt1m</interval>",
-        "<count>3</count>",
-        "--engine-helper",
-    )
-    if any(part not in folded for part in required):
+    if "<logontrigger>" not in folded:
+        return False
+    if "<logontype>serviceaccount</logontype>" not in folded:
+        return False
+    if "interactivetoken" in folded:
+        return False
+    if "<userid>s-1-5-18</userid>" not in folded:
+        return False
+    if "<disallowstartifonbatteries>false</disallowstartifonbatteries>" not in folded:
+        return False
+    if "<stopifgoingonbatteries>false</stopifgoingonbatteries>" not in folded:
+        return False
+    if "<disallowstartifonbatteries>true</disallowstartifonbatteries>" in folded:
+        return False
+    if "<stopifgoingonbatteries>true</stopifgoingonbatteries>" in folded:
+        return False
+    if "<executiontimelimit>pt0s</executiontimelimit>" not in folded:
         return False
     if "pt72h" in folded:
+        return False
+    if "<restartonfailure>" not in folded:
+        return False
+    if "<multipleinstancespolicy>ignorenew</multipleinstancespolicy>" not in folded:
+        return False
+    if "--engine-helper" not in folded:
         return False
     exe = "".join(_xml_escape(helper_command()[0]).split()).casefold()
     return exe in folded
@@ -418,13 +433,30 @@ def helper_task_exists() -> bool:
     return _schtasks(["/Query", "/TN", TASK_NAME]).returncode == 0
 
 
-def try_run_existing_task() -> bool:
-    if not helper_task_exists():
-        return False
-    end_helper_task()
-    completed = _schtasks(["/Run", "/TN", TASK_NAME])
+def _task_is_running() -> bool:
+    completed = _schtasks(["/Query", "/TN", TASK_NAME, "/FO", "LIST"])
     if completed.returncode != 0:
         return False
+    text = _decode_schtasks_xml(completed.stdout or b"").casefold()
+    for line in text.splitlines():
+        if "status:" not in line and "состояние:" not in line:
+            continue
+        return "running" in line or "выполняется" in line
+    return False
+
+
+def try_run_existing_task() -> bool:
+    """Start the registered helper. Do not end a logon start that is not stuck."""
+    if not helper_task_exists():
+        return False
+    if wait_for_helper(2.0):
+        return True
+    if _task_is_running():
+        end_helper_task()
+        wait_for_helper_gone(3.0)
+    completed = _schtasks(["/Run", "/TN", TASK_NAME])
+    if completed.returncode != 0:
+        return wait_for_helper(8.0)
     return wait_for_helper(12.0)
 
 
@@ -455,17 +487,11 @@ def install_helper_elevated() -> int:
         err = (created.stderr or created.stdout or b"").decode("utf-8", errors="replace")
         print(err[:400], file=sys.stderr)
         return 1
+    if not task_definition_current():
+        print("helper task xml was not registered", file=sys.stderr)
+        return 1
     retire_other_helper()
     _schtasks(["/Run", "/TN", TASK_NAME])
-    if wait_for_helper(12.0):
-        return 0
-    detached = getattr(subprocess, "DETACHED_PROCESS", 0)
-    new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    subprocess.Popen(
-        helper_command(),
-        close_fds=True,
-        creationflags=flags | detached | new_group,
-    )
     return 0 if wait_for_helper(12.0) else 1
 
 
