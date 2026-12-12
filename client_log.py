@@ -22,6 +22,11 @@ class RedactFilter(logging.Filter):
         return True
 
 
+class RedactFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_text(super().format(record))
+
+
 def log_dir() -> Path:
     root = os.environ.get("LOCALAPPDATA") or str(Path.home())
     path = Path(root) / "CascadeClient" / "logs"
@@ -41,7 +46,9 @@ def setup_logger(name: str) -> logging.Logger:
         encoding="utf-8",
     )
     handler.addFilter(RedactFilter())
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    handler.setFormatter(
+        RedactFormatter("%(asctime)s %(levelname)s %(message)s")
+    )
     log.addHandler(handler)
     log.setLevel(logging.INFO)
     log.propagate = False

@@ -59,6 +59,25 @@ def main() -> int:
         expect("keep-body" in [p.get("body") for p in loaded["profiles"]], "profile body from bak")
         aside = list(root.glob("settings.corrupt-*.json"))
         expect(len(aside) == 1, "corrupt file moved aside")
+        bak_bytes = bak.read_bytes()
+        expect(bak_bytes != b"{not-json", "bak is not the first corrupt file")
+        path.write_text("{still-not-json", encoding="utf-8")
+        store._language_cache = None
+        original_replace = Path.replace
+
+        def fail_replace(self, _target):
+            raise OSError("simulated lock")
+
+        Path.replace = fail_replace  # type: ignore[method-assign]
+        try:
+            locked = store.load_settings()
+        finally:
+            Path.replace = original_replace  # type: ignore[method-assign]
+        expect(bak.read_bytes() == bak_bytes, "failed move-aside keeps bak bytes")
+        expect(store.LOAD_WARNING == t("settings_corrupt", "ru"), "warning after failed move")
+        expect([p["id"] for p in locked["profiles"]] == ["keep"], "profiles from bak after failed move")
+        expect("{still-not-json" not in path.read_text(encoding="utf-8"), "recovered settings written")
+        expect("keep-body" in path.read_text(encoding="utf-8"), "recovered file has profiles")
     print("settings safe tests ok")
     return 0
 

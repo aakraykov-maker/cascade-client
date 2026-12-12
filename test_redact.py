@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from client_log import RedactFormatter, setup_logger
 from redact import redact_text
 
 
@@ -25,6 +31,58 @@ def main() -> int:
     expect("[redacted-ip]" in out, "ip placeholder")
     stamped = redact_text("2026-12-12 22:06:00 start")
     expect("22:06:00" in stamped, "log time is not treated as ipv6")
+
+    compressed_both = "peer 2001:db8:85a3::8a2e:370:7334 extra"
+    both_out = redact_text(compressed_both)
+    expect("2001:db8:85a3::8a2e:370:7334" not in both_out, "compressed both-sides masked")
+    expect("8a2e:370:7334" not in both_out, "compressed both-sides tail masked")
+    expect("[redacted-ip]" in both_out, "compressed both-sides placeholder")
+
+    expect("::1" not in redact_text("loop ::1 end"), "leading-compressed ::1 masked")
+    expect(redact_text("loop ::1 end") == "loop [redacted-ip] end", "::1 whole literal")
+    expect(redact_text("none :: none") == "none [redacted-ip] none", "unspecified :: masked")
+    expect("fe80::1" not in redact_text("link fe80::1 x"), "fe80::1 masked")
+
+    full = "2001:0db8:0000:0000:0000:0000:0000:0001"
+    expect(full not in redact_text(f"full {full} x"), "8-group ipv6 masked")
+
+    mapped = redact_text("map ::ffff:192.0.2.1 x")
+    expect("::ffff:192.0.2.1" not in mapped, "ipv4-mapped whole literal")
+    expect("::ffff:" not in mapped, "ipv4-mapped prefix masked")
+    expect("192.0.2.1" not in mapped, "ipv4-mapped ipv4 masked")
+
+    with TemporaryDirectory(prefix="cascade-redact-log-") as raw:
+        os.environ["LOCALAPPDATA"] = raw
+        name = "redact-exception-test"
+        log = logging.getLogger(name)
+        log.handlers.clear()
+        log = setup_logger(name)
+        try:
+            raise RuntimeError(
+                "vless://00000000-0000-4000-8000-000000000000@203.0.113.10:443 "
+                "host 2001:db8::1"
+            )
+        except RuntimeError:
+            log.exception("connect failed at 22:06:00")
+        for handler in log.handlers:
+            handler.flush()
+            handler.close()
+        log.handlers.clear()
+        text = (Path(raw) / "CascadeClient" / "logs" / f"{name}.log").read_text(
+            encoding="utf-8"
+        )
+        expect("vless://" in text, "vless marker remains as placeholder prefix")
+        expect("vless://[redacted]" in text, "vless body masked in file")
+        expect("203.0.113.10" not in text, "ipv4 masked in traceback file")
+        expect("2001:db8::1" not in text, "ipv6 masked in traceback file")
+        expect("22:06:00" in text, "HH:MM:SS intact in log file")
+        expect("[redacted-ip]" in text, "ip placeholder in file")
+        formatted = RedactFormatter("%(message)s").format(
+            logging.LogRecord(
+                name, logging.ERROR, __file__, 1, "plain 22:06:00", (), None
+            )
+        )
+        expect("22:06:00" in formatted, "formatter keeps time")
     print("redact tests ok")
     return 0
 

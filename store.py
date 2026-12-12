@@ -189,7 +189,7 @@ def save_settings(data: dict) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     bak = path.with_name("settings.json.bak")
-    if path.is_file():
+    if path.is_file() and _parse_settings_file(path) is not None:
         try:
             shutil.copy2(path, bak)
         except OSError:

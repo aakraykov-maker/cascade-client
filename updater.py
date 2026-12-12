@@ -271,6 +271,7 @@ def _finish_install(source: Path, install_dir: Path) -> int:
             return 0
         except OSError:
             if time.time() >= deadline:
+                gui_logger().exception("payload copy failed")
                 return 1
             time.sleep(COPY_RETRY_SLEEP_SEC)
 
@@ -310,6 +311,7 @@ def spawn_detached_self() -> bool:
             creationflags=_detached_creation_flags(),
         )
     except OSError:
+        gui_logger().exception("detached apply spawn failed")
         return False
     return True
 
@@ -356,7 +358,7 @@ def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path
                 if path.is_file():
                     path.unlink()
             except OSError:
-                pass
+                gui_logger().exception("rejected payload delete failed")
         return 1
     refuse_settings_target(install_dir)
     staging = Path(tempfile.mkdtemp(prefix="cascade-unpack-"))

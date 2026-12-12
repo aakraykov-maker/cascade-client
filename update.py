@@ -12,6 +12,7 @@ import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
 
+from client_log import gui_logger
 from github_release import list_releases
 from payload_security import (
     ASSET_NAME,
@@ -135,6 +136,7 @@ def check_for_update_status(
             failed=False,
         )
     except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError, TypeError, PayloadError):
+        gui_logger().exception("update check failed")
         return UpdateCheckStatus(None, failed=True)
 
 
