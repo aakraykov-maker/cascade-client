@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from engine import (
     TUN_IPV6_ULA,
+    TUN_IPV6_ULA_ROUTE,
     VlessProfile,
     build_singbox_config,
     check_config,
@@ -50,6 +51,9 @@ def _assert_common(conf: dict) -> None:
     tun = conf["inbounds"][0]
     expect(TUN_IPV6_ULA in tun["address"], "tun has ipv6 ula")
     expect(tun["strict_route"] is False, "strict_route false")
+    expect(tun.get("route_address") == [TUN_IPV6_ULA_ROUTE], "auto_route ipv6 is ula only")
+    expect("::/0" not in (tun.get("route_address") or []), "no ipv6 default via tun")
+    expect("2000::/3" not in (tun.get("route_address") or []), "no public ipv6 via tun")
     expect(conf["route"]["auto_detect_interface"] is True, "auto_detect_interface")
     rules = conf["route"]["rules"]
     reject_at = _reject_index(rules)
@@ -71,16 +75,18 @@ def _assert_common(conf: dict) -> None:
     return proxy
 
 
-def _check(profile: VlessProfile, *, lan_direct: bool, label: str) -> None:
+def _check(profile: VlessProfile, *, lan_direct: bool, label: str, steal_default: bool = False) -> None:
     with TemporaryDirectory(prefix="cascade-s3-") as raw:
         dest = Path(raw) / "run.json"
-        write_runtime_config(profile, dest, lan_direct=lan_direct, steal_default=False)
+        write_runtime_config(profile, dest, lan_direct=lan_direct, steal_default=steal_default)
         try:
             check_config(dest)
         except RuntimeError as exc:
             raise SystemExit(f"fail: sing-box check {label}: {exc}") from exc
         loaded = json.loads(dest.read_text(encoding="utf-8"))
-        expect(loaded["inbounds"][0]["auto_route"] is False, f"{label} check did not enable tun")
+        tun = loaded["inbounds"][0]
+        expect(tun["auto_route"] is steal_default, f"{label} auto_route matches steal_default")
+        expect(tun.get("route_address") == [TUN_IPV6_ULA_ROUTE], f"{label} ula-only route_address")
 
 
 def main() -> int:
@@ -146,6 +152,7 @@ def main() -> int:
     _check(_profile(DOC_HOST), lan_direct=False, label="hostname")
     _check(_profile(DOC_V4), lan_direct=True, label="lan_on")
     _check(_profile(DOC_V4), lan_direct=False, label="lan_off")
+    _check(_profile(DOC_HOST), lan_direct=False, label="steal_on", steal_default=True)
     print("sing-box stage3 tests ok")
     return 0
 

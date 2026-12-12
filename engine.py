@@ -223,6 +223,7 @@ LAN_DIRECT_NETS = (
 
 
 TUN_IPV6_ULA = "fdfe:dcba:9876::1/126"
+TUN_IPV6_ULA_ROUTE = str(ipaddress.ip_interface(TUN_IPV6_ULA).network)
 
 
 def tun_network() -> ipaddress.IPv4Network:
@@ -658,6 +659,7 @@ def build_singbox_config(
                 "mtu": 1280,
                 "auto_route": bool(steal_default),
                 "strict_route": False,
+                "route_address": [TUN_IPV6_ULA_ROUTE],
                 "dns_mode": "disabled",
             }
         ],
