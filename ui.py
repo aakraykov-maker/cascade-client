@@ -730,6 +730,7 @@ class CascadeUI:
         self.lamp_canvas.place(relx=1.0, x=-6, y=22, anchor="ne")
         self.set_reach_lamp(self._lamp_ok)
         self.status_var = tk.StringVar(value=t("status_off"))
+        self._stop_noted = False
         self.status_label = tk.Label(
             self.home,
             textvariable=self.status_var,
@@ -1060,12 +1061,14 @@ class CascadeUI:
             state = "on" if connected else "off"
         else:
             state = connected
-        if state not in {"on", "off", "connecting"}:
+        if state not in {"on", "off", "connecting", "stopping"}:
             state = "off"
+        if state != "stopping":
+            self._stop_noted = False
         self._connect_state = state
         self._connected = state == "on"
         self._paint_lamp(state == "connecting")
-        if state == "connecting":
+        if state in {"connecting", "stopping"}:
             self._connect_pulse = 0
             self._connect_anim += 1
             token = self._connect_anim
@@ -1076,7 +1079,7 @@ class CascadeUI:
         self._paint_connect()
 
     def _tick_connect(self, token: int) -> None:
-        if token != self._connect_anim or self._connect_state != "connecting":
+        if token != self._connect_anim or self._connect_state not in {"connecting", "stopping"}:
             return
         self._connect_pulse = (self._connect_pulse + 1) % 360
         self._paint_connect()
@@ -1104,6 +1107,17 @@ class CascadeUI:
             fill = CARD
             icon = CYAN if wave > 0.45 else CYAN_DIM
             status = t("status_connecting")
+            status_fg = CYAN
+            ring_width = 3 + int(2 * wave)
+        elif state == "stopping":
+            wave = 0.5 + 0.5 * math.sin(self._connect_pulse * math.pi / 18)
+            outer = 82 + int(10 * wave)
+            mid = 72 + int(6 * wave)
+            halos = (("#101820", outer), ("#0a3348", mid))
+            ring = CYAN if wave > 0.45 else CYAN_DIM
+            fill = CARD
+            icon = CYAN if wave > 0.45 else CYAN_DIM
+            status = t("stop_in_progress") if self._stop_noted else t("status_stopping")
             status_fg = CYAN
             ring_width = 3 + int(2 * wave)
         else:
@@ -1141,9 +1155,16 @@ class CascadeUI:
         self.status_var.set(status)
         self.status_label.configure(fg=status_fg)
 
+    def show_stop_in_progress(self, *, clicked: bool) -> None:
+        self._stop_noted = bool(clicked)
+        if self._connect_state != "stopping":
+            self.draw_connect("stopping")
+            return
+        self._paint_connect()
+
     def _set_connect_hover(self, hovering: bool) -> None:
         self._connect_hover = bool(hovering)
-        if self._connect_state == "connecting":
+        if self._connect_state in {"connecting", "stopping"}:
             self._paint_connect()
 
     def _paint_connect_lock(self, canvas: tk.Canvas, cx: int, cy: int, color: str, fill: str) -> None:

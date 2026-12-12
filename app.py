@@ -223,6 +223,7 @@ class Controller:
             self.ui.info(store.LOAD_WARNING)
         self.process = None
         self._busy = False
+        self._stopping = False
         self._run_id = 0
         self._after_disconnect = None
         self.ui.autostart_var.set(bool(self.settings.get("autostart", True)))
@@ -403,7 +404,13 @@ class Controller:
     def connect_lock_active(self) -> bool:
         return self._busy and self.process is None and time.monotonic() < self._connect_lock_until
 
+    def _show_stop_busy(self) -> None:
+        self.ui.show_stop_in_progress(clicked=True)
+
     def on_connect_click(self) -> None:
+        if self._stopping:
+            self._show_stop_busy()
+            return
         if self._busy and self.process is None:
             if self.connect_lock_active():
                 return
@@ -472,6 +479,9 @@ class Controller:
         self.on_connect_click()
 
     def toggle_connection(self) -> None:
+        if self._stopping:
+            self._show_stop_busy()
+            return
         if self._busy:
             return
         if self.process is not None:
@@ -480,6 +490,9 @@ class Controller:
         self.connect()
 
     def cancel_connect(self) -> None:
+        if self._stopping:
+            self._show_stop_busy()
+            return
         if not self._busy or self.process is not None:
             return
         self._run_id += 1
@@ -535,6 +548,9 @@ class Controller:
         self.ui.set_reach_lamp(False, connecting=True)
 
     def connect(self) -> None:
+        if self._stopping:
+            self._show_stop_busy()
+            return
         if self._busy or self.process is not None:
             return
         item = active_profile(self.settings)
@@ -670,8 +686,10 @@ class Controller:
         run_id = self._run_id
         self.process = None
         self._busy = True
+        self._stopping = True
+        self._connect_lock_until = 0.0
         if self._after_disconnect is None:
-            self.ui.draw_connect("off")
+            self.ui.draw_connect("stopping")
         threading.Thread(target=self._disconnect_worker, args=(run_id,), daemon=True).start()
 
     def _disconnect_worker(self, run_id: int) -> None:
@@ -689,6 +707,8 @@ class Controller:
             return
         self.process = None
         self._busy = False
+        self._stopping = False
+        self._connect_lock_until = 0.0
         self.ui.draw_connect("off")
         self.ui.set_reach_lamp(False, connecting=False)
         follow = self._after_disconnect
