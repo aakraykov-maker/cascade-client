@@ -39,8 +39,8 @@ def _reject_index(rules: list[dict]) -> int:
     raise SystemExit("fail: missing ipv6 reject")
 
 
-def _last_direct_ip_index(rules: list[dict]) -> int:
-    last = 0
+def _last_direct_ip_index(rules: list[dict]) -> int | None:
+    last: int | None = None
     for i, rule in enumerate(rules):
         if rule.get("outbound") == "direct" and rule.get("ip_cidr"):
             last = i
@@ -58,7 +58,8 @@ def _assert_common(conf: dict) -> None:
     rules = conf["route"]["rules"]
     reject_at = _reject_index(rules)
     last_direct = _last_direct_ip_index(rules)
-    expect(reject_at > last_direct, "reject after server-direct and lan-direct")
+    if last_direct is not None:
+        expect(reject_at > last_direct, "reject after server-direct and lan-direct")
     expect(
         rules[reject_at]
         == {

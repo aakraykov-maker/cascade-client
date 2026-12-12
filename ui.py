@@ -1452,13 +1452,6 @@ class CascadeUI:
             cursor="hand2",
         )
 
-    def show_retry_notice(self) -> None:
-        dialog = self._make_dialog(APP_NAME, grab=False)
-        self._dialog_label(dialog, t("retry_notice"))
-        tk.Frame(dialog, bg=BG, height=12).pack()
-        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
-        self._place_dialog(dialog)
-
     def ask_close_choice(self) -> str:
         dialog = self._make_dialog(APP_NAME, grab=True)
         self._dialog_label(dialog, t("close_choice"))

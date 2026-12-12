@@ -5,24 +5,29 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from client_log import helper_logger
-import engine
 from engine import (
+    READY_DEADLINE_SEC,
+    EngineSupervisor,
+    ReadinessReason,
+    attach_clash_api,
+    check_config,
     drop_leftover_tun,
-    engine_fail_text,
     may_steal_default_route,
-    start_engine_when_ready,
-    stop_engine,
+    reserve_loopback_port,
     stop_engine_images,
-    wait_for_engine_ready,
+    wait_until_ready,
 )
+from redact import redact_text
 
 HELPER_HOST = "127.0.0.1"
 HELPER_PORT = 41791
@@ -243,6 +248,19 @@ def _watch_gui(session: EngineSession) -> None:
     ).start()
 
 
+@dataclass(frozen=True)
+class HelperStart:
+    state: str
+    reason: str
+    detail: str = ""
+
+
+def _detail(supervisor: EngineSupervisor | None) -> str:
+    if supervisor is None:
+        return ""
+    return redact_text(supervisor.failure_detail())[:180]
+
+
 def _reap_dead_gui(session: EngineSession, pid: int) -> None:
     with session._lock:
         if session.watch_pid != pid:
@@ -255,7 +273,7 @@ def _reap_dead_gui(session: EngineSession, pid: int) -> None:
 
 class EngineSession:
     def __init__(self) -> None:
-        self.proc: subprocess.Popen | None = None
+        self.supervisor: EngineSupervisor | None = None
         self.watch_pid: int | None = None
         self.exit_serve = False
         self.listen_sock: socket.socket | None = None
@@ -273,69 +291,53 @@ class EngineSession:
                 pass
         self.stop()
 
-    def start(self, config_path: Path) -> str:
+    def start(self, config_path: Path) -> HelperStart:
         with self._lock:
             return self._start_locked(config_path)
 
-    def _start_locked(self, config_path: Path) -> str:
+    def _start_locked(self, config_path: Path) -> HelperStart:
         self._stop_locked()
         host, port = _outbound_endpoint(config_path)
         path_ready = _probe_path(host, port)
         if not may_steal_default_route(path_ready=path_ready):
-            return "unreachable"
+            return HelperStart("unreachable", "unreachable")
         _enable_default_route(config_path)
-        try:
-            status = start_engine_when_ready(
-                config_path, path_ready=True, apply_cleanup=True
-            )
-        except Exception:
-            helper_logger().exception("helper engine start")
-            self.proc = None
-            raise
-        self.proc = engine.started_engine_proc
-        if status == "ready":
-            return "ready"
-        if status == "starting":
-            return "starting"
-        self.proc = None
-        return "dead"
+        sup = EngineSupervisor()
+        self.supervisor = sup
+        api_port = reserve_loopback_port()
+        secret = secrets.token_urlsafe(32)
+        attach_clash_api(config_path, port=api_port, secret=secret)
+        check_config(config_path)
+        sup.start_singbox(config_path, port=api_port, secret=secret)
+        ready = wait_until_ready(sup, timeout=READY_DEADLINE_SEC)
+        if ready.ok:
+            return HelperStart("ready", ReadinessReason.READY.value)
+        reason = ready.reason.value
+        self._stop_locked()
+        return HelperStart("dead", reason, _detail(sup))
 
-    def wait_ready(self) -> str:
+    def wait_ready(self) -> HelperStart:
         with self._lock:
-            proc = self.proc
-            if proc is None:
-                proc = engine.started_engine_proc
-            if proc is None or proc.poll() is not None:
-                self.proc = None
-                return "dead"
-            self.proc = proc
-            if proc.stderr is None:
-                return "starting"
-            try:
-                status = wait_for_engine_ready(
-                    proc.stderr, keep_draining=True, proc=proc
-                )
-            except Exception:
-                helper_logger().exception("helper wait ready")
-                if proc.poll() is None:
-                    return "starting"
-                self.proc = None
-                raise
-            if status == "ready" and proc.poll() is not None:
-                status = "dead"
-            if status == "dead":
-                self.proc = None
-                return "dead"
-            if status == "ready":
-                return "ready"
-            return "starting"
+            sup = self.supervisor
+            if sup is None or not sup.alive():
+                return HelperStart("dead", ReadinessReason.PROCESS_EXITED.value, _detail(sup))
+        try:
+            ready = wait_until_ready(sup, timeout=READY_DEADLINE_SEC)
+        except Exception:
+            helper_logger().exception("helper wait ready")
+            raise
+        if ready.ok and sup.alive():
+            return HelperStart("ready", ReadinessReason.READY.value)
+        if not sup.alive():
+            return HelperStart("dead", ReadinessReason.PROCESS_EXITED.value, _detail(sup))
+        return HelperStart("dead", ready.reason.value, _detail(sup))
 
     def recover(self) -> None:
         """Tear down a session whose GUI is gone, or leftover TUN with no engine."""
         with self._lock:
             pid = self.watch_pid
             if pid is not None and _pid_alive(pid):
-                if self.proc is None or self.proc.poll() is not None:
+                if self.supervisor is None or not self.supervisor.alive():
                     self._stop_locked()
                 return
             self.watch_pid = None
@@ -346,10 +348,31 @@ class EngineSession:
             self._stop_locked()
 
     def _stop_locked(self) -> None:
-        stop_engine(self.proc)
-        self.proc = None
-        stop_engine_images()
+        sup = self.supervisor
+        self.supervisor = None
+        if sup is not None:
+            sup.stop()
         drop_leftover_tun(apply=True)
+
+
+def _start_reply(started: HelperStart) -> dict:
+    if started.state == "ready":
+        return {"ok": True, "state": "ready", "reason": started.reason}
+    if started.state == "unreachable":
+        return {
+            "ok": False,
+            "state": "unreachable",
+            "reason": "unreachable",
+            "error": "outbound path is not ready",
+        }
+    detail = started.detail.strip()
+    return {
+        "ok": False,
+        "state": "dead",
+        "reason": started.reason,
+        "detail": detail,
+        "error": detail or started.reason,
+    }
 
 
 def _authorized(message: dict) -> bool:
@@ -379,41 +402,19 @@ def handle_message(session: EngineSession, message: object) -> dict:
         if not path.is_file():
             return {"ok": False, "error": "config missing"}
         try:
-            state = session.start(path)
+            started = session.start(path)
         except Exception as exc:
             helper_logger().exception("helper start op")
             session.stop()
-            return {"ok": False, "state": "dead", "error": str(exc)[:300]}
-        if state == "ready":
-            return {"ok": True, "state": "ready"}
-        if state == "starting":
-            return {
-                "ok": False,
-                "state": "starting",
-                "error": "engine did not become ready",
-            }
-        if state == "unreachable":
-            return {
-                "ok": False,
-                "state": "unreachable",
-                "error": "outbound path is not ready",
-            }
-        return {"ok": False, "state": "dead", "error": engine_fail_text()}
+            return {"ok": False, "state": "dead", "reason": "config", "error": str(exc)[:300]}
+        return _start_reply(started)
     if op == "wait":
         try:
-            state = session.wait_ready()
+            started = session.wait_ready()
         except Exception as exc:
             helper_logger().exception("helper wait op")
-            return {"ok": False, "state": "dead", "error": str(exc)[:300]}
-        if state == "ready":
-            return {"ok": True, "state": "ready"}
-        if state == "starting":
-            return {
-                "ok": False,
-                "state": "starting",
-                "error": "engine did not become ready",
-            }
-        return {"ok": False, "state": "dead", "error": engine_fail_text()}
+            return {"ok": False, "state": "dead", "reason": "config", "error": str(exc)[:300]}
+        return _start_reply(started)
     if op == "stop":
         session.stop()
         return {"ok": True}
@@ -424,7 +425,9 @@ def handle_message(session: EngineSession, message: object) -> dict:
         session.recover()
         return {"ok": True}
     if op == "status":
-        running = session.proc is not None and session.proc.poll() is None
+        with session._lock:
+            sup = session.supervisor
+        running = sup is not None and sup.alive()
         return {"ok": True, "running": running}
     return {"ok": False, "error": "unknown op"}
 

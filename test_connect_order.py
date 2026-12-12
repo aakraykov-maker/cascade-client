@@ -2,26 +2,22 @@
 
 from __future__ import annotations
 
-import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
-import time
 
 from engine import (
     VlessProfile,
     build_singbox_config,
     connect_sequence,
     drop_leftover_tun,
-    engine_fail_text,
     failure_cleanup_sequence,
     lan_direct_cidrs,
-    log_shows_engine_ready,
     probe_server,
     may_steal_default_route,
+    tun_adapter_present,
     tun_network,
-    wait_for_engine_ready,
+    write_runtime_config,
 )
 from i18n import t
 from ui import version_text
@@ -69,55 +65,19 @@ def main() -> int:
     expect("cascade" in joined, "cleanup names tun iface")
     expect("0.0.0.0/1" in joined, "drops split default 0/1")
     expect("128.0.0.0/1" in joined, "drops split default 128/1")
-    expect("Remove-NetAdapter" in joined, "removes leftover tun adapter")
-    expect("-ErrorAction SilentlyContinue" in joined, "missing adapter is ignored")
-    expect(log_shows_engine_ready("INFO sing-box started (0.01s)"), "ready marker")
-    expect(not log_shows_engine_ready("INFO something else"), "not ready")
-    wait_for_engine_ready(io.BytesIO(b"INFO inbound/tun[tun-in]: started\n"))
-    wait_for_engine_ready(io.BytesIO(b"INFO sing-box started (0.02s)\n"))
-
-    class CountStream:
-        def __init__(self, chunks: list[bytes]) -> None:
-            self.chunks = list(chunks)
-            self.reads = 0
-
-        def readline(self) -> bytes:
-            self.reads += 1
-            if self.chunks:
-                return self.chunks.pop(0)
-            time.sleep(0.02)
-            return b""
-
-    drained = CountStream(
-        [b"INFO sing-box started (0.01s)\n", b"INFO leftover line that must be read\n"]
+    expect("admin=DISABLED" in joined, "disables the named adapter")
+    expect("powershell" not in joined.casefold(), "cleanup does not use powershell")
+    expect("Remove-NetAdapter" not in joined, "no powershell adapter removal")
+    expect(idle["log"]["level"] == "warn", "log level is warn")
+    expect("stack" not in tun, "tun stack stays at the sing-box default")
+    expect(
+        not any(rule.get("action") == "sniff" for rule in idle["route"]["rules"]),
+        "client sniff rule is gone",
     )
-    wait_for_engine_ready(drained, keep_draining=True)
-    deadline = time.time() + 1.0
-    while drained.reads < 3 and time.time() < deadline:
-        time.sleep(0.02)
-    expect(drained.reads >= 3, "stderr must keep draining after ready")
-
-    class DeadProc:
-        def poll(self) -> int:
-            return 1
-
-    class FailStream:
-        def __init__(self) -> None:
-            self.sent = False
-
-        def readline(self) -> bytes:
-            if not self.sent:
-                self.sent = True
-                return b"FATAL configure tun interface: already exists\n"
-            return b""
-
-    dead = wait_for_engine_ready(FailStream(), timeout=2.0, proc=DeadProc())
-    expect(dead == "dead", "exited process is dead")
-    expect("already exists" in engine_fail_text(), "dead path keeps engine log")
+    if not tun_adapter_present("cascade"):
+        expect(drop_leftover_tun(apply=True) == (), "missing adapter skips cleanup")
     with TemporaryDirectory() as raw:
         dest = Path(raw) / "run.json"
-        from engine import write_runtime_config
-
         write_runtime_config(_sample(), dest, steal_default=False)
         loaded = json.loads(dest.read_text(encoding="utf-8"))
         expect(loaded["inbounds"][0]["auto_route"] is False, "written idle tun")
@@ -164,6 +124,11 @@ def main() -> int:
     expect("add_program_btn" in ui_src, "exe add control")
     expect("set_reach_lamp" in ui_src, "signal lamp")
     expect(t("subtitle", "ru") == "VPN подключение", "home subtitle")
+    expect(t("ready_process_exited", "ru") == "Движок завершился до готовности.", "ru engine exit")
+    expect(t("ready_version_failed", "ru") == "Движок не подтвердил готовность.", "ru version")
+    expect(t("ready_tun_absent", "ru") == "Адаптер cascade не появился.", "ru adapter")
+    expect(t("ready_deadline", "ru") == "Подключение не успело за 20 секунд.", "ru deadline")
+    expect(t("ready_deadline", "en") == "The connection was not ready within 20 seconds.", "en deadline")
     expect("личный каскад" not in t("subtitle", "ru"), "old subtitle gone")
     expect("10.0.0.0/8" in t("lan_direct_hint", "ru"), "lan explanation")
     expect("Все остальные программы идут через VPN" in t("bypass_hint", "ru"), "app bypass explanation")

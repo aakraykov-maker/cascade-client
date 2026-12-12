@@ -9,6 +9,7 @@ import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import tkinter as tk
 
@@ -17,11 +18,14 @@ import version
 from client_log import gui_logger
 from engine import (
     ProfileError,
+    VlessProfile,
+    build_singbox_config,
     check_config,
     ensure_engine,
     icon_path,
     parse_profile_text,
     probe_server,
+    process_names,
     write_runtime_config,
 )
 from engine_helper import (
@@ -561,55 +565,37 @@ class Controller:
             return state
         return "dead"
 
-    def _notify_retry(self) -> None:
-        self.root.after(0, self.ui.show_retry_notice)
-
     def _start_engine(self, cfg: Path) -> dict:
-        return helper_call({"op": "start", "config": str(cfg)})
-
-    def _wait_engine(self) -> dict:
-        return helper_call({"op": "wait"}, timeout=45.0)
+        return helper_call({"op": "start", "config": str(cfg)}, timeout=40.0)
 
     def _stop_engine(self) -> None:
         teardown_vpn_session(timeout=20.0)
 
-    def _fresh_start(self, cfg: Path, run_id: int) -> dict:
-        self._stop_engine()
-        if run_id != self._run_id:
-            return {"ok": False, "error": "cancelled"}
-        reply = self._start_engine(cfg)
-        state = self._reply_state(reply)
-        if state == "ready":
-            self._watch_gui()
-            return reply
-        if state == "starting":
-            self._notify_retry()
-            waited = self._wait_engine()
-            if self._reply_state(waited) == "ready":
-                self._watch_gui()
-                return waited
-            self._stop_engine()
-            return waited
-        self._stop_engine()
-        return reply
+    def _failure_text(self, reply: dict) -> str:
+        reason = str(reply.get("reason") or "")
+        key = {
+            "process_exited": "ready_process_exited",
+            "version_failed": "ready_version_failed",
+            "tun_absent": "ready_tun_absent",
+            "deadline": "ready_deadline",
+        }.get(reason)
+        if key is None:
+            return str(reply.get("error") or "helper start failed")[:400]
+        text = t(key, get_language())
+        detail = str(reply.get("detail") or "").strip()
+        if detail and reason == "process_exited":
+            return f"{text} {detail}"[:400]
+        return text
 
     def _connect_start(self, cfg: Path, run_id: int) -> dict:
         reply = self._start_engine(cfg)
-        state = self._reply_state(reply)
-        if state == "ready":
+        if run_id != self._run_id:
+            return {"ok": False, "error": "cancelled"}
+        if self._reply_state(reply) == "ready":
             self._watch_gui()
             return reply
-        if state == "unreachable":
-            self._stop_engine()
-            return reply
-        if state == "starting":
-            self._notify_retry()
-            waited = self._wait_engine()
-            if self._reply_state(waited) == "ready":
-                self._watch_gui()
-                return waited
-            return self._fresh_start(cfg, run_id)
-        return self._fresh_start(cfg, run_id)
+        self._stop_engine()
+        return reply
 
     def _connect_worker(
         self, item: dict, bypass: list[str], lan_direct: bool, run_id: int
@@ -643,7 +629,7 @@ class Controller:
                 self._stop_engine()
                 return
             if self._reply_state(reply) != "ready":
-                raise RuntimeError(str(reply.get("error") or "helper start failed"))
+                raise RuntimeError(self._failure_text(reply))
         except ConnectCancelled:
             engine_thread.join()
             self._stop_engine()
@@ -1333,10 +1319,6 @@ def run_selftest() -> int:
         root.destroy()
         print("selftest icon missing")
         return 1
-    from tempfile import TemporaryDirectory
-
-    from engine import VlessProfile, build_singbox_config, process_names, write_runtime_config
-
     sample = VlessProfile(
         host="127.0.0.1",
         port=443,

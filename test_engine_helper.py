@@ -98,13 +98,20 @@ def main() -> int:
         "boot kills image before drop tun",
     )
     expect("drop_leftover_tun" in serve_src, "helper boot drops leftover tun")
-    expect("engine_fail_text" in helper_src, "dead start returns engine log")
+    expect("wait_until_ready" in helper_src, "ready is the clash API check")
+    expect("engine_fail_text" not in helper_src, "log text is not the ready signal")
+    expect("_fresh_start" not in app_src, "no fresh-start retry")
+    expect("show_retry_notice" not in app_src, "no retry popup")
     expect("def teardown_vpn_session" in helper_src, "quit teardown API")
     expect("def recover_stale_path" in helper_src, "crash recover API")
     expect('op == "recover"' in helper_src, "recover helper op")
     stop_src = _method(helper_src, "_stop_locked")
-    expect("stop_engine_images" in stop_src, "stop kills leftover sing-box image")
-    expect(stop_src.find("stop_engine_images") < stop_src.find("drop_leftover_tun"), "kill image before drop tun")
+    module_next = stop_src.find("\ndef ")
+    if module_next > 0:
+        stop_src = stop_src[:module_next]
+    expect("stop_engine_images" not in stop_src, "stop does not scan leftover images")
+    expect("sup.stop()" in stop_src, "stop closes the owned job")
+    expect("drop_leftover_tun" in stop_src, "stop drops tun only when cleanup runs")
     start_src = _method(helper_src, "_start_locked")
     expect("_stop_locked" in start_src, "start tears down leftover first")
     expect("_probe_path" in start_src, "probe after leftover drop")

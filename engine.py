@@ -1,4 +1,4 @@
-"""sing-box sidecar for this cascade: plain VLESS TCP, TUN, destination sniffing.
+"""sing-box sidecar for this cascade: plain VLESS TCP and TUN.
 
 Binary: official sing-box v1.14.7 windows-amd64 from
 https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-windows-amd64.zip
@@ -10,6 +10,7 @@ Do not commit sing-box.exe.
 from __future__ import annotations
 
 import ctypes
+import enum
 import hashlib
 import ipaddress
 import json
@@ -21,14 +22,17 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
+from typing import Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from i18n import t
+from redact import redact_text
 from store import get_language
 
 RELEASE_TAG = "v1.14.7"
@@ -283,8 +287,6 @@ def probe_server(host: str, port: int, timeout: float = 2.0) -> bool:
 
 
 TUN_INTERFACE_NAME = "cascade"
-READY_LOG = "sing-box started"
-TUN_READY_LOG = "inbound/tun"
 
 
 def may_steal_default_route(*, path_ready: bool) -> bool:
@@ -303,7 +305,7 @@ def failure_cleanup_sequence() -> tuple[str, ...]:
 
 
 def leftover_tun_commands() -> tuple[tuple[str, ...], ...]:
-    """Remove split-default routes and the named TUN so the physical path works again."""
+    """Netsh route and interface commands. Run only when the cascade adapter exists."""
     name = TUN_INTERFACE_NAME
     tun_net = str(tun_network())
     return (
@@ -344,159 +346,723 @@ def leftover_tun_commands() -> tuple[tuple[str, ...], ...]:
             f"interface={name}",
         ),
         ("netsh", "interface", "set", "interface", f"name={name}", "admin=DISABLED"),
-        (
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            (
-                "Remove-NetAdapter -Name "
-                f"'{name}' -Confirm:$false -ErrorAction SilentlyContinue"
-            ),
-        ),
     )
 
 
-def log_shows_engine_ready(text: str) -> bool:
-    lower = text.lower()
-    if READY_LOG in lower:
-        return True
-    return TUN_READY_LOG in lower and "started" in lower
+READY_DEADLINE_SEC = 20.0
+_STDERR_KEEP = 8
+_STILL_ACTIVE = 259
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+JobObjectExtendedLimitInformation = 9
+_CREATE_NO_WINDOW = 0x08000000
+_CREATE_SUSPENDED = 0x00000004
+_CREATE_UNICODE_ENVIRONMENT = 0x00000400
+_STARTF_USESTDHANDLES = 0x00000100
+_HANDLE_FLAG_INHERIT = 0x00000001
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_FILE_SHARE_READ = 0x00000001
+_FILE_SHARE_WRITE = 0x00000002
+_OPEN_EXISTING = 3
+_INVALID_HANDLE = ctypes.c_void_p(-1).value
+_WAIT_INFINITE = 0xFFFFFFFF
+_DIGCF_PRESENT = 0x00000002
+_DICS_FLAG_GLOBAL = 0x00000001
+_DIREG_DRV = 0x00000002
+_KEY_READ = 0x20019
+_CR_SUCCESS = 0
+
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+_setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
+_cfgmgr32 = ctypes.WinDLL("cfgmgr32", use_last_error=True)
+_advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
 
-class _StderrDrain:
-    """One stderr reader per engine process. Later waits share this, not the pipe."""
+class _SecurityAttributes(ctypes.Structure):
+    _fields_ = [
+        ("nLength", wintypes.DWORD),
+        ("lpSecurityDescriptor", wintypes.LPVOID),
+        ("bInheritHandle", wintypes.BOOL),
+    ]
 
-    def __init__(
-        self,
-        stream: IO[bytes],
-        proc: subprocess.Popen | None,
-        keep_draining: bool,
-    ) -> None:
-        self.stream = stream
-        self.proc = proc
-        self.keep_draining = keep_draining
-        self.ready = threading.Event()
-        self.errors: list[BaseException] = []
-        self.log_text = ""
+
+class _StartupInfoW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPWSTR),
+        ("lpDesktop", wintypes.LPWSTR),
+        ("lpTitle", wintypes.LPWSTR),
+        ("dwX", wintypes.DWORD),
+        ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD),
+        ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD),
+        ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", ctypes.POINTER(wintypes.BYTE)),
+        ("hStdInput", wintypes.HANDLE),
+        ("hStdOutput", wintypes.HANDLE),
+        ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class _ProcessInformation(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wintypes.HANDLE),
+        ("hThread", wintypes.HANDLE),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwThreadId", wintypes.DWORD),
+    ]
+
+
+class _JobBasicLimit(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JobExtendedLimit(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JobBasicLimit),
+        ("IoInfo", _IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _NetLuid(ctypes.Structure):
+    _fields_ = [("Value", ctypes.c_uint64)]
+
+
+class _Guid(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", wintypes.BYTE * 8),
+    ]
+
+
+class _DevInfoData(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("ClassGuid", _Guid),
+        ("DevInst", wintypes.DWORD),
+        ("Reserved", ctypes.c_size_t),
+    ]
+
+
+_GUID_DEVCLASS_NET = _Guid(
+    0x4D36E972,
+    0xE325,
+    0x11CE,
+    (wintypes.BYTE * 8)(0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18),
+)
+
+_k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+_k32.CreateJobObjectW.restype = wintypes.HANDLE
+_k32.SetInformationJobObject.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_int,
+    wintypes.LPVOID,
+    wintypes.DWORD,
+]
+_k32.SetInformationJobObject.restype = wintypes.BOOL
+_k32.QueryInformationJobObject.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_int,
+    wintypes.LPVOID,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+]
+_k32.QueryInformationJobObject.restype = wintypes.BOOL
+_k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+_k32.AssignProcessToJobObject.restype = wintypes.BOOL
+_k32.CreatePipe.argtypes = [
+    ctypes.POINTER(wintypes.HANDLE),
+    ctypes.POINTER(wintypes.HANDLE),
+    ctypes.POINTER(_SecurityAttributes),
+    wintypes.DWORD,
+]
+_k32.CreatePipe.restype = wintypes.BOOL
+_k32.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
+_k32.SetHandleInformation.restype = wintypes.BOOL
+_k32.CreateFileW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    ctypes.POINTER(_SecurityAttributes),
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.HANDLE,
+]
+_k32.CreateFileW.restype = wintypes.HANDLE
+_k32.CreateProcessW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.LPWSTR,
+    wintypes.LPVOID,
+    wintypes.LPVOID,
+    wintypes.BOOL,
+    wintypes.DWORD,
+    wintypes.LPVOID,
+    wintypes.LPCWSTR,
+    ctypes.POINTER(_StartupInfoW),
+    ctypes.POINTER(_ProcessInformation),
+]
+_k32.CreateProcessW.restype = wintypes.BOOL
+_k32.ResumeThread.argtypes = [wintypes.HANDLE]
+_k32.ResumeThread.restype = wintypes.DWORD
+_k32.CloseHandle.argtypes = [wintypes.HANDLE]
+_k32.CloseHandle.restype = wintypes.BOOL
+_k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+_k32.TerminateProcess.restype = wintypes.BOOL
+_k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_k32.WaitForSingleObject.restype = wintypes.DWORD
+_k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+_k32.GetExitCodeProcess.restype = wintypes.BOOL
+_k32.ReadFile.argtypes = [
+    wintypes.HANDLE,
+    wintypes.LPVOID,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+    wintypes.LPVOID,
+]
+_k32.ReadFile.restype = wintypes.BOOL
+
+_iphlpapi.ConvertInterfaceAliasToLuid.argtypes = [
+    wintypes.LPCWSTR,
+    ctypes.POINTER(_NetLuid),
+]
+_iphlpapi.ConvertInterfaceAliasToLuid.restype = wintypes.DWORD
+_iphlpapi.ConvertInterfaceLuidToGuid.argtypes = [
+    ctypes.POINTER(_NetLuid),
+    ctypes.POINTER(_Guid),
+]
+_iphlpapi.ConvertInterfaceLuidToGuid.restype = wintypes.DWORD
+
+_setupapi.SetupDiGetClassDevsW.argtypes = [
+    ctypes.POINTER(_Guid),
+    wintypes.LPCWSTR,
+    wintypes.HWND,
+    wintypes.DWORD,
+]
+_setupapi.SetupDiGetClassDevsW.restype = wintypes.HANDLE
+_setupapi.SetupDiEnumDeviceInfo.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    ctypes.POINTER(_DevInfoData),
+]
+_setupapi.SetupDiEnumDeviceInfo.restype = wintypes.BOOL
+_setupapi.SetupDiOpenDevRegKey.argtypes = [
+    wintypes.HANDLE,
+    ctypes.POINTER(_DevInfoData),
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+]
+_setupapi.SetupDiOpenDevRegKey.restype = wintypes.HKEY
+_setupapi.SetupDiDestroyDeviceInfoList.argtypes = [wintypes.HANDLE]
+_setupapi.SetupDiDestroyDeviceInfoList.restype = wintypes.BOOL
+_setupapi.SetupDiGetDeviceRegistryPropertyW.argtypes = [
+    wintypes.HANDLE,
+    ctypes.POINTER(_DevInfoData),
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+    wintypes.LPVOID,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+]
+_setupapi.SetupDiGetDeviceRegistryPropertyW.restype = wintypes.BOOL
+
+_cfgmgr32.CM_Uninstall_DevNode.argtypes = [wintypes.DWORD, wintypes.ULONG]
+_cfgmgr32.CM_Uninstall_DevNode.restype = wintypes.DWORD
+
+_advapi32.RegQueryValueExW.argtypes = [
+    wintypes.HKEY,
+    wintypes.LPCWSTR,
+    wintypes.LPVOID,
+    ctypes.POINTER(wintypes.DWORD),
+    wintypes.LPVOID,
+    ctypes.POINTER(wintypes.DWORD),
+]
+_advapi32.RegQueryValueExW.restype = wintypes.LONG
+_advapi32.RegCloseKey.argtypes = [wintypes.HKEY]
+_advapi32.RegCloseKey.restype = wintypes.LONG
+
+
+class ReadinessReason(enum.Enum):
+    READY = "ready"
+    PROCESS_EXITED = "process_exited"
+    VERSION_FAILED = "version_failed"
+    TUN_ABSENT = "tun_absent"
+    DEADLINE = "deadline"
+
+
+@dataclass(frozen=True)
+class Readiness:
+    ok: bool
+    reason: ReadinessReason
+
+
+def _quote_cmd(argv: list[str]) -> str:
+    parts: list[str] = []
+    for arg in argv:
+        if arg == "":
+            parts.append('""')
+            continue
+        if not any(ch in arg for ch in ' \t\n\v"'):
+            parts.append(arg)
+            continue
+        parts.append('"' + arg.replace('"', '\\"') + '"')
+    return " ".join(parts)
+
+
+def _as_handle(value: object) -> int:
+    raw = getattr(value, "value", value)
+    if raw is None:
+        return 0
+    return int(raw)
+
+
+def _close_handle(handle: int | None) -> None:
+    if not handle or handle == _INVALID_HANDLE:
+        return
+    _k32.CloseHandle(handle)
+
+
+def create_kill_on_close_job() -> int:
+    """Create a job that ends its processes when the last job handle closes."""
+    job = _k32.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    info = _JobExtendedLimit()
+    info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    ok = _k32.SetInformationJobObject(
+        job,
+        JobObjectExtendedLimitInformation,
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+    )
+    if not ok:
+        err = ctypes.get_last_error()
+        _close_handle(job)
+        raise ctypes.WinError(err)
+    return int(job)
+
+
+def job_limit_flags(job: int) -> int:
+    info = _JobExtendedLimit()
+    returned = wintypes.DWORD()
+    ok = _k32.QueryInformationJobObject(
+        job,
+        JobObjectExtendedLimitInformation,
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+        ctypes.byref(returned),
+    )
+    if not ok:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return int(info.BasicLimitInformation.LimitFlags)
+
+
+def tun_adapter_present(name: str = TUN_INTERFACE_NAME) -> bool:
+    """True when a network interface alias exists. Does not create or change one."""
+    if sys.platform != "win32":
+        return False
+    luid = _NetLuid()
+    status = _iphlpapi.ConvertInterfaceAliasToLuid(str(name), ctypes.byref(luid))
+    return int(status) == 0
+
+
+def _guid_text(guid: _Guid) -> str:
+    raw = bytes(guid.Data4)
+    return "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}" % (
+        int(guid.Data1),
+        int(guid.Data2),
+        int(guid.Data3),
+        raw[0],
+        raw[1],
+        raw[2],
+        raw[3],
+        raw[4],
+        raw[5],
+        raw[6],
+        raw[7],
+    )
+
+
+def _alias_guid_text(name: str) -> str | None:
+    luid = _NetLuid()
+    if int(_iphlpapi.ConvertInterfaceAliasToLuid(name, ctypes.byref(luid))) != 0:
+        return None
+    guid = _Guid()
+    if int(_iphlpapi.ConvertInterfaceLuidToGuid(ctypes.byref(luid), ctypes.byref(guid))) != 0:
+        return None
+    return _guid_text(guid)
+
+
+def _reg_sz(key: int, value_name: str) -> str:
+    buf = ctypes.create_unicode_buffer(80)
+    size = wintypes.DWORD(ctypes.sizeof(buf))
+    kind = wintypes.DWORD()
+    status = _advapi32.RegQueryValueExW(
+        key,
+        value_name,
+        None,
+        ctypes.byref(kind),
+        ctypes.cast(buf, wintypes.LPVOID),
+        ctypes.byref(size),
+    )
+    if int(status) != 0:
+        return ""
+    return str(buf.value or "")
+
+
+def cascade_devinst(name: str = TUN_INTERFACE_NAME) -> int | None:
+    """DevInst for the named adapter, or None. Read-only: does not remove it."""
+    if sys.platform != "win32" or not tun_adapter_present(name):
+        return None
+    want = _alias_guid_text(name)
+    if not want:
+        return None
+    want_key = want.casefold()
+    devs = _setupapi.SetupDiGetClassDevsW(
+        ctypes.byref(_GUID_DEVCLASS_NET),
+        None,
+        None,
+        _DIGCF_PRESENT,
+    )
+    if not devs or devs == _INVALID_HANDLE:
+        return None
+    try:
+        index = 0
+        while index < 256:
+            info = _DevInfoData()
+            info.cbSize = ctypes.sizeof(_DevInfoData)
+            if not _setupapi.SetupDiEnumDeviceInfo(devs, index, ctypes.byref(info)):
+                break
+            index += 1
+            key = _setupapi.SetupDiOpenDevRegKey(
+                devs,
+                ctypes.byref(info),
+                _DICS_FLAG_GLOBAL,
+                0,
+                _DIREG_DRV,
+                _KEY_READ,
+            )
+            if not key or key == _INVALID_HANDLE:
+                continue
+            try:
+                instance = _reg_sz(int(key), "NetCfgInstanceId")
+            finally:
+                _advapi32.RegCloseKey(key)
+            if instance.casefold() == want_key:
+                return int(info.DevInst)
+    finally:
+        _setupapi.SetupDiDestroyDeviceInfoList(devs)
+    return None
+
+
+def _uninstall_named_adapter(name: str) -> None:
+    devinst = cascade_devinst(name)
+    if devinst is None:
+        return
+    _cfgmgr32.CM_Uninstall_DevNode(int(devinst), 0)
+
+
+def _inherit_sa() -> _SecurityAttributes:
+    sa = _SecurityAttributes()
+    sa.nLength = ctypes.sizeof(sa)
+    sa.bInheritHandle = True
+    return sa
+
+
+def _nul_handle(access: int, sa: _SecurityAttributes) -> int:
+    handle = _k32.CreateFileW(
+        "NUL",
+        access,
+        _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+        ctypes.byref(sa),
+        _OPEN_EXISTING,
+        0,
+        None,
+    )
+    if not handle or handle == _INVALID_HANDLE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return int(handle)
+
+
+class EngineSupervisor:
+    """One sing-box process, one process handle, killed when the job handle closes."""
+
+    def __init__(self) -> None:
+        self.job_handle: int | None = None
+        self.process_handle: int | None = None
+        self.pid: int | None = None
+        self.exit_code: int | None = None
+        self.stderr_lines: list[str] = []
+        self.api_port: int = 0
+        self.api_secret: str = ""
+        self._stderr_read: int | None = None
         self._lock = threading.Lock()
-        self._reader_started = False
+        self._waiter: threading.Thread | None = None
 
-    def ensure_reader(self) -> None:
+    def alive(self) -> bool:
+        handle = self.process_handle
+        if not handle:
+            return False
+        code = wintypes.DWORD()
+        if not _k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        value = int(code.value)
+        if value == _STILL_ACTIVE:
+            return True
         with self._lock:
-            if self._reader_started:
-                return
-            self._reader_started = True
-            threading.Thread(target=self._read, daemon=True).start()
+            if self.exit_code is None:
+                self.exit_code = value
+        return False
 
-    def _read(self) -> None:
-        buf = ""
+    def spawn(self, argv: list[str]) -> None:
+        """Start argv inside a kill-on-close job. Does not start a TUN by itself."""
+        if self.process_handle or self.job_handle:
+            raise RuntimeError("supervisor already owns a process")
+        self.job_handle = create_kill_on_close_job()
+        try:
+            self._spawn_in_job(argv)
+        except Exception:
+            self.stop()
+            raise
+
+    def start_singbox(self, config_path: Path, *, port: int, secret: str) -> None:
+        self.api_port = int(port)
+        self.api_secret = str(secret)
+        exe = ensure_engine()
+        self.spawn([str(exe), "run", "-c", str(config_path)])
+
+    def _spawn_in_job(self, argv: list[str]) -> None:
+        sa = _inherit_sa()
+        read_h = wintypes.HANDLE()
+        write_h = wintypes.HANDLE()
+        if not _k32.CreatePipe(ctypes.byref(read_h), ctypes.byref(write_h), ctypes.byref(sa), 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not _k32.SetHandleInformation(read_h, _HANDLE_FLAG_INHERIT, 0):
+            err = ctypes.get_last_error()
+            _close_handle(_as_handle(read_h))
+            _close_handle(_as_handle(write_h))
+            raise ctypes.WinError(err)
+        self._stderr_read = _as_handle(read_h)
+        stdin_h = _nul_handle(_GENERIC_READ, sa)
+        stdout_h = _nul_handle(_GENERIC_WRITE, sa)
+        startup = _StartupInfoW()
+        startup.cb = ctypes.sizeof(startup)
+        startup.dwFlags = _STARTF_USESTDHANDLES
+        startup.hStdInput = stdin_h
+        startup.hStdOutput = stdout_h
+        startup.hStdError = write_h
+        process_info = _ProcessInformation()
+        command = ctypes.create_unicode_buffer(_quote_cmd(argv))
+        flags = _CREATE_SUSPENDED | _CREATE_NO_WINDOW | _CREATE_UNICODE_ENVIRONMENT
+        created = False
+        try:
+            ok = _k32.CreateProcessW(
+                None,
+                command,
+                None,
+                None,
+                True,
+                flags,
+                None,
+                None,
+                ctypes.byref(startup),
+                ctypes.byref(process_info),
+            )
+            if not ok:
+                raise ctypes.WinError(ctypes.get_last_error())
+            created = True
+            self.process_handle = _as_handle(process_info.hProcess)
+            self.pid = int(process_info.dwProcessId)
+            if not _k32.AssignProcessToJobObject(self.job_handle, self.process_handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            resumed = _k32.ResumeThread(process_info.hThread)
+            if int(resumed) == _WAIT_INFINITE:
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            _close_handle(_as_handle(write_h))
+            _close_handle(stdin_h)
+            _close_handle(stdout_h)
+            if created:
+                _close_handle(_as_handle(process_info.hThread))
+        self._waiter = threading.Thread(
+            target=self._waiter_main,
+            name="cascade-engine-wait",
+            daemon=True,
+        )
+        self._waiter.start()
+
+    def _remember_stderr(self, text: str) -> None:
+        line = text.strip()
+        if not line:
+            return
+        with self._lock:
+            self.stderr_lines.append(line)
+            del self.stderr_lines[:-_STDERR_KEEP]
+
+    def _drain_stderr(self) -> None:
+        handle = self._stderr_read
+        if not handle:
+            return
+        buf = ctypes.create_string_buffer(4096)
+        pending = b""
         try:
             while True:
-                line = self.stream.readline()
-                if not line:
-                    if self.ready.is_set():
-                        return
-                    if self.proc is not None and self.proc.poll() is not None:
-                        return
-                    time.sleep(0.05)
-                    continue
-                piece = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
-                buf += piece
-                self.log_text = (self.log_text + piece)[-8000:]
-                if not self.ready.is_set() and log_shows_engine_ready(buf):
-                    self.ready.set()
-                    if not self.keep_draining:
-                        return
-        except BaseException as exc:
-            self.errors.append(exc)
-            self.ready.set()
+                got = wintypes.DWORD()
+                ok = _k32.ReadFile(handle, buf, 4096, ctypes.byref(got), None)
+                if not ok or int(got.value) == 0:
+                    break
+                pending += buf.raw[: int(got.value)]
+                while b"\n" in pending:
+                    raw, pending = pending.split(b"\n", 1)
+                    self._remember_stderr(raw.decode("utf-8", errors="replace"))
+            if pending.strip():
+                self._remember_stderr(pending.decode("utf-8", errors="replace"))
+        finally:
+            _close_handle(handle)
+            self._stderr_read = None
+
+    def _waiter_main(self) -> None:
+        self._drain_stderr()
+        handle = self.process_handle
+        if not handle:
+            return
+        _k32.WaitForSingleObject(handle, _WAIT_INFINITE)
+        code = wintypes.DWORD()
+        if _k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            with self._lock:
+                self.exit_code = int(code.value)
+
+    def failure_detail(self) -> str:
+        with self._lock:
+            lines = list(self.stderr_lines)
+        if not lines:
+            return ""
+        return redact_text(lines[-1])[:180]
+
+    def stop(self) -> None:
+        job = self.job_handle
+        self.job_handle = None
+        if job:
+            _close_handle(job)
+        waiter = self._waiter
+        if waiter is not None and waiter is not threading.current_thread():
+            waiter.join(timeout=8)
+        handle = self.process_handle
+        if handle and self.alive():
+            _k32.TerminateProcess(handle, 1)
+            _k32.WaitForSingleObject(handle, 3000)
+            self.alive()
+        if handle:
+            _close_handle(handle)
+            self.process_handle = None
+        stderr = self._stderr_read
+        self._stderr_read = None
+        if stderr:
+            _close_handle(stderr)
 
 
-_drain_lock = threading.Lock()
-_drains: dict[int, _StderrDrain] = {}
-last_engine_error = ""
+def reserve_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
-def _drain_for(
-    stream: IO[bytes],
-    proc: subprocess.Popen | None,
-    keep_draining: bool,
-) -> _StderrDrain:
-    if proc is None:
-        drain = _StderrDrain(stream, None, keep_draining)
-        drain.ensure_reader()
-        return drain
-    key = id(proc)
-    with _drain_lock:
-        drain = _drains.get(key)
-        if drain is None:
-            drain = _StderrDrain(stream, proc, keep_draining)
-            _drains[key] = drain
-        elif keep_draining:
-            drain.keep_draining = True
-    drain.ensure_reader()
-    return drain
+def attach_clash_api(config_path: Path, *, port: int, secret: str) -> None:
+    """Point experimental.clash_api at loopback. Does not set tun.stack."""
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError("config is not an object")
+    experimental = data.get("experimental")
+    if not isinstance(experimental, dict):
+        experimental = {}
+    experimental["clash_api"] = {
+        "external_controller": f"127.0.0.1:{int(port)}",
+        "secret": str(secret),
+    }
+    data["experimental"] = experimental
+    for inbound in data.get("inbounds") or []:
+        if isinstance(inbound, dict):
+            inbound.pop("stack", None)
+    config_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def _drop_drain(proc: subprocess.Popen | None) -> None:
-    if proc is None:
-        return
-    with _drain_lock:
-        _drains.pop(id(proc), None)
+def clash_version_ok(port: int, secret: str) -> bool:
+    """GET /version on loopback. True only for HTTP 200 with the bearer secret."""
+    if port <= 0 or port > 65535 or not secret:
+        return False
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{int(port)}/version",
+        headers={"Authorization": f"Bearer {secret}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=0.4) as response:
+            return int(response.status) == 200
+    except (OSError, urllib.error.URLError, ValueError):
+        return False
 
 
-def wait_for_engine_ready(
-    stream: IO[bytes],
-    timeout: float = 20.0,
+def wait_until_ready(
+    supervisor: EngineSupervisor,
+    timeout: float = READY_DEADLINE_SEC,
     *,
-    keep_draining: bool = False,
-    proc: subprocess.Popen | None = None,
-) -> str:
-    """Wait up to timeout for the engine log to show it started.
-
-    One reader owns stderr for a given process. A later wait on that process
-    does not open the pipe again: if the ready line was already seen, return
-    "ready" immediately; otherwise wait on the same signal.
-
-    Returns "ready" if the ready log appeared, "starting" if the process is
-    still running (or unknown) after timeout, "dead" if it has exited.
-    Does not kill the process.
-    """
-    drain = _drain_for(stream, proc, keep_draining)
-    if drain.ready.is_set():
-        if drain.errors:
-            raise RuntimeError("engine log closed") from drain.errors[0]
-        return "ready"
+    adapter_up: Callable[[], bool] | None = None,
+) -> Readiness:
+    """Ready when the process is alive, /version is 200, and the cascade adapter exists."""
+    adapter = adapter_up if adapter_up is not None else (lambda: tun_adapter_present(TUN_INTERFACE_NAME))
     deadline = time.monotonic() + timeout
+    saw_version = False
+    saw_adapter = False
     while time.monotonic() < deadline:
-        slice_t = min(0.2, deadline - time.monotonic())
-        if slice_t <= 0:
-            break
-        if drain.ready.wait(slice_t):
-            break
-        if proc is not None and proc.poll() is not None:
-            drain.ready.wait(0.2)
-            break
-    if drain.errors:
-        raise RuntimeError("engine log closed") from drain.errors[0]
-    if drain.ready.is_set():
-        return "ready"
-    if proc is not None and proc.poll() is not None:
-        _remember_engine_error(drain)
-        _drop_drain(proc)
-        return "dead"
-    return "starting"
-
-
-def _remember_engine_error(drain: _StderrDrain) -> None:
-    global last_engine_error
-    lines = [item.strip() for item in drain.log_text.splitlines() if item.strip()]
-    last_engine_error = (lines[-1] if lines else "")[:300]
-
-
-def engine_fail_text() -> str:
-    text = last_engine_error.strip()
-    return text or "engine exited before ready"
+        if not supervisor.alive():
+            return Readiness(False, ReadinessReason.PROCESS_EXITED)
+        saw_version = clash_version_ok(supervisor.api_port, supervisor.api_secret)
+        saw_adapter = bool(adapter())
+        if saw_version and saw_adapter:
+            return Readiness(True, ReadinessReason.READY)
+        time.sleep(0.05)
+    if not supervisor.alive():
+        return Readiness(False, ReadinessReason.PROCESS_EXITED)
+    if not saw_version:
+        return Readiness(False, ReadinessReason.VERSION_FAILED)
+    if not saw_adapter:
+        return Readiness(False, ReadinessReason.TUN_ABSENT)
+    return Readiness(False, ReadinessReason.DEADLINE)
 
 
 def list_engine_image_pids() -> list[int]:
@@ -509,8 +1075,6 @@ def list_engine_image_pids() -> list[int]:
     if not exe.is_file() or sys.platform != "win32":
         return []
     kernel32 = ctypes.windll.kernel32
-    from ctypes import wintypes
-
     th32cs_snapprocess = 0x00000002
     query_limited = 0x1000
     invalid = ctypes.c_void_p(-1).value
@@ -577,29 +1141,22 @@ def stop_engine_images(*, keep_pid: int | None = None) -> None:
             kernel32.CloseHandle(handle)
 
 
-def stop_engine(proc: subprocess.Popen | None) -> None:
-    _drop_drain(proc)
-    if proc is None:
-        return
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            proc.kill()
-            try:
-                proc.wait(timeout=3)
-            except Exception:
-                pass
-
-
 def drop_leftover_tun(*, apply: bool) -> tuple[tuple[str, ...], ...]:
+    """Drop cascade routes only when that adapter exists. No PowerShell."""
     commands = leftover_tun_commands()
     if not apply:
         return commands
+    if not tun_adapter_present(TUN_INTERFACE_NAME):
+        return ()
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and tun_adapter_present(TUN_INTERFACE_NAME):
+        time.sleep(0.05)
+    if not tun_adapter_present(TUN_INTERFACE_NAME):
+        return ()
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     for cmd in commands:
         subprocess.run(list(cmd), capture_output=True, check=False, creationflags=flags)
+    _uninstall_named_adapter(TUN_INTERFACE_NAME)
     return commands
 
 
@@ -611,13 +1168,7 @@ def build_singbox_config(
     lan_direct: bool = False,
 ) -> dict:
     server_cidr = server_direct_cidr(profile.host)
-    rules: list[dict] = [
-        {
-            "action": "sniff",
-            "timeout": "300ms",
-            "sniffer": ["tls", "http", "quic"],
-        },
-    ]
+    rules: list[dict] = []
     if server_cidr:
         rules.append({"ip_cidr": [server_cidr], "outbound": "direct"})
     if lan_direct:
@@ -648,7 +1199,7 @@ def build_singbox_config(
     if server_cidr is None:
         proxy["domain_resolver"] = "local"
     return {
-        "log": {"level": "info", "timestamp": True},
+        "log": {"level": "warn", "timestamp": True},
         "dns": {"servers": [{"type": "local", "tag": "local"}]},
         "inbounds": [
             {
@@ -767,50 +1318,3 @@ def write_runtime_config(
     return dest
 
 
-def start_engine(config_path: Path) -> subprocess.Popen:
-    exe = ensure_engine()
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return subprocess.Popen(
-        [str(exe), "run", "-c", str(config_path)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        creationflags=flags,
-    )
-
-
-started_engine_proc: subprocess.Popen | None = None
-
-
-def start_engine_when_ready(
-    config_path: Path,
-    *,
-    path_ready: bool,
-    apply_cleanup: bool = True,
-) -> str:
-    """Start sing-box and wait up to 20s. Returns "ready" | "starting" | "dead".
-
-    The live Popen is left on started_engine_proc when the process is still alive.
-    A still-running engine is not killed after the wait.
-    """
-    global started_engine_proc
-    if not may_steal_default_route(path_ready=path_ready):
-        raise RuntimeError("path is not ready")
-    proc = start_engine(config_path)
-    started_engine_proc = proc
-    try:
-        if proc.stderr is None:
-            raise RuntimeError("engine has no log")
-        status = wait_for_engine_ready(proc.stderr, keep_draining=True, proc=proc)
-        if status == "ready" and proc.poll() is not None:
-            status = "dead"
-        if status == "dead":
-            stop_engine(proc)
-            drop_leftover_tun(apply=apply_cleanup)
-            started_engine_proc = None
-            return "dead"
-        return status
-    except Exception:
-        stop_engine(proc)
-        drop_leftover_tun(apply=apply_cleanup)
-        started_engine_proc = None
-        raise
