@@ -1160,7 +1160,10 @@ class _ShellExecuteInfo(ctypes.Structure):
 
 _SEE_MASK_NOCLOSEPROCESS = 0x00000040
 _SEE_MASK_NOASYNC = 0x00000100
+_SEE_MASK_FLAG_NO_UI = 0x00000400
+_GA_ROOT = 2
 _WAIT_TIMEOUT = 0x00000102
+_STILL_RUNNING = 259
 
 
 def elevation_started(inst_app: int) -> bool:
@@ -1168,10 +1171,29 @@ def elevation_started(inst_app: int) -> bool:
     return int(inst_app) > 32
 
 
-def request_install_helper(owner_hwnd: int = 0) -> bool:
-    """Show the real system approval dialog and wait until that process exits.
+def consent_execute_mask() -> int:
+    """Keep the process handle. NOASYNC and NO_UI return without a visible approval."""
+    return _SEE_MASK_NOCLOSEPROCESS
 
-    Must run on the window thread. A background call returns without a dialog.
+
+def elevation_owner_hwnd(window_id: int) -> int:
+    """Top-level owner. Tk's own id is a child, and a child owner hides the approval."""
+    if not window_id:
+        return 0
+    root = int(ctypes.windll.user32.GetAncestor(int(window_id), _GA_ROOT) or 0)
+    return root or int(window_id)
+
+
+def shell_execute_info_size() -> int:
+    return ctypes.sizeof(_ShellExecuteInfo)
+
+
+def request_install_helper(owner_hwnd: int = 0) -> bool:
+    """Show the real system approval and wait until the elevated register exits.
+
+    Must run on the window thread. NOASYNC skips the dialog and can report success
+    without an elevated process. If Windows elevates with no prompt, the process
+    still runs and this waits for it.
     """
     if getattr(sys, "frozen", False):
         exe = str(Path(sys.executable).resolve())
@@ -1180,10 +1202,15 @@ def request_install_helper(owner_hwnd: int = 0) -> bool:
         exe = sys.executable
         script = str(Path(__file__).resolve().parent / "app.py")
         params = f'"{script}" --install-helper'
+    owner = elevation_owner_hwnd(owner_hwnd)
+    if owner:
+        user32 = ctypes.windll.user32
+        user32.AllowSetForegroundWindow(0xFFFFFFFF)
+        user32.SetForegroundWindow(owner)
     info = _ShellExecuteInfo()
-    info.cbSize = ctypes.sizeof(info)
-    info.fMask = _SEE_MASK_NOCLOSEPROCESS | _SEE_MASK_NOASYNC
-    info.hwnd = owner_hwnd
+    info.cbSize = shell_execute_info_size()
+    info.fMask = consent_execute_mask()
+    info.hwnd = owner
     info.lpVerb = "runas"
     info.lpFile = exe
     info.lpParameters = params
@@ -1199,8 +1226,13 @@ def request_install_helper(owner_hwnd: int = 0) -> bool:
     if not handle:
         return False
     kernel32 = ctypes.windll.kernel32
+    code = wintypes.DWORD()
     try:
         waited = kernel32.WaitForSingleObject(handle, 120_000)
+        if int(waited) == _WAIT_TIMEOUT:
+            return False
+        if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) == 0:
+            return False
     finally:
         kernel32.CloseHandle(handle)
-    return int(waited) != _WAIT_TIMEOUT
+    return int(code.value) == 0 and int(code.value) != _STILL_RUNNING

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import socket
 import subprocess
@@ -16,7 +17,10 @@ from engine_helper import (
     EngineSession,
     current_user_sam,
     handle_message,
+    consent_execute_mask,
+    elevation_owner_hwnd,
     elevation_started,
+    shell_execute_info_size,
     helper_task_xml,
     run_dir_acl_args,
     secret_acl_args,
@@ -180,6 +184,13 @@ def main() -> int:
     expect(elevation_started(31) is False, "shell error did not start install")
     expect(elevation_started(32) is False, "code 32 did not start install")
     expect(elevation_started(42) is True, "a real launch is above 32")
+    mask = consent_execute_mask()
+    expect(mask == 0x40, "consent mask only keeps the process handle")
+    expect(mask & 0x100 == 0, "NOASYNC hides the system approval")
+    expect(mask & 0x400 == 0, "NO_UI hides the system approval")
+    expect(elevation_owner_hwnd(0) == 0, "no window does not invent an owner")
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        expect(shell_execute_info_size() == 112, "64-bit consent struct")
     expect("<UserId>S-1-5-18</UserId>" in xml, "SYSTEM account")
     expect(not task_xml_matches(xml.replace("<LogonTrigger>", "<IdleTrigger>").replace("</LogonTrigger>", "</IdleTrigger>")), "missing logon trigger")
     expect(not task_xml_matches(xml.replace("PT0S", "PT72H")), "72h limit is not current")
@@ -260,9 +271,13 @@ def main() -> int:
     expect("return wait_for_helper(" in run_existing, "True only when helper accepts")
     req = _method(helper_src, "request_install_helper")
     expect("ShellExecuteExW" in req, "consent dialog is ShellExecuteEx")
+    expect('lpVerb = "runas"' in req, "verb is runas")
+    expect("consent_execute_mask()" in req, "runas uses the consent mask")
+    expect("_SEE_MASK_NOASYNC" not in req, "NOASYNC is not applied to runas")
+    expect("elevation_owner_hwnd" in req, "owner is the top-level window")
     expect("elevation_started" in req, "a failed consent launch is not success")
+    expect("GetExitCodeProcess" in req, "unelevated or failed register is not success")
     expect("ShellExecuteW(" not in req, "unchecked ShellExecuteW is gone")
-    expect("owner_hwnd" in req, "consent dialog has the window as owner")
     expect("helper_task_exists" not in req, "caller decides when to re-register")
     app_src = ROOT.joinpath("app.py").read_text(encoding="utf-8")
     connect = _method(app_src, "connect")
