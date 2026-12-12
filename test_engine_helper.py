@@ -18,6 +18,7 @@ from engine_helper import (
     current_user_sam,
     handle_message,
     consent_execute_mask,
+    elevation_owner_from_ancestor,
     elevation_owner_hwnd,
     elevation_started,
     shell_execute_info_size,
@@ -173,10 +174,11 @@ def main() -> int:
             )
         finally:
             set_helper_root(None)
-    xml = helper_task_xml()
+    xml = helper_task_xml(r"CASCADE-TEST\user")
     expect(task_xml_matches(xml), "generated task xml matches")
-    expect("<LogonType>ServiceAccount</LogonType>" in xml, "service logon, not interactive")
-    expect("HighestAvailable" not in xml, "service account is not an interactive highest token")
+    expect("<LogonType>S4U</LogonType>" in xml, "s4u logon runs in the user session")
+    expect("<RunLevel>HighestAvailable</RunLevel>" in xml, "logon task can create the adapter")
+    expect("ServiceAccount" not in xml, "not a session 0 service")
     expect("<LogonTrigger>" in xml, "starts at logon")
     expect("InteractiveToken" not in xml, "no interactive highest token")
     expect(elevation_started(0) is False, "no process is not a consent launch")
@@ -189,9 +191,11 @@ def main() -> int:
     expect(mask & 0x100 == 0, "NOASYNC hides the system approval")
     expect(mask & 0x400 == 0, "NO_UI hides the system approval")
     expect(elevation_owner_hwnd(0) == 0, "no window does not invent an owner")
+    expect(elevation_owner_from_ancestor(10, 0) == 0, "a failed root lookup does not keep the child hwnd")
+    expect(elevation_owner_from_ancestor(10, 99) == 99, "the top-level hwnd is the owner")
     if ctypes.sizeof(ctypes.c_void_p) == 8:
         expect(shell_execute_info_size() == 112, "64-bit consent struct")
-    expect("<UserId>S-1-5-18</UserId>" in xml, "SYSTEM account")
+    expect(r"CASCADE-TEST\user" in xml, "logon task is the installing user")
     expect(not task_xml_matches(xml.replace("<LogonTrigger>", "<IdleTrigger>").replace("</LogonTrigger>", "</IdleTrigger>")), "missing logon trigger")
     expect(not task_xml_matches(xml.replace("PT0S", "PT72H")), "72h limit is not current")
     battery_block = xml.replace(
@@ -202,11 +206,10 @@ def main() -> int:
         "<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>",
     )
     expect(not task_xml_matches(battery_block), "battery block is not current")
-    interactive = xml.replace("ServiceAccount", "InteractiveToken").replace(
-        "<UserId>S-1-5-18</UserId>",
-        "<UserId>S-1-5-21-0-0-0-1000</UserId>",
-    )
+    interactive = xml.replace("<LogonType>S4U</LogonType>", "<LogonType>InteractiveToken</LogonType>")
     expect(not task_xml_matches(interactive), "interactive principal cannot start at logon")
+    service = xml.replace("<LogonType>S4U</LogonType>", "<LogonType>ServiceAccount</LogonType>")
+    expect(not task_xml_matches(service), "service account xml is not the user logon task")
     expect("<Password>" not in xml, "task xml has no password")
     expect("helper.secret" not in xml, "task xml has no secret path")
     expect("unit-test-helper-auth" not in xml, "task xml has no test secret")
@@ -216,7 +219,7 @@ def main() -> int:
     expect("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" in xml, "no 72h limit")
     expect("PT72H" not in xml, "72h limit is absent")
     expect("<RestartOnFailure>" in xml, "restart on failure")
-    expect("S-1-5-18" in xml, "SYSTEM principal")
+    expect("S-1-5-18" not in xml, "logon principal is not the system account")
     expect("--engine-helper" in xml, "helper flag")
     expect(not task_xml_matches("<ExecutionTimeLimit>PT72H</ExecutionTimeLimit>"), "old limit is not current")
     args = task_register_args(Path(r"C:\Temp\cascade-task.xml"))
@@ -295,8 +298,10 @@ def main() -> int:
     )
     expect("retire_other_helper" in ensure, "old helper is quit before restart")
     expect("request_install_helper" in ensure, "stale task is re-registered")
-    call_at = ensure.find("request_install_helper")
-    expect("_ask_on_main" in ensure[max(0, call_at - 180) : call_at], "consent runs on the window thread")
+    expect(ensure.find("ask_yes") < ensure.find("_after_modal"), "yes returns before elevation is scheduled")
+    expect("_ask_on_main" not in ensure[ensure.find("_after_modal") :], "elevation is not inside the yes callback")
+    after = _method(app_src, "_after_modal")
+    expect("after_idle" in after, "elevation waits until the yes dialog is gone")
     expect("helper_task_exists" not in ensure, "existing task is not a hard stop")
     expect("start_engine" not in ensure, "GUI does not start sing-box")
     expect("recover_stale_path" in ensure, "stale tun recovered before watch")

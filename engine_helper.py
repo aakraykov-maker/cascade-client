@@ -130,8 +130,15 @@ def _quote_task_arg(part: str) -> str:
     return part
 
 
-def helper_task_xml() -> str:
-    """Task definition only. No secret and no config path."""
+def helper_task_xml(account: str | None = None) -> str:
+    """Task definition only. No secret and no config path.
+
+    S4U plus highest runs at this user's logon, in that session, without a
+    stored password. A service-account task stays in session 0 and does not
+    come up for the logged-on user.
+    """
+    user = current_user_sam() if account is None else account
+    user_xml = _xml_escape(user.strip())
     command = helper_command()
     exe = _xml_escape(command[0])
     args = _xml_escape(" ".join(_quote_task_arg(part) for part in command[1:]))
@@ -142,13 +149,15 @@ def helper_task_xml() -> str:
   </RegistrationInfo>
   <Principals>
     <Principal id="Author">
-      <UserId>S-1-5-18</UserId>
-      <LogonType>ServiceAccount</LogonType>
+      <UserId>{user_xml}</UserId>
+      <LogonType>S4U</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
     </Principal>
   </Principals>
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
+      <UserId>{user_xml}</UserId>
     </LogonTrigger>
   </Triggers>
   <Settings>
@@ -186,11 +195,13 @@ def task_xml_matches(xml: str) -> bool:
     folded = "".join(xml.split()).casefold()
     if "<logontrigger>" not in folded:
         return False
-    if "<logontype>serviceaccount</logontype>" not in folded:
+    if "<logontype>s4u</logontype>" not in folded:
         return False
-    if "interactivetoken" in folded:
+    if "<runlevel>highestavailable</runlevel>" not in folded:
         return False
-    if "<userid>s-1-5-18</userid>" not in folded:
+    if "interactivetoken" in folded or "serviceaccount" in folded:
+        return False
+    if "<userid>s-1-5-18</userid>" in folded:
         return False
     if "<disallowstartifonbatteries>false</disallowstartifonbatteries>" not in folded:
         return False
@@ -463,7 +474,10 @@ def try_run_existing_task() -> bool:
 def install_helper_elevated() -> int:
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if not ensure_install_secret():
-        print("helper secret acl failed", file=sys.stderr)
+        helper_logger().error("helper secret acl failed")
+        return 1
+    if not current_user_sam().strip():
+        helper_logger().error("task account missing")
         return 1
     xml_file = tempfile.NamedTemporaryFile(
         prefix="cascade-task-", suffix=".xml", delete=False
@@ -484,8 +498,7 @@ def install_helper_elevated() -> int:
         except OSError:
             pass
     if created.returncode != 0:
-        err = (created.stderr or created.stdout or b"").decode("utf-8", errors="replace")
-        print(err[:400], file=sys.stderr)
+        helper_logger().error("schtasks create code=%s", int(created.returncode))
         return 1
     if not task_definition_current():
         print("helper task xml was not registered", file=sys.stderr)
@@ -1176,12 +1189,24 @@ def consent_execute_mask() -> int:
     return _SEE_MASK_NOCLOSEPROCESS
 
 
-def elevation_owner_hwnd(window_id: int) -> int:
-    """Top-level owner. Tk's own id is a child, and a child owner hides the approval."""
+def elevation_owner_from_ancestor(window_id: int, ancestor: int) -> int:
+    """Use only the top-level hwnd. A child owner makes Windows skip the shield."""
     if not window_id:
         return 0
-    root = int(ctypes.windll.user32.GetAncestor(int(window_id), _GA_ROOT) or 0)
-    return root or int(window_id)
+    return int(ancestor or 0)
+
+
+def _top_level_hwnd(window_id: int) -> int:
+    user32 = ctypes.windll.user32
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    return int(user32.GetAncestor(wintypes.HWND(window_id), _GA_ROOT) or 0)
+
+
+def elevation_owner_hwnd(window_id: int) -> int:
+    if not window_id:
+        return 0
+    return elevation_owner_from_ancestor(int(window_id), _top_level_hwnd(int(window_id)))
 
 
 def shell_execute_info_size() -> int:
@@ -1219,6 +1244,7 @@ def request_install_helper(owner_hwnd: int = 0) -> bool:
     shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_ShellExecuteInfo)]
     shell32.ShellExecuteExW.restype = wintypes.BOOL
     if not shell32.ShellExecuteExW(ctypes.byref(info)):
+        helper_logger().error("ShellExecuteExW code=%s", int(ctypes.get_last_error()))
         return False
     if not elevation_started(int(info.hInstApp or 0)):
         return False

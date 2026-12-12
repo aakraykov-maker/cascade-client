@@ -614,6 +614,24 @@ class Controller:
         done.wait()
         return box[0] if box else None
 
+    def _after_modal(self, fn):
+        """Run fn on a later UI turn, after the Yes dialog has released its grab."""
+        box: list = []
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                box.append(fn())
+            finally:
+                done.set()
+
+        def later() -> None:
+            self.root.after_idle(run)
+
+        self._post_ui(later)
+        done.wait()
+        return box[0] if box else None
+
     def _watch_gui(self) -> None:
         helper_call({"op": "watch", "pid": os.getpid()}, timeout=3.0, retry=False)
 
@@ -632,7 +650,7 @@ class Controller:
         accepted = self._ask_on_main(lambda: self.ui.ask_yes(t("tun_admin", get_language())))
         if not accepted:
             raise ConnectCancelled()
-        launched = self._ask_on_main(
+        launched = self._after_modal(
             lambda: request_install_helper(int(self.root.winfo_id()))
         )
         if not launched or not wait_for_helper():

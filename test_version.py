@@ -97,6 +97,8 @@ def main() -> int:
     expect(is_newer("0.0.4betatest.16", "0.0.4betatest.15"), "betatest.16 newer than .15")
     expect(is_test_version("0.0.4betatest.17"), "0.0.4betatest.17 is test")
     expect(is_newer("0.0.4betatest.17", "0.0.4betatest.16"), "betatest.17 newer than .16")
+    expect(is_test_version("0.0.4betatest.18"), "0.0.4betatest.18 is test")
+    expect(is_newer("0.0.4betatest.18", "0.0.4betatest.17"), "betatest.18 newer than .17")
     expect(is_test_version("0.0.3test"), "digit then test")
     expect(is_test_version("0.0.2fixtest"), "fix then test")
     expect(not is_test_version("0.0.3beta"), "beta is not test")
