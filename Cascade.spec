@@ -28,6 +28,7 @@ a = Analysis(
         'updater',
         'payload_security',
         'engine_helper',
+        'connection',
         'client_log',
         'redact',
         'nacl',

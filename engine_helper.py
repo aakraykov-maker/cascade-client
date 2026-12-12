@@ -15,16 +15,21 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from client_log import helper_logger
+from connection import judge_health
 from engine import (
     READY_DEADLINE_SEC,
+    TUN_INTERFACE_NAME,
     EngineSupervisor,
     ReadinessReason,
     attach_clash_api,
     check_config,
+    clash_version_ok,
     drop_leftover_tun,
     may_steal_default_route,
+    read_clash_stats,
     reserve_loopback_port,
     stop_engine_images,
+    tun_adapter_present,
     wait_until_ready,
 )
 from redact import redact_text
@@ -429,7 +434,61 @@ def handle_message(session: EngineSession, message: object) -> dict:
             sup = session.supervisor
         running = sup is not None and sup.alive()
         return {"ok": True, "running": running}
+    if op == "stats":
+        return _stats_reply(session)
+    if op == "health":
+        return _health_reply(session)
     return {"ok": False, "error": "unknown op"}
+
+
+def _session_api(session: EngineSession) -> tuple[bool, int, str]:
+    with session._lock:
+        sup = session.supervisor
+        if sup is None:
+            return False, 0, ""
+        alive = sup.alive()
+        return alive, int(sup.api_port), str(sup.api_secret)
+
+
+def _stats_reply(session: EngineSession) -> dict:
+    """Numbers only. The bearer is not copied into the reply or the log."""
+    alive, port, secret = _session_api(session)
+    zeros = {
+        "ok": True,
+        "running": False,
+        "hiccup": False,
+        "up_bps": 0,
+        "down_bps": 0,
+        "upload_total": 0,
+        "download_total": 0,
+    }
+    if not alive:
+        return zeros
+    try:
+        stats = read_clash_stats(port, secret)
+    except OSError:
+        helper_logger().warning("clash stats unavailable")
+        return {
+            "ok": True,
+            "running": True,
+            "hiccup": True,
+            "up_bps": 0,
+            "down_bps": 0,
+            "upload_total": 0,
+            "download_total": 0,
+        }
+    return {"ok": True, "running": True, "hiccup": False, **stats}
+
+
+def _health_reply(session: EngineSession) -> dict:
+    alive, port, secret = _session_api(session)
+    if not alive:
+        verdict = judge_health(engine_alive=False, api_ok=False, adapter_present=False)
+    else:
+        api_ok = clash_version_ok(port, secret)
+        adapter = tun_adapter_present(TUN_INTERFACE_NAME)
+        verdict = judge_health(engine_alive=True, api_ok=api_ok, adapter_present=adapter)
+    return {"ok": True, "healthy": verdict.healthy, "reason": verdict.reason}
 
 
 def _serve_conn(session: EngineSession, conn: socket.socket) -> None:

@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
+from connection import parse_clash_connections, parse_clash_traffic
 from i18n import t
 from redact import redact_text
 from store import get_language
@@ -274,16 +275,33 @@ def lan_direct_cidrs(server_host: str) -> list[str]:
     return result
 
 
+_NET_DOWN = {50, 51, 64, 65, 100, 101, 10050, 10051, 10064, 10065}
+
+
+def probe_server_kind(host: str, port: int, timeout: float = 2.0) -> str:
+    """`up`, `unreachable` (link down), or `hiccup` (timeout or refusal). No TUN."""
+    target_host = str(host or "").strip()
+    try:
+        target_port = int(port)
+    except (TypeError, ValueError):
+        return "hiccup"
+    if not target_host or target_port <= 0 or target_port > 65535:
+        return "hiccup"
+    try:
+        with socket.create_connection((target_host, target_port), timeout=timeout):
+            return "up"
+    except socket.gaierror:
+        return "unreachable"
+    except OSError as exc:
+        codes = {getattr(exc, "winerror", None), getattr(exc, "errno", None)}
+        if codes & _NET_DOWN:
+            return "unreachable"
+        return "hiccup"
+
+
 def probe_server(host: str, port: int, timeout: float = 2.0) -> bool:
     """TCP reachability only. Does not start TUN or change routes."""
-    target = (str(host or "").strip(), int(port))
-    if not target[0] or target[1] <= 0 or target[1] > 65535:
-        return False
-    try:
-        with socket.create_connection(target, timeout=timeout):
-            return True
-    except OSError:
-        return False
+    return probe_server_kind(host, port, timeout=timeout) == "up"
 
 
 TUN_INTERFACE_NAME = "cascade"
@@ -1019,6 +1037,80 @@ def attach_clash_api(config_path: Path, *, port: int, secret: str) -> None:
         if isinstance(inbound, dict):
             inbound.pop("stack", None)
     config_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _clash_body(port: int, path: str, secret: str, *, timeout: float, limit: int) -> bytes:
+    """One Clash GET. The bearer stays on this socket and is never logged."""
+    sock = socket.create_connection(("127.0.0.1", int(port)), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        request = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{int(port)}\r\n"
+            f"Authorization: Bearer {secret}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        )
+        sock.sendall(request.encode("ascii"))
+        data = b""
+        while len(data) < limit + 4096:
+            try:
+                piece = sock.recv(2048)
+            except socket.timeout:
+                break
+            if not piece:
+                break
+            data += piece
+            head, sep, body = data.partition(b"\r\n\r\n")
+            if not sep:
+                continue
+            if path == "/traffic" and b"\n" in body:
+                break
+            for line in head.split(b"\r\n"):
+                if line.lower().startswith(b"content-length:"):
+                    try:
+                        need = int(line.split(b":", 1)[1].strip())
+                    except ValueError:
+                        need = 0
+                    if need >= 0 and len(body) >= min(need, limit):
+                        return _clash_checked(head, body[:limit])
+        head, sep, body = data.partition(b"\r\n\r\n")
+        if not sep:
+            raise OSError("clash stats unavailable")
+        return _clash_checked(head, body[:limit])
+    finally:
+        sock.close()
+
+
+def _clash_checked(head: bytes, body: bytes) -> bytes:
+    line = head.split(b"\r\n", 1)[0]
+    parts = line.split()
+    if len(parts) < 2 or parts[1] != b"200":
+        raise OSError("clash stats unavailable")
+    return body
+
+
+def read_clash_stats(port: int, secret: str, *, timeout: float = 0.8) -> dict[str, int]:
+    """Speed from /traffic and session bytes from /connections. No TUN."""
+    if port <= 0 or port > 65535 or not secret:
+        raise OSError("clash stats unavailable")
+    try:
+        traffic_raw = _clash_body(port, "/traffic", secret, timeout=timeout, limit=8192)
+        totals_raw = _clash_body(port, "/connections", secret, timeout=timeout, limit=262144)
+    except OSError:
+        raise OSError("clash stats unavailable") from None
+    traffic = parse_clash_traffic(traffic_raw)
+    totals = parse_clash_connections(totals_raw)
+    if traffic is None or totals is None:
+        raise OSError("clash stats unavailable")
+    up_bps, down_bps = traffic
+    download_total, upload_total = totals
+    return {
+        "up_bps": up_bps,
+        "down_bps": down_bps,
+        "upload_total": upload_total,
+        "download_total": download_total,
+    }
 
 
 def clash_version_ok(port: int, secret: str) -> bool:

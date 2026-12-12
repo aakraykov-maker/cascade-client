@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import queue
 import sys
 import threading
 import time
@@ -16,6 +17,17 @@ import tkinter as tk
 import store
 import version
 from client_log import gui_logger
+from connection import (
+    HEALTH_INTERVAL_SEC,
+    PROBE_INTERVAL_SEC,
+    STATS_INTERVAL_SEC,
+    STATUS_INTERVAL_SEC,
+    ConnectionMachine,
+    Phase,
+    format_session_line,
+    format_speed_line,
+    should_probe_idle,
+)
 from engine import (
     ProfileError,
     VlessProfile,
@@ -24,7 +36,7 @@ from engine import (
     ensure_engine,
     icon_path,
     parse_profile_text,
-    probe_server,
+    probe_server_kind,
     process_names,
     write_runtime_config,
 )
@@ -226,6 +238,15 @@ class Controller:
         self._stopping = False
         self._run_id = 0
         self._after_disconnect = None
+        self._ui_queue: queue.Queue = queue.Queue()
+        self.link = ConnectionMachine()
+        self._drop_reason = ""
+        self._detail_key = ""
+        self._detail_kind = ""
+        self._recovery_key = ""
+        self._watch_host = ""
+        self._watch_port = 0
+        self._destroy_posted = False
         self.ui.autostart_var.set(bool(self.settings.get("autostart", True)))
         self.ui.autoconnect_var.set(bool(self.settings.get("autoconnect", True)))
         self.ui.lan_direct_var.set(bool(self.settings.get("lan_direct", False)))
@@ -265,7 +286,8 @@ class Controller:
         root.bind("<Unmap>", self._on_root_unmap, add="+")
         root.bind("<Map>", self._on_root_map, add="+")
         self._ensure_always_tray()
-        root.after(500, self._tick_probe)
+        root.after(30, self._drain_ui)
+        root.after(int(PROBE_INTERVAL_SEC * 1000), self._tick_probe)
         skip_autoconnect = "--after-update" in sys.argv
         if (
             self.settings.get("autoconnect")
@@ -288,38 +310,94 @@ class Controller:
                 paths.append(path)
         self.ui.render_bypass(paths)
 
+    def _post_ui(self, callback) -> None:
+        self._ui_queue.put(callback)
+
+    def _drain_ui(self) -> None:
+        while True:
+            try:
+                callback = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback()
+            except Exception:
+                gui_logger().exception("ui callback")
+        try:
+            self.root.after(30, self._drain_ui)
+        except tk.TclError:
+            return
+
+    def _window_visible(self) -> bool:
+        if self._in_tray or self._quitting or self._taskbar_min:
+            return False
+        try:
+            state = str(self.root.state())
+        except tk.TclError:
+            return False
+        if state in {"iconic", "withdrawn", "icon"}:
+            return False
+        try:
+            return bool(self.root.winfo_viewable())
+        except tk.TclError:
+            return False
+
+    def _schedule_probe(self) -> None:
+        try:
+            self.root.after(int(PROBE_INTERVAL_SEC * 1000), self._tick_probe)
+        except tk.TclError:
+            return
+
     def _tick_probe(self) -> None:
         self._probe_token += 1
         token = self._probe_token
-        if self._busy or self.process is not None:
-            self.root.after(4000, self._tick_probe)
+        visible = self._window_visible()
+        if not should_probe_idle(
+            window_visible=visible,
+            busy=bool(self._busy),
+            tunnel_up=self.process is not None,
+        ):
+            self._schedule_probe()
             return
         item = active_profile(self.settings)
         if item is None:
             self.ui.set_reach_lamp(False, connecting=False)
-            self.root.after(4000, self._tick_probe)
+            self._schedule_probe()
             return
         try:
             profile = parse_profile_text(str(item.get("body") or ""))
         except Exception:
             self.ui.set_reach_lamp(False, connecting=False)
-            self.root.after(4000, self._tick_probe)
+            self._schedule_probe()
             return
         host, port = profile.host, profile.port
 
         def work() -> None:
-            ok = probe_server(host, port)
-            self.root.after(0, lambda: self._probe_done(token, ok))
+            kind = probe_server_kind(host, port)
+            self._post_ui(lambda: self._probe_done(token, kind))
 
         threading.Thread(target=work, daemon=True).start()
-        self.root.after(4000, self._tick_probe)
+        self._schedule_probe()
 
-    def _probe_done(self, token: int, ok: bool) -> None:
+    def _probe_done(self, token: int, kind: str) -> None:
         if token != self._probe_token:
             return
-        if self._busy or self.process is not None:
+        if not should_probe_idle(
+            window_visible=self._window_visible(),
+            busy=bool(self._busy),
+            tunnel_up=self.process is not None,
+        ):
             return
-        self.ui.set_reach_lamp(ok, connecting=False)
+        self.ui.set_reach_lamp(kind == "up", connecting=False)
+        action = self.link.note_probe(kind)
+        if action == "error":
+            self._show_detail("path_down", "error")
+            return
+        if action == "recovered":
+            self._show_detail("path_recovered", "ok")
+            return
+        if kind == "up" and self._detail_key == "path_down":
+            self._show_detail("path_recovered", "ok")
 
     def on_autostart(self) -> None:
         enabled = bool(self.ui.autostart_var.get())
@@ -337,9 +415,22 @@ class Controller:
         self._reapply_if_connected()
 
     def select_profile(self, pid: str) -> None:
+        pid = str(pid or "")
+        if not pid:
+            return
+        previous = str(self.settings.get("active_id") or "")
         self.settings["active_id"] = pid
         save_settings(self.settings)
         self.refresh_list()
+        if previous == pid:
+            return
+        if self.process is None or self._busy or self._stopping:
+            return
+        if self.link.phase is not Phase.CONNECTED:
+            self.link.phase = Phase.CONNECTED
+        self._after_disconnect = self.connect
+        self.ui.draw_connect("switching")
+        self.disconnect()
 
     def delete_profile(self, pid: str) -> None:
         pid = str(pid or "")
@@ -495,14 +586,18 @@ class Controller:
             return
         if not self._busy or self.process is not None:
             return
+        self._after_disconnect = None
+        self.link.cancel_attempt()
         self._run_id += 1
         run_id = self._run_id
         self._connect_lock_until = 0.0
+        self._stopping = True
+        self.ui.draw_connect("stopping")
         threading.Thread(target=self._cancel_connect_worker, args=(run_id,), daemon=True).start()
 
     def _cancel_connect_worker(self, run_id: int) -> None:
         self._stop_engine()
-        self.root.after(0, lambda rid=run_id: self._connect_failed(None, rid))
+        self._post_ui(lambda rid=run_id: self._connect_failed(None, rid))
 
     def _ask_on_main(self, fn):
         box: list = []
@@ -514,7 +609,7 @@ class Controller:
             finally:
                 done.set()
 
-        self.root.after(0, run)
+        self._post_ui(run)
         done.wait()
         return box[0] if box else None
 
@@ -559,11 +654,15 @@ class Controller:
             return
         if skip_live_tun():
             return
+        if self.link.request_connect() != "start":
+            return
         self._busy = True
         self._run_id += 1
         run_id = self._run_id
         self._connect_lock_until = time.monotonic() + CONNECT_CANCEL_LOCK_SEC
         self.ui.draw_connect("connecting")
+        self._show_detail("", "")
+        self._show_idle_stats()
         self._lamp_busy()
         bypass = list(self.settings.get("bypass_exes") or [])
         lan_direct = bool(self.settings.get("lan_direct", False))
@@ -649,46 +748,74 @@ class Controller:
         except ConnectCancelled:
             engine_thread.join()
             self._stop_engine()
-            self.root.after(0, lambda rid=run_id: self._connect_failed(None, rid))
+            self._post_ui(lambda rid=run_id: self._connect_failed(None, rid))
             return
         except Exception as exc:
             engine_thread.join()
             self._stop_engine()
-            self.root.after(0, lambda e=exc, rid=run_id: self._connect_failed(e, rid))
+            self._post_ui(lambda e=exc, rid=run_id: self._connect_failed(e, rid))
             return
         if run_id != self._run_id:
             self._stop_engine()
             return
-        self.root.after(0, lambda rid=run_id: self._connect_ok(rid))
+        host, port = profile.host, int(profile.port)
+        self._post_ui(lambda rid=run_id, h=host, p=port: self._connect_ok(rid, h, p))
 
-    def _connect_ok(self, run_id: int) -> None:
+    def _connect_ok(self, run_id: int, host: str = "", port: int = 0) -> None:
         if run_id != self._run_id:
             return
+        self.link.connect_succeeded(time.monotonic())
         self.process = True
         self._busy = False
+        self._stopping = False
         self._connect_lock_until = 0.0
+        self._watch_host = host
+        self._watch_port = int(port)
+        self._drop_reason = ""
+        self._show_detail("", "")
         self.ui.draw_connect("on")
         self.ui.set_reach_lamp(True, connecting=False)
+        self._show_current_stats()
+        self._arm_watch(run_id)
 
     def _connect_failed(self, exc: Exception | None, run_id: int) -> None:
         if run_id != self._run_id:
             return
+        if self.link.phase is Phase.CONNECTING:
+            if exc is None:
+                self.link.cancel_attempt()
+                self.link.stop_finished()
+            else:
+                self.link.connect_failed("connect_failed")
+        elif self.link.phase is Phase.DISCONNECTING:
+            self.link.pending = None
+            self.link.stop_finished()
         self._busy = False
+        self._stopping = False
         self.process = None
         self._connect_lock_until = 0.0
+        self.link.clear_stats()
         self.ui.draw_connect("off")
         self.ui.set_reach_lamp(False, connecting=False)
+        self._show_idle_stats()
         if exc is not None:
             self.ui.error(str(exc)[:400])
 
     def disconnect(self) -> None:
+        if self.link.phase is Phase.CONNECTED and not self._drop_reason:
+            if self._after_disconnect is not None:
+                self.link.begin_server_switch()
+            else:
+                self.link.request_disconnect()
         self._run_id += 1
         run_id = self._run_id
         self.process = None
         self._busy = True
         self._stopping = True
         self._connect_lock_until = 0.0
-        if self._after_disconnect is None:
+        if self._after_disconnect is None and not self._drop_reason:
+            self.ui.draw_connect("stopping")
+        elif self._drop_reason and self.ui._connect_state not in {"stopping", "switching"}:
             self.ui.draw_connect("stopping")
         threading.Thread(target=self._disconnect_worker, args=(run_id,), daemon=True).start()
 
@@ -700,21 +827,192 @@ class Controller:
                 cfg.unlink()
             except OSError:
                 pass
-        self.root.after(0, lambda rid=run_id: self._disconnect_done(rid))
+        self._post_ui(lambda rid=run_id: self._disconnect_done(rid))
 
     def _disconnect_done(self, run_id: int) -> None:
         if run_id != self._run_id:
             return
+        follow = self._after_disconnect
+        self._after_disconnect = None
+        reason = self._drop_reason
+        self._drop_reason = ""
+        if self.link.phase is Phase.DISCONNECTING:
+            self.link.pending = None
+            self.link.stop_finished()
         self.process = None
         self._busy = False
         self._stopping = False
         self._connect_lock_until = 0.0
-        self.ui.draw_connect("off")
-        self.ui.set_reach_lamp(False, connecting=False)
-        follow = self._after_disconnect
-        self._after_disconnect = None
-        if follow is not None:
+        self.link.clear_stats()
+        if follow is not None and not reason:
             follow()
+            return
+        self.ui.set_reach_lamp(False, connecting=False)
+        if reason:
+            self._show_lost(reason)
+        else:
+            self._show_detail("", "")
+            self.ui.draw_connect("off")
+        self._show_idle_stats()
+
+    def _show_detail(self, key: str, kind: str) -> None:
+        self._detail_key = key
+        self._detail_kind = kind
+        if key == "path_recovered":
+            self._recovery_key = key
+        elif kind == "error":
+            self._recovery_key = ""
+        elif not key:
+            self._recovery_key = ""
+        text = t(key, get_language()) if key else ""
+        self.ui.set_detail(text, kind=kind)
+
+    def _show_lost(self, reason_key: str) -> None:
+        self.ui.draw_connect("off")
+        self._show_detail(reason_key, "error")
+
+    def _show_idle_stats(self) -> None:
+        lang = get_language()
+        self.ui.set_traffic(format_speed_line(0, 0, lang), format_session_line(0, 0, 0, lang))
+
+    def _show_current_stats(self) -> None:
+        if self.link.phase is not Phase.CONNECTED:
+            self._show_idle_stats()
+            return
+        lang = get_language()
+        seconds = self.link.session_seconds(time.monotonic())
+        self.ui.set_traffic(
+            format_speed_line(self.link.down_bps, self.link.up_bps, lang),
+            format_session_line(self.link.session_down, self.link.session_up, seconds, lang),
+        )
+
+    def repaint_connection(self) -> None:
+        if self._detail_key:
+            self._show_detail(self._detail_key, self._detail_kind or "error")
+        self._show_current_stats()
+
+    def _connected_watch(self, run_id: int) -> bool:
+        return (
+            run_id == self._run_id
+            and self.process is not None
+            and not self._stopping
+            and not self._quitting
+            and self.link.phase is Phase.CONNECTED
+        )
+
+    def _arm_watch(self, run_id: int) -> None:
+        self.root.after(int(STATS_INTERVAL_SEC * 1000), lambda rid=run_id: self._stats_tick(rid))
+        self.root.after(int(STATUS_INTERVAL_SEC * 1000), lambda rid=run_id: self._status_tick(rid))
+        self.root.after(int(HEALTH_INTERVAL_SEC * 1000), lambda rid=run_id: self._health_tick(rid))
+
+    def _stats_tick(self, run_id: int) -> None:
+        if not self._connected_watch(run_id):
+            return
+
+        def work() -> None:
+            reply = helper_call({"op": "stats"}, timeout=2.0, retry=False)
+            self._post_ui(lambda: self._apply_stats(run_id, reply))
+
+        threading.Thread(target=work, daemon=True).start()
+        try:
+            self.root.after(int(STATS_INTERVAL_SEC * 1000), lambda rid=run_id: self._stats_tick(rid))
+        except tk.TclError:
+            return
+
+    def _apply_stats(self, run_id: int, reply: dict) -> None:
+        if not self._connected_watch(run_id):
+            return
+        if reply.get("ok") and reply.get("running") is False:
+            if self.link.status_sample(reached=True, engine_running=False) == "error":
+                self._stop_after_loss(self.link.detail_key)
+            return
+        if reply.get("hiccup") or not reply.get("ok"):
+            self.link.note_traffic_gap()
+        else:
+            self.link.apply_stats(
+                int(reply.get("down_bps") or 0),
+                int(reply.get("up_bps") or 0),
+                int(reply.get("download_total") or 0),
+                int(reply.get("upload_total") or 0),
+            )
+        self._show_current_stats()
+
+    def _status_tick(self, run_id: int) -> None:
+        if not self._connected_watch(run_id):
+            return
+        host, port = self._watch_host, self._watch_port
+
+        def work() -> None:
+            reply = helper_call({"op": "status"}, timeout=2.5, retry=False)
+            reached = bool(reply.get("ok")) and "running" in reply
+            running = bool(reply.get("running")) if reached else None
+            kind = "up"
+            if host:
+                kind = probe_server_kind(host, port, timeout=2.0)
+            self._post_ui(lambda: self._apply_status(run_id, reached, running, kind))
+
+        threading.Thread(target=work, daemon=True).start()
+        try:
+            self.root.after(int(STATUS_INTERVAL_SEC * 1000), lambda rid=run_id: self._status_tick(rid))
+        except tk.TclError:
+            return
+
+    def _apply_status(self, run_id: int, reached: bool, running: bool | None, kind: str) -> None:
+        if not self._connected_watch(run_id):
+            return
+        if self.link.status_sample(reached=reached, engine_running=running) == "error":
+            self._stop_after_loss(self.link.detail_key)
+            return
+        if self.link.note_probe(kind) == "error":
+            self._stop_after_loss(self.link.detail_key)
+
+    def _health_tick(self, run_id: int) -> None:
+        if not self._connected_watch(run_id):
+            return
+
+        def work() -> None:
+            reply = helper_call({"op": "health"}, timeout=3.0, retry=False)
+            self._post_ui(lambda: self._apply_health(run_id, reply))
+
+        threading.Thread(target=work, daemon=True).start()
+        try:
+            self.root.after(int(HEALTH_INTERVAL_SEC * 1000), lambda rid=run_id: self._health_tick(rid))
+        except tk.TclError:
+            return
+
+    def _apply_health(self, run_id: int, reply: dict) -> None:
+        if not self._connected_watch(run_id):
+            return
+        if not reply.get("ok"):
+            return
+        if reply.get("healthy"):
+            engine_alive, api_ok, adapter = True, True, True
+        else:
+            reason = str(reply.get("reason") or "")
+            if reason not in {"health_engine_dead", "health_api_lost", "health_adapter_gone"}:
+                reason = "health_engine_dead"
+            engine_alive = reason != "health_engine_dead"
+            api_ok = reason != "health_api_lost"
+            adapter = reason != "health_adapter_gone"
+        if self.link.health_check(
+            engine_alive=engine_alive,
+            api_ok=api_ok,
+            adapter_present=adapter,
+        ) == "error":
+            self._stop_after_loss(self.link.detail_key)
+
+    def _stop_after_loss(self, reason_key: str) -> None:
+        self._drop_reason = reason_key or "health_engine_dead"
+        self._after_disconnect = None
+        self.link.pending = None
+        if self._quitting or self._stopping:
+            return
+        if self.process is not None or self._busy:
+            self.disconnect()
+            return
+        self._show_lost(self._drop_reason)
+        self._drop_reason = ""
+        self._show_idle_stats()
 
     def _tunnel_up(self) -> bool:
         return self.process is not None
@@ -748,12 +1046,25 @@ class Controller:
         stop_helper_process(timeout=12.0)
 
     def _request_stop_and_destroy(self) -> None:
+        if self._destroy_posted:
+            return
+        self._destroy_posted = True
+        self._quitting = True
         self._probe_token += 1
         self._run_id += 1
         self.process = None
-        stopper = threading.Thread(target=self._shutdown_helper_and_tunnel, daemon=True)
-        stopper.start()
-        stopper.join(32.0)
+        self._after_disconnect = None
+        self.link.pending = None
+
+        def work() -> None:
+            try:
+                self._shutdown_helper_and_tunnel()
+            finally:
+                self._post_ui(self._finish_destroy)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_destroy(self) -> None:
         cfg = runtime_config_path()
         if cfg.is_file():
             try:
@@ -763,7 +1074,16 @@ class Controller:
         self._dismiss_tray_flyout()
         self._remove_tray()
         self._destroy_tray_hwnd()
-        self.root.destroy()
+        try:
+            pending = self.root.tk.splitlist(self.root.tk.call("after", "info"))
+            for item in pending:
+                try:
+                    self.root.after_cancel(item)
+                except tk.TclError:
+                    pass
+            self.root.destroy()
+        except tk.TclError:
+            return
 
     def _ensure_always_tray(self) -> None:
         if self._quitting:
@@ -796,6 +1116,14 @@ class Controller:
             self._in_tray = True
 
     def _tray_toggle_connection(self) -> None:
+        if self._stopping:
+            self._after_disconnect = None
+            self.link.cancel_attempt()
+            self._show_stop_busy()
+            return
+        if self._busy and self.process is None:
+            self.cancel_connect()
+            return
         self.toggle_connection()
 
     def _quit_from_tray(self) -> None:

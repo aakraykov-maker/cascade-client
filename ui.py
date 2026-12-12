@@ -11,8 +11,10 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
+import update as update_mod
 import version
 from client_log import gui_logger, write_report_zip
+from connection import format_session_line, format_speed_line
 from i18n import t as i18n_t
 from store import APP_NAME, active_profile, allows_test_update, get_language, set_language
 
@@ -320,7 +322,7 @@ class CascadeUI:
         self._update_progress_anim = 0
         self._lamp_ok = False
         root.title(f"{APP_NAME}  {version_text()}")
-        root.geometry("420x760")
+        root.geometry("420x800")
         root.configure(bg=BG)
         root.resizable(False, False)
         disable_always_on_top(root)
@@ -434,13 +436,37 @@ class CascadeUI:
             return
         self.info(t("save_report_done"))
 
+    def _post(self, callback) -> None:
+        post = getattr(self.controller, "_post_ui", None)
+        if post is not None:
+            post(callback)
+            return
+        self.root.after(0, callback)
+
+    def set_detail(self, text: str, *, kind: str = "") -> None:
+        label = getattr(self, "detail_label", None)
+        if label is None:
+            return
+        self.detail_var.set(text)
+        if kind == "error":
+            color = LAMP_BAD
+        elif kind == "ok":
+            color = LAMP_OK
+        else:
+            color = MUTED
+        label.configure(fg=color)
+
+    def set_traffic(self, speed: str, session: str) -> None:
+        if getattr(self, "speed_var", None) is None:
+            return
+        self.speed_var.set(speed)
+        self.session_var.set(session)
+
     def _run_update_check(self, manual: bool) -> None:
         def work() -> None:
             offer = None
             failed = False
             try:
-                import update as update_mod
-
                 settings = getattr(self.controller, "settings", None)
                 profile = active_profile(settings) if isinstance(settings, dict) else None
                 status = update_mod.check_for_update_status(
@@ -452,10 +478,7 @@ class CascadeUI:
             except Exception:
                 gui_logger().exception("update check failed")
                 failed = True
-            self.root.after(
-                0,
-                lambda o=offer, f=failed, m=manual: self._finish_update_check(o, f, m),
-            )
+            self._post(lambda o=offer, f=failed, m=manual: self._finish_update_check(o, f, m))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -486,20 +509,18 @@ class CascadeUI:
 
         def work() -> None:
             try:
-                import update as update_mod
-
                 def on_stage(name: str, done: int, total: int) -> None:
                     def tick(n=name, d=done, t=total) -> None:
                         self._show_update_progress(n, d, t)
                         if n == "restart":
                             self._update_apply_takeover()
 
-                    self.root.after(0, tick)
+                    self._post(tick)
 
                 update_mod.apply_update(offer, self._install_dir(), on_stage=on_stage)
             except Exception:
                 gui_logger().exception("update apply failed")
-                self.root.after(0, lambda: self._update_apply_failed(manual))
+                self._post(lambda: self._update_apply_failed(manual))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -713,6 +734,8 @@ class CascadeUI:
             self.controller.refresh_list()
         if hasattr(self.controller, "refresh_bypass"):
             self.controller.refresh_bypass()
+        if hasattr(self.controller, "repaint_connection"):
+            self.controller.repaint_connection()
 
     def _build_home(self) -> None:
         power = tk.Frame(self.home, bg=BG, width=196, height=196)
@@ -739,6 +762,36 @@ class CascadeUI:
             font=("Segoe UI Semibold", 16),
         )
         self.status_label.pack()
+        self.detail_var = tk.StringVar(value="")
+        self.detail_label = tk.Label(
+            self.home,
+            textvariable=self.detail_var,
+            bg=BG,
+            fg=MUTED,
+            font=("Segoe UI", 10),
+            wraplength=360,
+            justify="center",
+        )
+        self.detail_label.pack(pady=(2, 0))
+        lang = get_language()
+        self.speed_var = tk.StringVar(value=format_speed_line(0, 0, lang))
+        self.speed_label = tk.Label(
+            self.home,
+            textvariable=self.speed_var,
+            bg=BG,
+            fg=TEXT,
+            font=("Segoe UI", 12),
+        )
+        self.speed_label.pack(pady=(6, 0))
+        self.session_var = tk.StringVar(value=format_session_line(0, 0, 0, lang))
+        self.session_label = tk.Label(
+            self.home,
+            textvariable=self.session_var,
+            bg=BG,
+            fg=MUTED,
+            font=("Segoe UI", 10),
+        )
+        self.session_label.pack(pady=(2, 8))
         self.config_name = tk.StringVar(value=t("no_config"))
         tk.Label(
             self.home,
@@ -1061,14 +1114,14 @@ class CascadeUI:
             state = "on" if connected else "off"
         else:
             state = connected
-        if state not in {"on", "off", "connecting", "stopping"}:
+        if state not in {"on", "off", "connecting", "stopping", "switching"}:
             state = "off"
         if state != "stopping":
             self._stop_noted = False
         self._connect_state = state
         self._connected = state == "on"
-        self._paint_lamp(state == "connecting")
-        if state in {"connecting", "stopping"}:
+        self._paint_lamp(state in {"connecting", "switching"})
+        if state in {"connecting", "stopping", "switching"}:
             self._connect_pulse = 0
             self._connect_anim += 1
             token = self._connect_anim
@@ -1079,7 +1132,7 @@ class CascadeUI:
         self._paint_connect()
 
     def _tick_connect(self, token: int) -> None:
-        if token != self._connect_anim or self._connect_state not in {"connecting", "stopping"}:
+        if token != self._connect_anim or self._connect_state not in {"connecting", "stopping", "switching"}:
             return
         self._connect_pulse = (self._connect_pulse + 1) % 360
         self._paint_connect()
@@ -1109,6 +1162,17 @@ class CascadeUI:
             status = t("status_connecting")
             status_fg = CYAN
             ring_width = 3 + int(2 * wave)
+        elif state == "switching":
+            wave = 0.5 + 0.5 * math.sin(self._connect_pulse * math.pi / 18)
+            outer = 82 + int(10 * wave)
+            mid = 72 + int(6 * wave)
+            halos = (("#101820", outer), ("#0a3348", mid))
+            ring = CYAN if wave > 0.45 else CYAN_DIM
+            fill = CARD
+            icon = CYAN if wave > 0.45 else CYAN_DIM
+            status = t("status_switching")
+            status_fg = CYAN
+            ring_width = 3 + int(2 * wave)
         elif state == "stopping":
             wave = 0.5 + 0.5 * math.sin(self._connect_pulse * math.pi / 18)
             outer = 82 + int(10 * wave)
@@ -1135,7 +1199,7 @@ class CascadeUI:
         if not hide_connect_spinner(lock_active=lock_on, hovering=self._connect_hover):
             sweep = 280
             start = 230
-            if state == "connecting":
+            if state in {"connecting", "switching", "stopping"}:
                 start = (230 + self._connect_pulse * 8) % 360
                 sweep = 220
             c.create_arc(
@@ -1164,7 +1228,7 @@ class CascadeUI:
 
     def _set_connect_hover(self, hovering: bool) -> None:
         self._connect_hover = bool(hovering)
-        if self._connect_state in {"connecting", "stopping"}:
+        if self._connect_state in {"connecting", "stopping", "switching"}:
             self._paint_connect()
 
     def _paint_connect_lock(self, canvas: tk.Canvas, cx: int, cy: int, color: str, fill: str) -> None:
