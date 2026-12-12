@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ctypes
+import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -21,7 +24,10 @@ from engine import (
     TUN_INTERFACE_NAME,
     EngineSupervisor,
     ReadinessReason,
+    VlessProfile,
+    _looks_like_uuid,
     attach_clash_api,
+    build_singbox_config,
     check_config,
     clash_version_ok,
     drop_leftover_tun,
@@ -33,9 +39,11 @@ from engine import (
     wait_until_ready,
 )
 from redact import redact_text
+from version import APP_VERSION
 
 HELPER_HOST = "127.0.0.1"
 HELPER_PORT = 41791
+HELPER_PROTO = 2
 AUTH_TOKEN = "DarkMCascadeEngine"
 TASK_NAME = "DarkMCascadeEngine"
 READY_WAIT_SEC = 25.0
@@ -44,6 +52,38 @@ PROBE_FAIL_TIMEOUT_SEC = 2.0
 _STILL_ACTIVE = 259
 _ERROR_ACCESS_DENIED = 5
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_SID_SYSTEM = "*S-1-5-18:(F)"
+_SID_ADMINS = "*S-1-5-32-544:(F)"
+_NAME_SAM_COMPATIBLE = 2
+_WTS_USER_NAME = 5
+_WTS_DOMAIN_NAME = 7
+ERR_FIELDS = "Параметры подключения отклонены."
+ERR_PATH = "Файл конфигурации не принимается."
+ERR_ACL = "Не удалось защитить файл подключения."
+_PATH_KEYS = {"config", "path", "config_path", "file", "dest", "config_file"}
+_START_KEYS = {
+    "op",
+    "auth",
+    "host",
+    "port",
+    "uuid",
+    "bypass",
+    "lan_direct",
+    "security",
+    "sni",
+    "fp",
+    "pbk",
+    "sid",
+    "flow",
+    "type",
+}
+_PLAIN_SECURITY = {"", "none", "0"}
+_OPTIONAL_LIMITS = {"security": 32, "type": 32, "sni": 253, "fp": 64, "pbk": 128, "sid": 128, "flow": 64}
+_HOST_RE = re.compile(
+    r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+)
+_helper_root_override: Path | None = None
 
 
 def helper_command() -> list[str]:
@@ -53,22 +93,237 @@ def helper_command() -> list[str]:
     return [sys.executable, script, "--engine-helper"]
 
 
-def _task_create_args() -> list[str]:
-    cmd = helper_command()
-    quoted = " ".join(f'"{part}"' for part in cmd)
+def set_helper_root(path: Path | None) -> None:
+    """Tests point the secret and run dir at a temp folder. Production uses ProgramData."""
+    global _helper_root_override
+    _helper_root_override = path
+
+
+def helper_data_root() -> Path:
+    if _helper_root_override is not None:
+        return _helper_root_override
+    base = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
+    return Path(base) / "DarkMCascade"
+
+
+def secret_path() -> Path:
+    return helper_data_root() / "helper.secret"
+
+
+def run_config_path() -> Path:
+    return helper_data_root() / "run" / "config.json"
+
+
+def _xml_escape(text: str) -> str:
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _quote_task_arg(part: str) -> str:
+    if any(ch in part for ch in ' \t"'):
+        return '"' + part.replace('"', "'") + '"'
+    return part
+
+
+def helper_task_xml() -> str:
+    """Task definition only. No secret and no config path."""
+    command = helper_command()
+    exe = _xml_escape(command[0])
+    args = _xml_escape(" ".join(_quote_task_arg(part) for part in command[1:]))
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <URI>\\{TASK_NAME}</URI>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>{args}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def task_xml_matches(xml: str) -> bool:
+    folded = "".join(xml.split()).casefold()
+    required = (
+        "<multipleinstancespolicy>ignorenew</multipleinstancespolicy>",
+        "<disallowstartifonbatteries>false</disallowstartifonbatteries>",
+        "<stopifgoingonbatteries>false</stopifgoingonbatteries>",
+        "<executiontimelimit>pt0s</executiontimelimit>",
+        "<restartonfailure>",
+        "<interval>pt1m</interval>",
+        "<count>3</count>",
+        "--engine-helper",
+    )
+    if any(part not in folded for part in required):
+        return False
+    if "pt72h" in folded:
+        return False
+    exe = "".join(_xml_escape(helper_command()[0]).split()).casefold()
+    return exe in folded
+
+
+def task_register_args(xml_path: Path) -> list[str]:
+    return ["schtasks", "/Create", "/TN", TASK_NAME, "/XML", str(xml_path), "/F"]
+
+
+def _decode_schtasks_xml(raw: bytes) -> str:
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff") or b"\x00" in raw[:80]:
+        return raw.decode("utf-16", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
+def task_definition_current() -> bool:
+    completed = _schtasks(["/Query", "/TN", TASK_NAME, "/XML"])
+    if completed.returncode != 0:
+        return False
+    return task_xml_matches(_decode_schtasks_xml(completed.stdout or b""))
+
+
+def secret_acl_args(path: Path, reader: str) -> list[str]:
     return [
-        "schtasks",
-        "/Create",
-        "/TN",
-        TASK_NAME,
-        "/TR",
-        quoted,
-        "/SC",
-        "ONLOGON",
-        "/RU",
-        "SYSTEM",
-        "/F",
+        "icacls",
+        str(path),
+        "/inheritance:r",
+        "/grant:r",
+        _SID_SYSTEM,
+        _SID_ADMINS,
+        f"{reader}:(R)",
     ]
+
+
+def run_dir_acl_args(path: Path) -> list[str]:
+    return [
+        "icacls",
+        str(path),
+        "/inheritance:r",
+        "/grant:r",
+        _SID_SYSTEM,
+        _SID_ADMINS,
+    ]
+
+
+def apply_acl(args: list[str]) -> bool:
+    if not args or args[0] != "icacls":
+        return False
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    completed = subprocess.run(args, capture_output=True, check=False, creationflags=flags)
+    return completed.returncode == 0
+
+
+def current_user_sam() -> str:
+    size = ctypes.c_ulong(300)
+    buf = ctypes.create_unicode_buffer(300)
+    if ctypes.windll.secur32.GetUserNameExW(_NAME_SAM_COMPATIBLE, buf, ctypes.byref(size)):
+        return buf.value
+    return os.environ.get("USERNAME", "")
+
+
+def _wts_string(session_id: int, info_class: int) -> str:
+    wts = ctypes.windll.wtsapi32
+    wts.WTSQuerySessionInformationW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    wts.WTSQuerySessionInformationW.restype = ctypes.c_int
+    wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+    buf = ctypes.c_void_p()
+    nbytes = ctypes.c_ulong(0)
+    ok = wts.WTSQuerySessionInformationW(
+        None,
+        ctypes.c_ulong(session_id),
+        ctypes.c_ulong(info_class),
+        ctypes.byref(buf),
+        ctypes.byref(nbytes),
+    )
+    if not ok or not buf.value:
+        return ""
+    try:
+        return ctypes.wstring_at(buf.value)
+    finally:
+        wts.WTSFreeMemory(buf)
+
+
+def interactive_user_sam() -> str | None:
+    session = int(ctypes.windll.kernel32.WTSGetActiveConsoleSessionId())
+    if session in {0, 0xFFFFFFFF}:
+        return None
+    user = _wts_string(session, _WTS_USER_NAME).strip()
+    domain = _wts_string(session, _WTS_DOMAIN_NAME).strip()
+    if not user:
+        return None
+    if domain:
+        return f"{domain}\\{user}"
+    return user
+
+
+def acl_reader_account() -> str | None:
+    me = current_user_sam().strip()
+    if me.casefold() in {"nt authority\\system", "system"}:
+        return interactive_user_sam()
+    return me or None
+
+
+def read_install_secret() -> str | None:
+    try:
+        text = secret_path().read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return text or None
+
+
+def ensure_install_secret() -> bool:
+    root = helper_data_root()
+    root.mkdir(parents=True, exist_ok=True)
+    path = secret_path()
+    existing = read_install_secret()
+    if not existing:
+        path.write_text(secrets.token_urlsafe(32) + "\n", encoding="utf-8")
+    reader = acl_reader_account()
+    if reader:
+        return apply_acl(secret_acl_args(path, reader))
+    if existing:
+        return True
+    return apply_acl(run_dir_acl_args(path))
 
 
 def _schtasks(args: list[str]) -> subprocess.CompletedProcess:
@@ -83,24 +338,6 @@ def _schtasks(args: list[str]) -> subprocess.CompletedProcess:
 
 def end_helper_task() -> None:
     _schtasks(["/End", "/TN", TASK_NAME])
-
-
-def _allow_helper_task_on_battery() -> None:
-    """Vista defaults queue the task on battery; the helper must still start."""
-    name = TASK_NAME.replace("'", "''")
-    script = (
-        f"$t = Get-ScheduledTask -TaskName '{name}'; "
-        "$t.Settings.DisallowStartIfOnBatteries = $false; "
-        "$t.Settings.StopIfGoingOnBatteries = $false; "
-        "Set-ScheduledTask -InputObject $t"
-    )
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    subprocess.run(
-        ["powershell", "-NoProfile", "-Command", script],
-        capture_output=True,
-        check=False,
-        creationflags=flags,
-    )
 
 
 def _send_json(sock: socket.socket, payload: dict) -> None:
@@ -124,24 +361,48 @@ def _recv_json(sock: socket.socket) -> dict:
     return data
 
 
-def _call_once(payload: dict, timeout: float) -> dict:
+def _call_once(payload: dict, timeout: float, auth: str) -> dict:
     sock = socket.create_connection((HELPER_HOST, HELPER_PORT), timeout=timeout)
     try:
         sock.settimeout(timeout)
         body = dict(payload)
-        body["auth"] = AUTH_TOKEN
+        body["auth"] = auth
         _send_json(sock, body)
         return _recv_json(sock)
     finally:
         sock.close()
 
 
-def ping_helper(timeout: float = 1.0) -> bool:
+def _ping_is_current(reply: object) -> bool:
+    return (
+        isinstance(reply, dict)
+        and reply.get("ok") is True
+        and reply.get("proto") == HELPER_PROTO
+        and str(reply.get("version") or "") == APP_VERSION
+    )
+
+
+def helper_is_current(timeout: float = 1.0) -> bool:
+    secret = read_install_secret()
+    if not secret:
+        return False
     try:
-        reply = _call_once({"op": "ping"}, timeout=timeout)
+        reply = _call_once({"op": "ping"}, timeout=timeout, auth=secret)
     except OSError:
         return False
-    return isinstance(reply, dict) and bool(reply.get("ok"))
+    return _ping_is_current(reply)
+
+
+def ping_helper(timeout: float = 1.0) -> bool:
+    return helper_is_current(timeout)
+
+
+def helper_port_open(timeout: float = 0.4) -> bool:
+    try:
+        with socket.create_connection((HELPER_HOST, HELPER_PORT), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def wait_for_helper(timeout: float = READY_WAIT_SEC) -> bool:
@@ -169,17 +430,32 @@ def try_run_existing_task() -> bool:
 
 def install_helper_elevated() -> int:
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    created = subprocess.run(
-        _task_create_args(),
-        capture_output=True,
-        check=False,
-        creationflags=flags,
+    if not ensure_install_secret():
+        print("helper secret acl failed", file=sys.stderr)
+        return 1
+    xml_file = tempfile.NamedTemporaryFile(
+        prefix="cascade-task-", suffix=".xml", delete=False
     )
+    xml_path = Path(xml_file.name)
+    try:
+        xml_file.write(helper_task_xml().encode("utf-16"))
+        xml_file.close()
+        created = subprocess.run(
+            task_register_args(xml_path),
+            capture_output=True,
+            check=False,
+            creationflags=flags,
+        )
+    finally:
+        try:
+            xml_path.unlink()
+        except OSError:
+            pass
     if created.returncode != 0:
         err = (created.stderr or created.stdout or b"").decode("utf-8", errors="replace")
         print(err[:400], file=sys.stderr)
         return 1
-    _allow_helper_task_on_battery()
+    retire_other_helper()
     _schtasks(["/Run", "/TN", TASK_NAME])
     if wait_for_helper(12.0):
         return 0
@@ -386,8 +662,138 @@ def _start_reply(started: HelperStart) -> dict:
     }
 
 
+def _same_secret(given: str, expected: str) -> bool:
+    if not given or not expected:
+        return False
+    return secrets.compare_digest(given, expected)
+
+
 def _authorized(message: dict) -> bool:
-    return str(message.get("auth") or "") == AUTH_TOKEN
+    op = str(message.get("op") or "")
+    given = str(message.get("auth") or "")
+    if op in {"quit", "stop"} and _same_secret(given, AUTH_TOKEN):
+        return True
+    return _same_secret(given, read_install_secret() or "")
+
+
+def _has_path_key(message: dict) -> bool:
+    for key in message:
+        folded = str(key).casefold()
+        if folded in _PATH_KEYS or "path" in folded:
+            return True
+    return False
+
+
+def _plain_optional(value: object, limit: int) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, str) or len(value) > limit:
+        return False
+    if any(ord(ch) < 32 or ord(ch) > 126 for ch in value):
+        return False
+    return True
+
+
+def _valid_host(value: object) -> str | None:
+    if not isinstance(value, str) or not value or len(value) > 253:
+        return None
+    if any(ord(ch) < 33 or ord(ch) > 126 for ch in value):
+        return None
+    bare = value[1:-1] if value.startswith("[") and value.endswith("]") else value
+    try:
+        ipaddress.ip_address(bare)
+    except ValueError:
+        if _HOST_RE.fullmatch(value) is None:
+            return None
+        return value
+    return bare
+
+
+def _valid_bypass_name(value: object) -> bool:
+    if not isinstance(value, str) or not value or len(value) > 200:
+        return False
+    if any(ch in value for ch in '\\/:*?"<>|') or any(ord(ch) < 32 for ch in value):
+        return False
+    folded = value.casefold()
+    return folded.endswith(".exe") and folded != ".exe"
+
+
+@dataclass(frozen=True)
+class StartFields:
+    host: str
+    port: int
+    uuid: str
+    bypass: list[str]
+    lan_direct: bool
+
+
+def parse_start_message(message: dict) -> StartFields | str:
+    if _has_path_key(message):
+        return ERR_PATH
+    unknown = [key for key in message if str(key) not in _START_KEYS]
+    if unknown:
+        return ERR_FIELDS
+    host = _valid_host(message.get("host"))
+    port = message.get("port")
+    uid = message.get("uuid")
+    bypass = message.get("bypass")
+    lan_direct = message.get("lan_direct")
+    if host is None:
+        return ERR_FIELDS
+    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+        return ERR_FIELDS
+    if not isinstance(uid, str) or not _looks_like_uuid(uid):
+        return ERR_FIELDS
+    if not isinstance(bypass, list) or any(not _valid_bypass_name(item) for item in bypass):
+        return ERR_FIELDS
+    if not isinstance(lan_direct, bool):
+        return ERR_FIELDS
+    for name, limit in _OPTIONAL_LIMITS.items():
+        if not _plain_optional(message.get(name), limit):
+            return ERR_FIELDS
+    security = message.get("security")
+    kind = message.get("type")
+    if security is not None and str(security).casefold() not in _PLAIN_SECURITY:
+        return ERR_FIELDS
+    if kind is not None and str(kind).casefold() not in {"", "tcp"}:
+        return ERR_FIELDS
+    for name in ("sni", "fp", "pbk", "sid", "flow"):
+        extra = message.get(name)
+        if extra:
+            return ERR_FIELDS
+    return StartFields(
+        host=host,
+        port=port,
+        uuid=uid,
+        bypass=[str(item) for item in bypass],
+        lan_direct=lan_direct,
+    )
+
+
+def start_config_document(fields: StartFields) -> dict:
+    profile = VlessProfile(host=fields.host, port=fields.port, uuid=fields.uuid, remark="")
+    return build_singbox_config(
+        profile,
+        fields.bypass,
+        steal_default=False,
+        lan_direct=fields.lan_direct,
+    )
+
+
+def write_start_config(fields: StartFields) -> Path:
+    run = helper_data_root() / "run"
+    run.mkdir(parents=True, exist_ok=True)
+    if not apply_acl(run_dir_acl_args(run)):
+        raise OSError("run acl")
+    dest = run_config_path()
+    dest.write_text(json.dumps(start_config_document(fields), indent=2), encoding="utf-8")
+    if not apply_acl(run_dir_acl_args(dest)):
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        raise OSError("config acl")
+    return dest
 
 
 def handle_message(session: EngineSession, message: object) -> dict:
@@ -397,7 +803,7 @@ def handle_message(session: EngineSession, message: object) -> dict:
         return {"ok": False, "error": "denied"}
     op = str(message.get("op") or "")
     if op == "ping":
-        return {"ok": True}
+        return {"ok": True, "proto": HELPER_PROTO, "version": APP_VERSION}
     if op == "watch":
         try:
             pid = int(message.get("pid"))
@@ -409,9 +815,15 @@ def handle_message(session: EngineSession, message: object) -> dict:
             session.watch_pid = pid
         return {"ok": True}
     if op == "start":
-        path = Path(str(message.get("config") or ""))
-        if not path.is_file():
-            return {"ok": False, "error": "config missing"}
+        parsed = parse_start_message(message)
+        if isinstance(parsed, str):
+            reason = "path_rejected" if parsed == ERR_PATH else "bad_fields"
+            return {"ok": False, "state": "dead", "reason": reason, "error": parsed}
+        try:
+            path = write_start_config(parsed)
+        except OSError:
+            helper_logger().exception("helper config acl")
+            return {"ok": False, "state": "dead", "reason": "acl", "error": ERR_ACL}
         try:
             started = session.start(path)
         except Exception as exc:
@@ -541,14 +953,17 @@ def _serve_conn(session: EngineSession, conn: socket.socket) -> None:
 
 def serve() -> int:
     helper_logger().info("helper listen")
+    if not ensure_install_secret():
+        helper_logger().error("helper secret acl failed")
+        return 1
     session = EngineSession()
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
     try:
         sock.bind((HELPER_HOST, HELPER_PORT))
     except OSError:
         sock.close()
-        return 0 if ping_helper() else 1
+        return 0 if helper_is_current() else 1
     sock.listen(8)
     sock.settimeout(1.0)
     session.listen_sock = sock
@@ -637,10 +1052,21 @@ def stop_helper_process(*, timeout: float = 12.0) -> dict:
 def wait_for_helper_gone(timeout: float) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if not ping_helper():
+        if not helper_port_open(0.3):
             return True
         time.sleep(0.2)
-    return not ping_helper()
+    return not helper_port_open(0.3)
+
+
+def retire_other_helper() -> None:
+    """Quit a helper whose proto or version is not this build. Does not register the task."""
+    if not helper_port_open():
+        return
+    if helper_is_current():
+        return
+    helper_call({"op": "quit"}, timeout=4.0, retry=False)
+    end_helper_task()
+    wait_for_helper_gone(4.0)
 
 
 def recover_stale_path(*, timeout: float = 8.0) -> dict:
@@ -648,28 +1074,45 @@ def recover_stale_path(*, timeout: float = 8.0) -> dict:
     return helper_call({"op": "recover"}, timeout=timeout, retry=False)
 
 
+def _auths_for(op: str) -> list[str]:
+    secret = read_install_secret() or ""
+    if op in {"quit", "stop"}:
+        if secret:
+            return [secret, AUTH_TOKEN]
+        return [AUTH_TOKEN]
+    return [secret]
+
+
 def helper_call(payload: dict, timeout: float = 60.0, *, retry: bool = True) -> dict:
     deadline = time.time() + timeout
     last_err = "helper missing"
+    op = str(payload.get("op") or "")
+    auths = _auths_for(op)
     while time.time() < deadline:
         remaining = max(0.5, deadline - time.time())
-        try:
-            reply = _call_once(payload, timeout=remaining)
-        except OSError as exc:
-            last_err = str(exc)
-            if not retry:
-                return {"ok": False, "error": last_err}
-            time.sleep(0.2)
-            continue
-        if isinstance(reply, dict):
+        denied = False
+        for auth in auths:
+            try:
+                reply = _call_once(payload, timeout=remaining, auth=auth)
+            except OSError as exc:
+                last_err = str(exc)
+                denied = False
+                break
+            if not isinstance(reply, dict):
+                return {"ok": False, "error": "bad helper reply"}
+            if reply.get("error") == "denied" and auth != auths[-1]:
+                denied = True
+                continue
             return reply
-        return {"ok": False, "error": "bad helper reply"}
+        if denied:
+            return {"ok": False, "error": "denied"}
+        if not retry:
+            return {"ok": False, "error": last_err}
+        time.sleep(0.2)
     return {"ok": False, "error": last_err}
 
 
 def request_install_helper() -> None:
-    if helper_task_exists():
-        return
     if getattr(sys, "frozen", False):
         exe = str(Path(sys.executable).resolve())
         params = "--install-helper"

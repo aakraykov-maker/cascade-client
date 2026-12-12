@@ -1,15 +1,31 @@
-"""Helper protocol and task args. Does not start sing-box or change routes."""
+"""Helper protocol and task XML. Does not start sing-box, register the live task, or change routes."""
 
 from __future__ import annotations
 
+import json
+import socket
+import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from engine import VlessProfile, build_singbox_config
 from engine_helper import (
     AUTH_TOKEN,
+    ERR_FIELDS,
+    ERR_PATH,
     EngineSession,
-    _task_create_args,
+    current_user_sam,
     handle_message,
+    helper_task_xml,
+    run_dir_acl_args,
+    secret_acl_args,
+    set_helper_root,
+    start_config_document,
+    task_register_args,
+    task_xml_matches,
+    parse_start_message,
 )
+from version import APP_VERSION
 
 ROOT = Path(__file__).resolve().parent
 
@@ -28,44 +44,185 @@ def _method(src: str, name: str) -> str:
     return src[start:] if nxt < 0 else src[start : start + len(token) + nxt]
 
 
+def _secret_box(root: Path) -> str:
+    secret = "unit-test-helper-auth"
+    (root / "helper.secret").write_text(secret + "\n", encoding="utf-8")
+    return secret
+
+
+def _good_start(secret: str, **extra: object) -> dict:
+    body: dict = {
+        "op": "start",
+        "auth": secret,
+        "host": "example.invalid",
+        "port": 443,
+        "uuid": "00000000-0000-0000-0000-000000000000",
+        "bypass": ["game.exe"],
+        "lan_direct": False,
+    }
+    body.update(extra)
+    return body
+
+
 def main() -> int:
-    session = EngineSession()
-    expect(handle_message(session, {"op": "ping", "auth": AUTH_TOKEN}) == {"ok": True}, "ping")
-    denied = handle_message(session, {"op": "ping"})
-    expect(denied.get("ok") is False, "ping without auth")
-    unknown = handle_message(session, {"op": "nope", "auth": AUTH_TOKEN})
-    expect(unknown.get("ok") is False, "unknown op")
-    orig_stop = EngineSession._stop_locked
+    with TemporaryDirectory(prefix="cascade-helper-") as raw:
+        root = Path(raw)
+        set_helper_root(root)
+        try:
+            secret = _secret_box(root)
+            session = EngineSession()
+            ping = handle_message(session, {"op": "ping", "auth": secret})
+            expect(ping.get("ok") is True, "ping ok")
+            expect(ping.get("proto") == 2, "ping proto")
+            expect(ping.get("version") == APP_VERSION, "ping version")
+            expect(set(ping) == {"ok", "proto", "version"}, "ping shape")
+            denied = handle_message(session, {"op": "ping"})
+            expect(denied.get("ok") is False and denied.get("error") == "denied", "ping without auth")
+            old_ping = handle_message(session, {"op": "ping", "auth": AUTH_TOKEN})
+            expect(old_ping.get("ok") is False, "old constant rejected for ping")
+            unknown = handle_message(session, {"op": "nope", "auth": secret})
+            expect(unknown.get("ok") is False, "unknown op")
+            for op in ("start", "status", "stats", "health"):
+                old = handle_message(session, {"op": op, "auth": AUTH_TOKEN})
+                expect(old.get("ok") is False, f"old constant rejected for {op}")
+                expect(not (root / "run" / "config.json").exists(), "rejected start wrote no config")
+            orig_stop = EngineSession._stop_locked
 
-    def _fake_stop(self) -> None:
-        self.proc = None
+            def _fake_stop(self) -> None:
+                self.supervisor = None
 
-    EngineSession._stop_locked = _fake_stop
-    try:
-        quitting = EngineSession()
-        quit_reply = handle_message(quitting, {"op": "quit", "auth": AUTH_TOKEN})
-        expect(quit_reply.get("ok") is True, "quit ok")
-        expect(quitting.exit_serve is True, "quit ends helper process")
-    finally:
-        EngineSession._stop_locked = orig_stop
-    args = _task_create_args()
+            EngineSession._stop_locked = _fake_stop
+            try:
+                quitting = EngineSession()
+                quit_reply = handle_message(quitting, {"op": "quit", "auth": AUTH_TOKEN})
+                expect(quit_reply.get("ok") is True, "old constant quit ok")
+                expect(quitting.exit_serve is True, "quit ends helper process")
+                stopping = EngineSession()
+                stop_reply = handle_message(stopping, {"op": "stop", "auth": AUTH_TOKEN})
+                expect(stop_reply.get("ok") is True, "old constant stop ok")
+                secret_stop = handle_message(EngineSession(), {"op": "stop", "auth": secret})
+                expect(secret_stop.get("ok") is True, "install secret stop ok")
+            finally:
+                EngineSession._stop_locked = orig_stop
+            path_msg = _good_start(secret, config=r"C:\no\config.json")
+            path_reply = handle_message(session, path_msg)
+            expect(path_reply.get("reason") == "path_rejected", "path key rejected")
+            expect(path_reply.get("error") == ERR_PATH, "path error text")
+            expect(not (root / "run" / "config.json").exists(), "path key wrote no config")
+            for key in ("path", "config_path", "file"):
+                reply = handle_message(session, _good_start(secret, **{key: "x"}))
+                expect(reply.get("reason") == "path_rejected", f"{key} rejected")
+            bad_auth = handle_message(session, _good_start("nope", config="skip.json"))
+            expect(bad_auth.get("error") == "denied", "bad auth rejected before a path")
+            cases = [
+                {"host": "bad host"},
+                {"host": "http://example.invalid"},
+                {"port": 0},
+                {"port": "443"},
+                {"port": True},
+                {"uuid": "not-a-uuid"},
+                {"bypass": [r"C:\Games\game.exe"]},
+                {"bypass": ["notes.txt"]},
+                {"bypass": "game.exe"},
+                {"lan_direct": 1},
+                {"lan_direct": "true"},
+                {"security": "reality"},
+                {"type": "ws"},
+                {"sni": "example.invalid"},
+                {"extra": 1},
+            ]
+            for override in cases:
+                body = _good_start(secret)
+                body.update(override)
+                reply = handle_message(session, body)
+                expect(reply.get("reason") == "bad_fields", f"rejected {sorted(override)}")
+                expect(reply.get("error") == ERR_FIELDS, "russian field error")
+            expect(not (root / "run" / "config.json").exists(), "bad fields wrote no config")
+            plain = parse_start_message(_good_start(secret, security="none", type="tcp", sni=""))
+            expect(not isinstance(plain, str), "plain optional fields pass")
+            profile = VlessProfile(
+                host="example.invalid",
+                port=443,
+                uuid="00000000-0000-0000-0000-000000000000",
+                remark="kept-out",
+            )
+            expect(isinstance(plain, str) is False, "parsed plain start")
+            built = build_singbox_config(profile, ["game.exe"], steal_default=False, lan_direct=False)
+            expect(
+                json.dumps(start_config_document(plain), indent=2) == json.dumps(built, indent=2),
+                "plain hostname config matches",
+            )
+            ip_body = _good_start(secret, host="192.0.2.1", lan_direct=True, bypass=[])
+            ip_fields = parse_start_message(ip_body)
+            expect(not isinstance(ip_fields, str), "ip literal fields pass")
+            ip_profile = VlessProfile(
+                host="192.0.2.1",
+                port=443,
+                uuid="00000000-0000-0000-0000-000000000000",
+                remark="",
+            )
+            ip_built = build_singbox_config(ip_profile, [], steal_default=False, lan_direct=True)
+            expect(
+                json.dumps(start_config_document(ip_fields), indent=2) == json.dumps(ip_built, indent=2),
+                "plain ip config matches",
+            )
+        finally:
+            set_helper_root(None)
+    xml = helper_task_xml()
+    expect(task_xml_matches(xml), "generated task xml matches")
+    expect("<Password>" not in xml, "task xml has no password")
+    expect("helper.secret" not in xml, "task xml has no secret path")
+    expect("unit-test-helper-auth" not in xml, "task xml has no test secret")
+    expect("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>" in xml, "ignore new")
+    expect("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" in xml, "start on battery")
+    expect("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>" in xml, "do not stop on battery")
+    expect("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" in xml, "no 72h limit")
+    expect("PT72H" not in xml, "72h limit is absent")
+    expect("<RestartOnFailure>" in xml, "restart on failure")
+    expect("S-1-5-18" in xml, "SYSTEM principal")
+    expect("--engine-helper" in xml, "helper flag")
+    expect(not task_xml_matches("<ExecutionTimeLimit>PT72H</ExecutionTimeLimit>"), "old limit is not current")
+    args = task_register_args(Path(r"C:\Temp\cascade-task.xml"))
     expect("/IT" not in args, "task is not interactive")
     expect("/RL" not in args and "HIGHEST" not in args, "not interactive-highest")
-    expect("/RU" in args and "SYSTEM" in args, "SYSTEM principal")
-    expect("/F" in args, "replace with /F")
-    expect("--engine-helper" in " ".join(args), "helper flag")
+    expect("/SC" not in args and "/RU" not in args, "xml replaces schtasks schedule flags")
+    expect("/XML" in args and "/F" in args, "register from xml")
+    secret_acl = secret_acl_args(Path(r"C:\Temp\helper.secret"), r"CASCADE-TEST\user")
+    expect(secret_acl[0] == "icacls", "secret acl command")
+    expect("/inheritance:r" in secret_acl, "secret acl drops inherited users")
+    expect("*S-1-5-18:(F)" in secret_acl, "secret SYSTEM full")
+    expect("*S-1-5-32-544:(F)" in secret_acl, "secret administrators full")
+    expect(r"CASCADE-TEST\user:(R)" in secret_acl, "installing user read")
+    run_acl = run_dir_acl_args(Path(r"C:\Temp\run"))
+    expect("*S-1-5-18:(F)" in run_acl and "*S-1-5-32-544:(F)" in run_acl, "run dir system and admins")
+    expect(all("(R)" not in part for part in run_acl), "run dir is not granted to the user")
+    with TemporaryDirectory(prefix="cascade-acl-") as raw:
+        target = Path(raw) / "helper.secret"
+        target.write_text("not-a-real-secret\n", encoding="utf-8")
+        live = subprocess.run(
+            secret_acl_args(target, current_user_sam() or "CASCADE-TEST\\no-such-user"),
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if live.returncode != 0:
+            print("skip live icacls: command construction only, no elevation")
+        else:
+            print("live icacls ok")
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        probe.bind(("127.0.0.1", 0))
+    finally:
+        probe.close()
     helper_src = ROOT.joinpath("engine_helper.py").read_text(encoding="utf-8")
     install = _method(helper_src, "install_helper_elevated")
-    expect("_allow_helper_task_on_battery" in install, "battery flags after create")
-    expect(
-        install.find("returncode") < install.find("_allow_helper_task_on_battery"),
-        "flags only after successful create",
-    )
-    allow = _method(helper_src, "_allow_helper_task_on_battery")
-    expect("DisallowStartIfOnBatteries" in allow, "allow start on battery")
-    expect("StopIfGoingOnBatteries" in allow, "do not stop on battery")
-    expect("$false" in allow, "both battery settings are false")
-    expect("TASK_NAME" in allow, "same DarkMCascadeEngine task")
+    expect("task_register_args" in install, "install registers from xml")
+    expect("_allow_helper_task_on_battery" not in helper_src, "no battery patch on the hot path")
+    expect("Set-ScheduledTask" not in helper_src, "no powershell task patch")
+    expect("SO_EXCLUSIVEADDRUSE" in helper_src, "exclusive listen")
+    expect("SO_REUSEADDR" not in helper_src, "exclusive bind is not shared")
     expect("multiprocessing" not in helper_src, "no multiprocessing pipe")
     expect("127.0.0.1" in helper_src, "loopback helper")
     expect('"/End"' in helper_src, "dead helper is ended")
@@ -74,8 +231,8 @@ def main() -> int:
     expect("returncode" in run_existing, "/Run result is checked")
     expect("return wait_for_helper(" in run_existing, "True only when helper accepts")
     req = _method(helper_src, "request_install_helper")
-    expect("helper_task_exists" in req, "no UAC when task exists")
-    expect(req.find("helper_task_exists") < req.find("ShellExecuteW"), "task check before runas")
+    expect("ShellExecuteW" in req, "uac via runas")
+    expect("helper_task_exists" not in req, "caller decides when to re-register")
     app_src = ROOT.joinpath("app.py").read_text(encoding="utf-8")
     connect = _method(app_src, "connect")
     expect("ping_helper" not in connect, "connect does not block on helper")
@@ -85,7 +242,13 @@ def main() -> int:
     expect("threading.Thread" in connect, "connect work is off the UI thread")
     ensure = _method(app_src, "_ensure_helper")
     expect("try_run_existing_task" in ensure, "dead task is restarted")
-    expect("request_install_helper" in ensure, "dead task is replaced if /Run fails")
+    expect("task_definition_current" in ensure, "uac only when the task xml is stale")
+    expect(
+        ensure.find("task_definition_current") < ensure.find("request_install_helper"),
+        "current xml does not ask for uac",
+    )
+    expect("retire_other_helper" in ensure, "old helper is quit before restart")
+    expect("request_install_helper" in ensure, "stale task is re-registered")
     expect("helper_task_exists" not in ensure, "existing task is not a hard stop")
     expect("start_engine" not in ensure, "GUI does not start sing-box")
     expect("recover_stale_path" in ensure, "stale tun recovered before watch")

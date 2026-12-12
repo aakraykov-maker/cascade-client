@@ -42,13 +42,14 @@ from engine import (
 )
 from engine_helper import (
     helper_call,
-    helper_task_exists,
+    helper_is_current,
     install_helper_elevated,
-    ping_helper,
     recover_stale_path,
     request_install_helper,
+    retire_other_helper,
     serve as serve_engine_helper,
     stop_helper_process,
+    task_definition_current,
     teardown_vpn_session,
     try_run_existing_task,
     wait_for_helper,
@@ -613,22 +614,20 @@ class Controller:
         done.wait()
         return box[0] if box else None
 
-    def _scheduled_task_present(self) -> bool:
-        return helper_task_exists()
-
     def _watch_gui(self) -> None:
         helper_call({"op": "watch", "pid": os.getpid()}, timeout=3.0, retry=False)
 
     def _ensure_helper(self) -> None:
-        if ping_helper():
+        if helper_is_current():
             recover_stale_path()
             self._watch_gui()
             return
-        if try_run_existing_task():
+        retire_other_helper()
+        if task_definition_current() and try_run_existing_task():
             recover_stale_path()
             self._watch_gui()
             return
-        if self._scheduled_task_present():
+        if task_definition_current():
             raise RuntimeError(t("tun_helper_failed", get_language()))
         accepted = self._ask_on_main(lambda: self.ui.ask_yes(t("tun_admin", get_language())))
         if not accepted:
@@ -680,8 +679,18 @@ class Controller:
             return state
         return "dead"
 
-    def _start_engine(self, cfg: Path) -> dict:
-        return helper_call({"op": "start", "config": str(cfg)}, timeout=40.0)
+    def _start_engine(self, profile: VlessProfile, bypass_names: list[str], lan_direct: bool) -> dict:
+        return helper_call(
+            {
+                "op": "start",
+                "host": profile.host,
+                "port": int(profile.port),
+                "uuid": profile.uuid,
+                "bypass": list(bypass_names),
+                "lan_direct": bool(lan_direct),
+            },
+            timeout=40.0,
+        )
 
     def _stop_engine(self) -> None:
         teardown_vpn_session(timeout=20.0)
@@ -693,7 +702,12 @@ class Controller:
             "version_failed": "ready_version_failed",
             "tun_absent": "ready_tun_absent",
             "deadline": "ready_deadline",
+            "bad_fields": "helper_bad_fields",
+            "path_rejected": "helper_path_rejected",
+            "acl": "helper_acl",
         }.get(reason)
+        if reply.get("error") == "denied":
+            return t("helper_denied", get_language())
         if key is None:
             return str(reply.get("error") or "helper start failed")[:400]
         text = t(key, get_language())
@@ -702,8 +716,14 @@ class Controller:
             return f"{text} {detail}"[:400]
         return text
 
-    def _connect_start(self, cfg: Path, run_id: int) -> dict:
-        reply = self._start_engine(cfg)
+    def _connect_start(
+        self,
+        profile: VlessProfile,
+        bypass_names: list[str],
+        lan_direct: bool,
+        run_id: int,
+    ) -> dict:
+        reply = self._start_engine(profile, bypass_names, lan_direct)
         if run_id != self._run_id:
             return {"ok": False, "error": "cancelled"}
         if self._reply_state(reply) == "ready":
@@ -734,12 +754,8 @@ class Controller:
                 self._stop_engine()
                 return
             profile = parse_profile_text(str(item.get("body") or ""))
-            cfg = runtime_config_path()
-            write_runtime_config(
-                profile, cfg, bypass, steal_default=False, lan_direct=lan_direct
-            )
-            check_config(cfg)
-            reply = self._connect_start(cfg, run_id)
+            names = process_names(bypass)
+            reply = self._connect_start(profile, names, lan_direct, run_id)
             if run_id != self._run_id:
                 self._stop_engine()
                 return

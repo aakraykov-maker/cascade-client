@@ -7,6 +7,8 @@ import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from connection import (
     HEALTH_INTERVAL_SEC,
@@ -25,7 +27,7 @@ from connection import (
     should_probe_idle,
 )
 from engine import read_clash_stats
-from engine_helper import AUTH_TOKEN, EngineSession, handle_message
+from engine_helper import AUTH_TOKEN, EngineSession, handle_message, set_helper_root
 from i18n import t
 
 
@@ -349,16 +351,26 @@ def _assert_stream_not_stuck_at_zero() -> None:
 
 
 def _assert_helper_stats_shape() -> None:
-    session = EngineSession()
-    reply = handle_message(session, {"op": "stats", "auth": AUTH_TOKEN})
-    expect(reply.get("ok") is True and reply.get("running") is False, "idle stats")
-    expect(reply.get("down_bps") == 0 and reply.get("upload_total") == 0, "idle zeros")
-    blob = json.dumps(reply)
-    expect("secret" not in reply and TOKEN not in blob, "stats op does not echo a bearer")
-    health = handle_message(session, {"op": "health", "auth": AUTH_TOKEN})
-    expect(health.get("healthy") is False, "dead engine is unhealthy")
-    expect(health.get("reason") == "health_engine_dead", "dead engine reason")
-    expect("secret" not in health, "health op does not echo a bearer")
+    with TemporaryDirectory(prefix="cascade-stats-") as raw:
+        root = Path(raw)
+        secret = "stage5-helper-auth"
+        (root / "helper.secret").write_text(secret + "\n", encoding="utf-8")
+        set_helper_root(root)
+        try:
+            session = EngineSession()
+            rejected = handle_message(session, {"op": "stats", "auth": AUTH_TOKEN})
+            expect(rejected.get("ok") is False, "old constant rejected for stats")
+            reply = handle_message(session, {"op": "stats", "auth": secret})
+            expect(reply.get("ok") is True and reply.get("running") is False, "idle stats")
+            expect(reply.get("down_bps") == 0 and reply.get("upload_total") == 0, "idle zeros")
+            blob = json.dumps(reply)
+            expect("secret" not in reply and TOKEN not in blob and secret not in blob, "stats op does not echo a bearer")
+            health = handle_message(session, {"op": "health", "auth": secret})
+            expect(health.get("healthy") is False, "dead engine is unhealthy")
+            expect(health.get("reason") == "health_engine_dead", "dead engine reason")
+            expect("secret" not in health, "health op does not echo a bearer")
+        finally:
+            set_helper_root(None)
 
 
 def main() -> int:
