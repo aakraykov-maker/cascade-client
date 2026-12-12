@@ -632,8 +632,10 @@ class Controller:
         accepted = self._ask_on_main(lambda: self.ui.ask_yes(t("tun_admin", get_language())))
         if not accepted:
             raise ConnectCancelled()
-        request_install_helper()
-        if not wait_for_helper():
+        launched = self._ask_on_main(
+            lambda: request_install_helper(int(self.root.winfo_id()))
+        )
+        if not launched or not wait_for_helper():
             raise RuntimeError(t("tun_helper_failed", get_language()))
         recover_stale_path()
         self._watch_gui()

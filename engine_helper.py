@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -143,7 +144,6 @@ def helper_task_xml() -> str:
     <Principal id="Author">
       <UserId>S-1-5-18</UserId>
       <LogonType>ServiceAccount</LogonType>
-      <RunLevel>HighestAvailable</RunLevel>
     </Principal>
   </Principals>
   <Triggers>
@@ -1138,7 +1138,41 @@ def helper_call(payload: dict, timeout: float = 60.0, *, retry: bool = True) -> 
     return {"ok": False, "error": last_err}
 
 
-def request_install_helper() -> None:
+class _ShellExecuteInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("fMask", ctypes.c_ulong),
+        ("hwnd", wintypes.HWND),
+        ("lpVerb", ctypes.c_wchar_p),
+        ("lpFile", ctypes.c_wchar_p),
+        ("lpParameters", ctypes.c_wchar_p),
+        ("lpDirectory", ctypes.c_wchar_p),
+        ("nShow", ctypes.c_int),
+        ("hInstApp", wintypes.HINSTANCE),
+        ("lpIDList", ctypes.c_void_p),
+        ("lpClass", ctypes.c_wchar_p),
+        ("hkeyClass", wintypes.HKEY),
+        ("dwHotKey", wintypes.DWORD),
+        ("hIconOrMonitor", wintypes.HANDLE),
+        ("hProcess", wintypes.HANDLE),
+    ]
+
+
+_SEE_MASK_NOCLOSEPROCESS = 0x00000040
+_SEE_MASK_NOASYNC = 0x00000100
+_WAIT_TIMEOUT = 0x00000102
+
+
+def elevation_started(inst_app: int) -> bool:
+    """ShellExecute codes 32 and below mean the consent dialog did not start a process."""
+    return int(inst_app) > 32
+
+
+def request_install_helper(owner_hwnd: int = 0) -> bool:
+    """Show the real system approval dialog and wait until that process exits.
+
+    Must run on the window thread. A background call returns without a dialog.
+    """
     if getattr(sys, "frozen", False):
         exe = str(Path(sys.executable).resolve())
         params = "--install-helper"
@@ -1146,4 +1180,27 @@ def request_install_helper() -> None:
         exe = sys.executable
         script = str(Path(__file__).resolve().parent / "app.py")
         params = f'"{script}" --install-helper'
-    ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+    info = _ShellExecuteInfo()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = _SEE_MASK_NOCLOSEPROCESS | _SEE_MASK_NOASYNC
+    info.hwnd = owner_hwnd
+    info.lpVerb = "runas"
+    info.lpFile = exe
+    info.lpParameters = params
+    info.nShow = 1
+    shell32 = ctypes.windll.shell32
+    shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_ShellExecuteInfo)]
+    shell32.ShellExecuteExW.restype = wintypes.BOOL
+    if not shell32.ShellExecuteExW(ctypes.byref(info)):
+        return False
+    if not elevation_started(int(info.hInstApp or 0)):
+        return False
+    handle = int(info.hProcess or 0)
+    if not handle:
+        return False
+    kernel32 = ctypes.windll.kernel32
+    try:
+        waited = kernel32.WaitForSingleObject(handle, 120_000)
+    finally:
+        kernel32.CloseHandle(handle)
+    return int(waited) != _WAIT_TIMEOUT

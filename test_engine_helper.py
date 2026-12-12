@@ -16,6 +16,7 @@ from engine_helper import (
     EngineSession,
     current_user_sam,
     handle_message,
+    elevation_started,
     helper_task_xml,
     run_dir_acl_args,
     secret_acl_args,
@@ -171,8 +172,14 @@ def main() -> int:
     xml = helper_task_xml()
     expect(task_xml_matches(xml), "generated task xml matches")
     expect("<LogonType>ServiceAccount</LogonType>" in xml, "service logon, not interactive")
+    expect("HighestAvailable" not in xml, "service account is not an interactive highest token")
     expect("<LogonTrigger>" in xml, "starts at logon")
     expect("InteractiveToken" not in xml, "no interactive highest token")
+    expect(elevation_started(0) is False, "no process is not a consent launch")
+    expect(elevation_started(5) is False, "access denied did not start install")
+    expect(elevation_started(31) is False, "shell error did not start install")
+    expect(elevation_started(32) is False, "code 32 did not start install")
+    expect(elevation_started(42) is True, "a real launch is above 32")
     expect("<UserId>S-1-5-18</UserId>" in xml, "SYSTEM account")
     expect(not task_xml_matches(xml.replace("<LogonTrigger>", "<IdleTrigger>").replace("</LogonTrigger>", "</IdleTrigger>")), "missing logon trigger")
     expect(not task_xml_matches(xml.replace("PT0S", "PT72H")), "72h limit is not current")
@@ -252,7 +259,10 @@ def main() -> int:
     expect("returncode" in run_existing, "/Run result is checked")
     expect("return wait_for_helper(" in run_existing, "True only when helper accepts")
     req = _method(helper_src, "request_install_helper")
-    expect("ShellExecuteW" in req, "uac via runas")
+    expect("ShellExecuteExW" in req, "consent dialog is ShellExecuteEx")
+    expect("elevation_started" in req, "a failed consent launch is not success")
+    expect("ShellExecuteW(" not in req, "unchecked ShellExecuteW is gone")
+    expect("owner_hwnd" in req, "consent dialog has the window as owner")
     expect("helper_task_exists" not in req, "caller decides when to re-register")
     app_src = ROOT.joinpath("app.py").read_text(encoding="utf-8")
     connect = _method(app_src, "connect")
@@ -270,6 +280,8 @@ def main() -> int:
     )
     expect("retire_other_helper" in ensure, "old helper is quit before restart")
     expect("request_install_helper" in ensure, "stale task is re-registered")
+    call_at = ensure.find("request_install_helper")
+    expect("_ask_on_main" in ensure[max(0, call_at - 180) : call_at], "consent runs on the window thread")
     expect("helper_task_exists" not in ensure, "existing task is not a hard stop")
     expect("start_engine" not in ensure, "GUI does not start sing-box")
     expect("recover_stale_path" in ensure, "stale tun recovered before watch")
