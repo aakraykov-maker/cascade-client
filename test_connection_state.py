@@ -20,6 +20,8 @@ from connection import (
     judge_health,
     parse_clash_connections,
     parse_clash_traffic,
+    combine_rates,
+    rate_from_totals,
     should_probe_idle,
 )
 from engine import read_clash_stats
@@ -76,7 +78,10 @@ def _assert_machine() -> None:
     expect(machine.button_state() == "off", "error uses the off button")
 
     machine = _connected()
-    expect(machine.note_probe("unreachable") == "error", "link down is immediate")
+    expect(machine.note_probe("unreachable") == "hiccup", "one wifi loss is a hiccup")
+    expect(machine.phase is Phase.CONNECTED, "one wifi loss stays connected")
+    expect(machine.note_probe("unreachable") == "hiccup", "second wifi loss still waits")
+    expect(machine.note_probe("unreachable") == "error", "third wifi loss is the error")
     expect(machine.detail_key == "path_down", "wifi text key")
     expect(machine.note_probe("up") == "recovered", "path back")
     expect(machine.phase is Phase.DISCONNECTED, "recovery allows connect")
@@ -263,11 +268,84 @@ def _assert_open_traffic_stream() -> None:
     thread.start()
     expect(ready.wait(2.0), "chunk server ready")
     started = time.monotonic()
-    stats = read_clash_stats(port_box[0], TOKEN, timeout=0.8)
+    stats = read_clash_stats(port_box[0], TOKEN, timeout=0.6)
     elapsed = time.monotonic() - started
-    expect(elapsed < 1.0, "open traffic stream does not block the stats read")
+    expect(elapsed < 1.2, "open traffic stream does not block the stats read")
     expect(stats["up_bps"] == 4 and stats["down_bps"] == 5, "chunked traffic sample")
     expect(stats["download_total"] == 3 and stats["upload_total"] == 2, "totals beside the stream")
+
+
+def _raw_pair(traffic: bytes, connections: bytes, *, hold_traffic: float) -> dict:
+    ready = threading.Event()
+    port_box: list[int] = []
+
+    def serve() -> None:
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(4)
+        port_box.append(int(sock.getsockname()[1]))
+
+        def one() -> None:
+            conn, _addr = sock.accept()
+            try:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    piece = conn.recv(1024)
+                    if not piece:
+                        break
+                    data += piece
+                path = data.split(b" ", 2)[1]
+                if path.startswith(b"/traffic"):
+                    conn.sendall(traffic)
+                    if hold_traffic:
+                        time.sleep(hold_traffic)
+                else:
+                    conn.sendall(connections)
+            finally:
+                conn.close()
+
+        workers = [threading.Thread(target=one, daemon=True) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        ready.set()
+        for worker in workers:
+            worker.join(timeout=3)
+        sock.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    expect(ready.wait(2.0), "raw clash server ready")
+    return read_clash_stats(port_box[0], TOKEN, timeout=0.8)
+
+
+def _assert_stream_not_stuck_at_zero() -> None:
+    line_zero = b'{"up":0,"down":0}\n'
+    line_live = b'{"up":80,"down":400}\n'
+    chunk = b"15\r\n" + line_zero + b"\r\n" + b"16\r\n" + line_live + b"\r\n"
+    traffic = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk
+    totals = b'{"downloadTotal":9000,"uploadTotal":1200,"connections":[]}'
+    connections = (
+        b"HTTP/1.1 200 OK\r\nContent-Length: "
+        + str(len(totals)).encode("ascii")
+        + b"\r\nConnection: close\r\n\r\n"
+        + totals
+    )
+    stats = _raw_pair(traffic, connections, hold_traffic=1.5)
+    expect(stats["speed_known"] is True, "a real traffic sample is a known rate")
+    expect(stats["up_bps"] == 80 and stats["down_bps"] == 400, "later stream sample wins")
+    expect(stats["download_total"] == 9000 and stats["upload_total"] == 1200, "session bytes from connections")
+
+    empty = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    quiet = _raw_pair(empty, connections, hold_traffic=1.5)
+    expect(quiet["download_total"] == 9000, "bytes survive an empty traffic stream")
+    expect(quiet["speed_known"] is False, "empty stream is not a measured zero")
+    rated = rate_from_totals(previous_down=0, previous_up=0, down=9000, up=1200, elapsed=1.0)
+    expect(rated == (1200, 9000), "totals become a rate once two samples exist")
+    blended = combine_rates(stream=(0, 0), delta=rated)
+    expect(blended[2] is True and blended[0] == 1200 and blended[1] == 9000, "a zero stream does not hide moved bytes")
+    expect(combine_rates(stream=None, delta=None) == (0, 0, False), "no sample is not a known zero")
+    app_src = __import__("pathlib").Path(__file__).resolve().parent.joinpath("app.py").read_text(encoding="utf-8")
+    expect("uplink=True" in app_src, "connected probe checks the uplink")
 
 
 def _assert_helper_stats_shape() -> None:
@@ -289,6 +367,7 @@ def main() -> int:
     _assert_parse()
     _assert_fake_clash()
     _assert_open_traffic_stream()
+    _assert_stream_not_stuck_at_zero()
     _assert_helper_stats_shape()
     print("connection state tests ok")
     return 0

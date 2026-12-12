@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from client_log import helper_logger
-from connection import judge_health
+from connection import combine_rates, judge_health, rate_from_totals
 from engine import (
     READY_DEADLINE_SEC,
     TUN_INTERFACE_NAME,
@@ -283,6 +283,9 @@ class EngineSession:
         self.exit_serve = False
         self.listen_sock: socket.socket | None = None
         self._lock = threading.Lock()
+        self.stat_down = -1
+        self.stat_up = -1
+        self.stat_at = 0.0
 
     def request_exit(self) -> None:
         with self._lock:
@@ -355,6 +358,9 @@ class EngineSession:
     def _stop_locked(self) -> None:
         sup = self.supervisor
         self.supervisor = None
+        self.stat_down = -1
+        self.stat_up = -1
+        self.stat_at = 0.0
         if sup is not None:
             sup.stop()
         drop_leftover_tun(apply=True)
@@ -472,12 +478,42 @@ def _stats_reply(session: EngineSession) -> dict:
             "ok": True,
             "running": True,
             "hiccup": True,
+            "speed_known": False,
             "up_bps": 0,
             "down_bps": 0,
             "upload_total": 0,
             "download_total": 0,
         }
-    return {"ok": True, "running": True, "hiccup": False, **stats}
+    upload_total = int(stats["upload_total"])
+    download_total = int(stats["download_total"])
+    stream = None
+    if stats["speed_known"]:
+        stream = (int(stats["up_bps"]), int(stats["down_bps"]))
+    now = time.monotonic()
+    with session._lock:
+        delta = None
+        if session.stat_at > 0 and session.stat_down >= 0:
+            delta = rate_from_totals(
+                previous_down=session.stat_down,
+                previous_up=session.stat_up,
+                down=download_total,
+                up=upload_total,
+                elapsed=now - session.stat_at,
+            )
+        up_bps, down_bps, speed_known = combine_rates(stream=stream, delta=delta)
+        session.stat_down = download_total
+        session.stat_up = upload_total
+        session.stat_at = now
+    return {
+        "ok": True,
+        "running": True,
+        "hiccup": False,
+        "speed_known": speed_known,
+        "up_bps": up_bps,
+        "down_bps": down_bps,
+        "upload_total": upload_total,
+        "download_total": download_total,
+    }
 
 
 def _health_reply(session: EngineSession) -> dict:

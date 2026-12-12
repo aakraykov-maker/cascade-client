@@ -910,7 +910,7 @@ class Controller:
             return
 
         def work() -> None:
-            reply = helper_call({"op": "stats"}, timeout=2.0, retry=False)
+            reply = helper_call({"op": "stats"}, timeout=4.0, retry=False)
             self._post_ui(lambda: self._apply_stats(run_id, reply))
 
         threading.Thread(target=work, daemon=True).start()
@@ -929,12 +929,11 @@ class Controller:
         if reply.get("hiccup") or not reply.get("ok"):
             self.link.note_traffic_gap()
         else:
-            self.link.apply_stats(
-                int(reply.get("down_bps") or 0),
-                int(reply.get("up_bps") or 0),
-                int(reply.get("download_total") or 0),
-                int(reply.get("upload_total") or 0),
-            )
+            self.link.session_down = int(reply.get("download_total") or 0)
+            self.link.session_up = int(reply.get("upload_total") or 0)
+            if reply.get("speed_known"):
+                self.link.down_bps = int(reply.get("down_bps") or 0)
+                self.link.up_bps = int(reply.get("up_bps") or 0)
         self._show_current_stats()
 
     def _status_tick(self, run_id: int) -> None:
@@ -948,7 +947,7 @@ class Controller:
             running = bool(reply.get("running")) if reached else None
             kind = "up"
             if host:
-                kind = probe_server_kind(host, port, timeout=2.0)
+                kind = probe_server_kind(host, port, timeout=2.0, uplink=True)
             self._post_ui(lambda: self._apply_status(run_id, reached, running, kind))
 
         threading.Thread(target=work, daemon=True).start()

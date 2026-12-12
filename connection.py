@@ -46,6 +46,36 @@ def judge_health(*, engine_alive: bool, api_ok: bool, adapter_present: bool) -> 
     return HealthVerdict(True, "")
 
 
+def combine_rates(
+    *,
+    stream: tuple[int, int] | None,
+    delta: tuple[int, int] | None,
+) -> tuple[int, int, bool]:
+    """(up bytes/s, down bytes/s, known). A zero stream sample does not hide bytes that moved."""
+    if stream is None and delta is None:
+        return (0, 0, False)
+    stream_up, stream_down = stream if stream is not None else (0, 0)
+    delta_up, delta_down = delta if delta is not None else (0, 0)
+    return (max(stream_up, delta_up), max(stream_down, delta_down), True)
+
+
+def rate_from_totals(
+    *,
+    previous_down: int,
+    previous_up: int,
+    down: int,
+    up: int,
+    elapsed: float,
+) -> tuple[int, int] | None:
+    """Bytes/s since the previous sample. None until two samples exist."""
+    if elapsed <= 0 or previous_down < 0 or previous_up < 0:
+        return None
+    return (
+        int(max(0.0, (up - previous_up) / elapsed)),
+        int(max(0.0, (down - previous_down) / elapsed)),
+    )
+
+
 def should_probe_idle(*, window_visible: bool, busy: bool, tunnel_up: bool) -> bool:
     """Idle server probe runs only while the window is on screen and the tunnel is down."""
     return bool(window_visible) and not busy and not tunnel_up
@@ -285,16 +315,13 @@ class ConnectionMachine:
         return "hiccup"
 
     def note_probe(self, kind: str) -> str:
-        """`up`, one `hiccup`, or `unreachable`. A single soft miss stays connected."""
+        """`up`, `hiccup`, or `unreachable`. One miss stays connected; three drop."""
         if kind not in {"up", "hiccup", "unreachable"}:
             kind = "hiccup"
         if self.phase is Phase.CONNECTED:
             if kind == "up":
                 self._probe_misses = 0
                 return "ok"
-            if kind == "unreachable":
-                self._fail("path_down")
-                return "error"
             self._probe_misses += 1
             if self._probe_misses >= PROBE_HICCUP_LIMIT:
                 self._fail("path_down")

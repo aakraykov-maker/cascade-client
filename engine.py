@@ -278,8 +278,12 @@ def lan_direct_cidrs(server_host: str) -> list[str]:
 _NET_DOWN = {50, 51, 64, 65, 100, 101, 10050, 10051, 10064, 10065}
 
 
-def probe_server_kind(host: str, port: int, timeout: float = 2.0) -> str:
-    """`up`, `unreachable` (link down), or `hiccup` (timeout or refusal). No TUN."""
+def probe_server_kind(host: str, port: int, timeout: float = 2.0, *, uplink: bool = False) -> str:
+    """`up`, `unreachable` (link down), or `hiccup` (timeout or refusal). No TUN.
+
+    uplink=True, used while the tunnel is already up, sends the probe from a
+    physical adapter so the tunnel cannot answer it locally.
+    """
     target_host = str(host or "").strip()
     try:
         target_port = int(port)
@@ -287,8 +291,19 @@ def probe_server_kind(host: str, port: int, timeout: float = 2.0) -> str:
         return "hiccup"
     if not target_host or target_port <= 0 or target_port > 65535:
         return "hiccup"
+    source: str | None = None
+    if uplink and tun_adapter_present():
+        source = _uplink_ipv4()
+        if source is None:
+            return "unreachable"
     try:
-        with socket.create_connection((target_host, target_port), timeout=timeout):
+        if source is None:
+            with socket.create_connection((target_host, target_port), timeout=timeout):
+                return "up"
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.bind((source, 0))
+            sock.connect((target_host, target_port))
             return "up"
     except socket.gaierror:
         return "unreachable"
@@ -393,6 +408,14 @@ _CR_SUCCESS = 0
 
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+_iphlpapi.GetAdaptersAddresses.argtypes = [
+    wintypes.ULONG,
+    wintypes.ULONG,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.POINTER(wintypes.ULONG),
+]
+_iphlpapi.GetAdaptersAddresses.restype = wintypes.ULONG
 _setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
 _cfgmgr32 = ctypes.WinDLL("cfgmgr32", use_last_error=True)
 _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -708,6 +731,69 @@ def job_limit_flags(job: int) -> int:
     if not ok:
         raise ctypes.WinError(ctypes.get_last_error())
     return int(info.BasicLimitInformation.LimitFlags)
+
+
+def _uplink_ipv4() -> str | None:
+    """IPv4 on an up adapter other than loopback and the cascade tunnel.
+
+    None means the tunnel is the only up interface. Does not change adapters
+    and does not log the address.
+    """
+    if sys.platform != "win32":
+        return None
+    flags = 0x0002 | 0x0004 | 0x0008
+    size = wintypes.ULONG(16 * 1024)
+    for _ in range(3):
+        buf = ctypes.create_string_buffer(int(size.value))
+        ret = _iphlpapi.GetAdaptersAddresses(2, flags, None, buf, ctypes.byref(size))
+        if ret == 0:
+            break
+        if ret != 111:  # ERROR_BUFFER_OVERFLOW
+            return None
+    else:
+        return None
+    addr = ctypes.addressof(buf)
+    end = addr + len(buf)
+    while addr and addr < end:
+        length = int(ctypes.c_ulong.from_address(addr).value)
+        if length < 112:
+            break
+        next_ptr = int(ctypes.c_void_p.from_address(addr + 8).value or 0)
+        unicast = int(ctypes.c_void_p.from_address(addr + 24).value or 0)
+        name_ptr = int(ctypes.c_void_p.from_address(addr + 72).value or 0)
+        if_type = int(ctypes.c_ulong.from_address(addr + 100).value)
+        oper = int(ctypes.c_ulong.from_address(addr + 104).value)
+        friendly = ""
+        if name_ptr:
+            friendly = ctypes.wstring_at(name_ptr)
+        usable = oper == 1 and if_type != 24 and friendly.casefold() != TUN_INTERFACE_NAME
+        if usable:
+            found = _first_ipv4(unicast)
+            if found:
+                return found
+        if not next_ptr or next_ptr == addr:
+            break
+        addr = next_ptr
+    return None
+
+
+def _first_ipv4(unicast: int) -> str | None:
+    seen = 0
+    while unicast and seen < 32:
+        seen += 1
+        nxt = int(ctypes.c_void_p.from_address(unicast + 8).value or 0)
+        sockaddr = int(ctypes.c_void_p.from_address(unicast + 16).value or 0)
+        if sockaddr:
+            family = int(ctypes.c_ushort.from_address(sockaddr).value)
+            if family == 2:
+                raw = ctypes.string_at(sockaddr + 4, 4)
+                octets = list(raw)
+                if octets != [0, 0, 0, 0] and octets[0] != 127:
+                    return ".".join(str(part) for part in octets)
+        if not nxt or nxt == unicast:
+            break
+        unicast = nxt
+    return None
 
 
 def tun_adapter_present(name: str = TUN_INTERFACE_NAME) -> bool:
@@ -1039,8 +1125,21 @@ def attach_clash_api(config_path: Path, *, port: int, secret: str) -> None:
     config_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def _clash_body(port: int, path: str, secret: str, *, timeout: float, limit: int) -> bytes:
-    """One Clash GET. The bearer stays on this socket and is never logged."""
+def _clash_body(
+    port: int,
+    path: str,
+    secret: str,
+    *,
+    timeout: float,
+    limit: int,
+    hold_open: bool,
+) -> bytes:
+    """One Clash GET. The bearer stays on this socket and is never logged.
+
+    /traffic is a stream: keep reading until the deadline and return every
+    chunk received. A one-shot read that stops at the first newline misses
+    the sample sing-box emits about a second later.
+    """
     sock = socket.create_connection(("127.0.0.1", int(port)), timeout=timeout)
     try:
         sock.settimeout(timeout)
@@ -1053,7 +1152,12 @@ def _clash_body(port: int, path: str, secret: str, *, timeout: float, limit: int
         )
         sock.sendall(request.encode("ascii"))
         data = b""
-        while len(data) < limit + 4096:
+        deadline = time.monotonic() + timeout
+        while len(data) < limit + 4096 and time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
             try:
                 piece = sock.recv(2048)
             except socket.timeout:
@@ -1064,8 +1168,8 @@ def _clash_body(port: int, path: str, secret: str, *, timeout: float, limit: int
             head, sep, body = data.partition(b"\r\n\r\n")
             if not sep:
                 continue
-            if path == "/traffic" and b"\n" in body:
-                break
+            if hold_open:
+                continue
             for line in head.split(b"\r\n"):
                 if line.lower().startswith(b"content-length:"):
                     try:
@@ -1090,26 +1194,44 @@ def _clash_checked(head: bytes, body: bytes) -> bytes:
     return body
 
 
-def read_clash_stats(port: int, secret: str, *, timeout: float = 0.8) -> dict[str, int]:
-    """Speed from /traffic and session bytes from /connections. No TUN."""
+def read_clash_stats(port: int, secret: str, *, timeout: float = 1.3) -> dict[str, int | bool]:
+    """Speed from the /traffic stream and session bytes from /connections. No TUN.
+
+    An empty or still-open /traffic stream is not a successful zero rate when
+    /connections shows bytes already moved. speed_known is false in that case.
+    """
     if port <= 0 or port > 65535 or not secret:
         raise OSError("clash stats unavailable")
     try:
-        traffic_raw = _clash_body(port, "/traffic", secret, timeout=timeout, limit=8192)
-        totals_raw = _clash_body(port, "/connections", secret, timeout=timeout, limit=262144)
+        totals_raw = _clash_body(
+            port, "/connections", secret, timeout=min(0.8, timeout), limit=262144, hold_open=False
+        )
     except OSError:
         raise OSError("clash stats unavailable") from None
-    traffic = parse_clash_traffic(traffic_raw)
     totals = parse_clash_connections(totals_raw)
-    if traffic is None or totals is None:
+    if totals is None:
         raise OSError("clash stats unavailable")
-    up_bps, down_bps = traffic
     download_total, upload_total = totals
+    traffic: tuple[int, int] | None = None
+    try:
+        traffic_raw = _clash_body(
+            port, "/traffic", secret, timeout=timeout, limit=8192, hold_open=True
+        )
+        traffic = parse_clash_traffic(traffic_raw)
+    except OSError:
+        traffic = None
+    if traffic is None:
+        # No object yet. Do not pretend the rate is a measured zero.
+        up_bps, down_bps, speed_known = 0, 0, False
+    else:
+        up_bps, down_bps = traffic
+        speed_known = True
     return {
         "up_bps": up_bps,
         "down_bps": down_bps,
         "upload_total": upload_total,
         "download_total": download_total,
+        "speed_known": speed_known,
     }
 
 
