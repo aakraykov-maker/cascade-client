@@ -214,9 +214,10 @@ def _assert_configs() -> None:
             expect(tun["strict_route"] is False, "strict_route stays false")
             expect("stack" not in tun, "stack is not set")
             expect(conf["log"]["level"] == "warn", "warn log")
+            expect(conf["route"]["rules"][0].get("action") == "sniff", "sniff is first")
             expect(
-                not any(rule.get("action") == "sniff" for rule in conf["route"]["rules"]),
-                "no sniff",
+                conf["route"]["rules"][1] == {"port": 53, "action": "hijack-dns"},
+                "port 53 hijack follows sniff",
             )
             dest = root / f"case-{index}.json"
             write_runtime_config(_profile(host), dest, lan_direct=lan, steal_default=steal)

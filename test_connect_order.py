@@ -70,10 +70,9 @@ def main() -> int:
     expect("Remove-NetAdapter" not in joined, "no powershell adapter removal")
     expect(idle["log"]["level"] == "warn", "log level is warn")
     expect("stack" not in tun, "tun stack stays at the sing-box default")
-    expect(
-        not any(rule.get("action") == "sniff" for rule in idle["route"]["rules"]),
-        "client sniff rule is gone",
-    )
+    expect(idle["route"]["rules"][0].get("action") == "sniff", "sniff runs first so DoH names are visible")
+    expect(idle["inbounds"][0].get("dns_mode") == "hijack", "tun dns mode is hijack")
+    expect(idle["inbounds"][0].get("strict_route") is False, "strict_route stays off")
     if not tun_adapter_present("cascade"):
         expect(drop_leftover_tun(apply=True) == (), "missing adapter skips cleanup")
     with TemporaryDirectory() as raw:

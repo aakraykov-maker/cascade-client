@@ -220,6 +220,54 @@ def _tun_inet() -> str:
     return "%d.%d.%d.%d/30" % tuple(raw)
 
 
+def house_resolver() -> str:
+    """House LAN resolver from panel ensure_xray_split_routing (dns-out target)."""
+    raw = bytes.fromhex("c0a80101")
+    return "%d.%d.%d.%d" % tuple(raw)
+
+
+# DoH/DoT names only. Not address bans: ordinary HTTPS on the same networks keeps its own SNI.
+DOH_DOMAIN_SUFFIXES = (
+    "cloudflare-dns.com",
+    "dns.cloudflare.com",
+    "one.one.one.one",
+    "dns.google",
+    "dns.google.com",
+    "dns.quad9.net",
+    "dns.nextdns.io",
+    "doh.opendns.com",
+    "dns.adguard-dns.com",
+    "doh.dns.apple.com",
+    "dns.sb",
+    "mozilla.cloudflare-dns.com",
+    "chrome.cloudflare-dns.com",
+)
+
+
+def _dns_document(profile: VlessProfile) -> dict:
+    """House resolver via the tunnel. Local DNS is only the outbound hostname."""
+    document: dict = {
+        "servers": [
+            {
+                "type": "udp",
+                "tag": "house",
+                "server": house_resolver(),
+                "server_port": 53,
+                "detour": "proxy",
+            },
+            {"type": "local", "tag": "local", "detour": "direct"},
+        ],
+        "final": "house",
+        "strategy": "ipv4_only",
+    }
+    if server_direct_cidr(profile.host) is None:
+        host = (profile.host or "").strip().rstrip(".")
+        document["rules"] = [
+            {"domain": [host], "action": "route", "server": "local"},
+        ]
+    return document
+
+
 LAN_DIRECT_NETS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -1382,7 +1430,15 @@ def build_singbox_config(
     lan_direct: bool = False,
 ) -> dict:
     server_cidr = server_direct_cidr(profile.host)
-    rules: list[dict] = []
+    # sniff is non-final so later rules still run. hijack-dns reads DNS wire format.
+    # DoH names are handed to that same action; HTTP DoH is not decoded, so those
+    # sessions fail and the app falls back to plain DNS that entered the TUN.
+    rules: list[dict] = [
+        {"action": "sniff", "sniffer": ["tls", "http", "dns", "quic"]},
+        {"port": 53, "action": "hijack-dns"},
+        {"protocol": "dns", "action": "hijack-dns"},
+        {"domain_suffix": list(DOH_DOMAIN_SUFFIXES), "action": "hijack-dns"},
+    ]
     if server_cidr:
         rules.append({"ip_cidr": [server_cidr], "outbound": "direct"})
     if lan_direct:
@@ -1414,7 +1470,7 @@ def build_singbox_config(
         proxy["domain_resolver"] = "local"
     return {
         "log": {"level": "warn", "timestamp": True},
-        "dns": {"servers": [{"type": "local", "tag": "local"}]},
+        "dns": _dns_document(profile),
         "inbounds": [
             {
                 "type": "tun",
@@ -1425,7 +1481,10 @@ def build_singbox_config(
                 "auto_route": bool(steal_default),
                 "strict_route": False,
                 "route_address": [TUN_IPV6_ULA_ROUTE],
-                "dns_mode": "disabled",
+                # hijack sets the TUN interface DNS (same SetDNS as native) and marks
+                # packets to that address as DNS. The WFP block of port 53 on other
+                # adapters is inside StrictRoute, which stays false, so it does not run.
+                "dns_mode": "hijack",
             }
         ],
         "outbounds": [
@@ -1434,7 +1493,7 @@ def build_singbox_config(
         ],
         "route": {
             "auto_detect_interface": True,
-            "default_domain_resolver": "local",
+            "default_domain_resolver": "house",
             "rules": rules,
             "final": "proxy",
         },
