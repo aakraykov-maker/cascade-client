@@ -30,6 +30,13 @@ def load_signing_key() -> SigningKey:
     return SigningKey(seed)
 
 
+def sign_bytes(payload: bytes, dest: Path) -> Path:
+    signature = load_signing_key().sign(payload).signature
+    dest.write_bytes(signature)
+    verify_detached_signature(payload, dest.read_bytes())
+    return dest
+
+
 def sign_file(zip_path: Path, sig_path: Path | None = None) -> Path:
     dest = sig_path if sig_path is not None else zip_path.with_name(zip_path.name + ".sig")
     payload = zip_path.read_bytes()

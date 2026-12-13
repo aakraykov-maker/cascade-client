@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import ssl
 import urllib.error
@@ -178,6 +179,56 @@ def download_url(url: str, progress=None) -> bytes:
         require_pinned_repo=require_repo,
         progress=progress,
     )
+
+
+def write_hashed_chunks(read, dest: Path, progress=None, total: int = 0) -> tuple[int, str]:
+    """Write read(n) chunks to dest. The return value is size and sha256, not the bytes."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_name(dest.name + ".partial")
+    hasher = hashlib.sha256()
+    done = 0
+    try:
+        with partial.open("wb") as out:
+            while True:
+                piece = read(64 * 1024)
+                if not piece:
+                    break
+                out.write(piece)
+                hasher.update(piece)
+                done += len(piece)
+                if progress is not None:
+                    progress(done, total)
+        partial.replace(dest)
+    except Exception:
+        try:
+            if partial.is_file():
+                partial.unlink()
+        except OSError:
+            pass
+        raise
+    return done, hasher.hexdigest()
+
+
+def download_to_file(url: str, dest: Path, progress=None) -> tuple[int, str]:
+    """Stream a payload to disk. Does not return the body."""
+    require_repo = _host(url) in REPO_PATH_HOSTS
+    assert_https_url(url, require_pinned_repo=require_repo)
+    request = urllib.request.Request(url, headers=_headers("application/octet-stream"))
+    try:
+        with _opener().open(request, timeout=120) as response:
+            final = response.geturl()
+            assert_https_url(final, require_pinned_repo=False)
+            total = 0
+            try:
+                total = int(response.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            return write_hashed_chunks(response.read, dest, progress=progress, total=total)
+    except urllib.error.HTTPError as exc:
+        raise PayloadError(f"download failed: HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise PayloadError("download failed") from exc
 
 
 def find_named_asset(release: dict, name: str) -> dict | None:

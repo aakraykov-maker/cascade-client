@@ -18,20 +18,29 @@ import ctypes
 from ctypes import wintypes
 
 from client_log import gui_logger
+from i18n import t
 from payload_security import (
+    ASSET_NAME,
     PayloadError,
     assert_safe_zip,
     sibling_sig_path,
     verify_files,
     zip_entry_unsafe,
 )
-from version import APP_VERSION, write_program_version
+from release_manifest import check_manifest, load_signed_manifest
+from uninstall_stub import write_uninstall_cmd
+from version import APP_VERSION, read_program_version, strip_release_tag, write_program_version
 
 WAIT_TIMEOUT_SEC = 60.0
 COPY_RETRY_SEC = 60.0
 COPY_RETRY_SLEEP_SEC = 0.2
+NEW_EXE_WATCH_SEC = 10.0
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 DETACHED_APPLY_ENV = "CASCADE_APPLY_DETACHED"
+PREV_DIR_NAME = "Cascade.prev"
+KEEP_INSTALL_FILES = frozenset({"cascade.version", "Uninstall.cmd"})
+STAGING_PREFIXES = ("cascade-payload-", "cascade-unpack-")
+MB_ICONINFORMATION = 0x00000040
 
 
 def settings_dir() -> Path:
@@ -253,27 +262,67 @@ def unlock_install_exe(install_dir: Path) -> None:
     stop_image_pids(Path(install_dir) / "Cascade.exe")
 
 
-def _finish_install(source: Path, install_dir: Path) -> int:
-    """Copy payload into install_dir even if the UI pid is still alive.
+def _finish_install(
+    source: Path,
+    install_dir: Path,
+    *,
+    manifest_path: Path | None = None,
+    allow_test: bool = False,
+    staging_dir: Path | None = None,
+) -> int:
+    """Copy the new payload over the install, then roll back if it does not stay up.
 
-    Locked files are retried until COPY_RETRY_SEC. The helper does not return 1
-    only because wait_for_pid saw a live parent.
+    The install is snapshotted to Cascade.prev once. Locked files are retried
+    until COPY_RETRY_SEC. A dead new exe restores that one snapshot.
     """
     refuse_settings_target(install_dir)
-    deadline = time.time() + COPY_RETRY_SEC
+    try:
+        version = accepted_payload_version(
+            manifest_path,
+            allow_test=allow_test,
+            staging_dir=staging_dir,
+        )
+    except PayloadError:
+        gui_logger().exception("manifest rejected")
+        return 1
+    try:
+        prev = snapshot_install(install_dir)
+    except Exception:
+        gui_logger().exception("install snapshot failed")
+        return 1
+    tree = payload_root(source)
+    deadline = time.time() + _copy_retry_sec()
     while True:
         try:
             unlock_install_exe(install_dir)
-            copy_files(payload_root(source), install_dir)
-            write_program_version(install_dir, APP_VERSION)
-            _write_uninstall_registry(install_dir, APP_VERSION)
-            start_installed_client(install_dir)
-            return 0
+            copy_files(tree, install_dir)
+            remove_stale_files(install_dir, tree)
+            write_program_version(install_dir, version)
+            write_uninstall_cmd(install_dir)
+            _write_uninstall_registry(install_dir, version)
+            break
         except OSError:
             if time.time() >= deadline:
                 gui_logger().exception("payload copy failed")
+                _rollback_install(install_dir, prev)
                 return 1
             time.sleep(COPY_RETRY_SLEEP_SEC)
+    try:
+        proc = start_installed_client(install_dir)
+    except OSError:
+        gui_logger().exception("relaunch failed")
+        _rollback_install(install_dir, prev)
+        return 1
+    if proc is not None and not new_exe_stayed_up(proc):
+        gui_logger().error("new exe exited within the watch window")
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+        _rollback_install(install_dir, prev)
+        return 1
+    return 0
 
 
 def _detached_creation_flags() -> int:
@@ -316,13 +365,13 @@ def spawn_detached_self() -> bool:
     return True
 
 
-def start_installed_client(install_dir: Path) -> None:
+def start_installed_client(install_dir: Path):
     exe = Path(install_dir) / "Cascade.exe"
     if not exe.is_file():
-        return
+        return None
     env = os.environ.copy()
     env.pop(DETACHED_APPLY_ENV, None)
-    subprocess.Popen(
+    return subprocess.Popen(
         [str(exe), "--after-update"],
         cwd=str(exe.parent),
         env=env,
@@ -331,20 +380,233 @@ def start_installed_client(install_dir: Path) -> None:
     )
 
 
-def apply_extracted(source: Path, install_dir: Path, parent_pid: int) -> int:
+def _copy_retry_sec() -> float:
+    raw = os.environ.get("CASCADE_COPY_RETRY_SEC", "").strip()
+    if not raw:
+        return COPY_RETRY_SEC
+    try:
+        return float(raw)
+    except ValueError:
+        return COPY_RETRY_SEC
+
+
+def _watch_sec() -> float:
+    raw = os.environ.get("CASCADE_UPDATE_WATCH_SEC", "").strip()
+    if not raw:
+        return NEW_EXE_WATCH_SEC
+    try:
+        return float(raw)
+    except ValueError:
+        return NEW_EXE_WATCH_SEC
+
+
+def _update_test_mode() -> bool:
+    return os.environ.get("CASCADE_UPDATE_TEST", "").strip().lower() in {"1", "true", "yes"}
+
+
+def new_exe_stayed_up(proc: object) -> bool:
+    """True when the new process is still running after the watch window."""
+    poll = getattr(proc, "poll", None)
+    if not callable(poll):
+        return True
+    if poll() is not None:
+        return False
+    limit = _watch_sec()
+    if limit <= 0:
+        return True
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        if poll() is not None:
+            return False
+        time.sleep(0.05)
+    return poll() is None
+
+
+def show_rollback_message(text: str | None = None) -> None:
+    message = text or t("update_rollback", "ru")
+    if _update_test_mode():
+        dest = os.environ.get("CASCADE_ROLLBACK_MESSAGE_FILE", "").strip()
+        if dest:
+            Path(dest).write_text(message, encoding="utf-8")
+        return
+    if sys.platform == "win32":
+        ctypes.windll.user32.MessageBoxW(None, message, "DarkM cascade-client", MB_ICONINFORMATION)
+
+
+def previous_install_dir(install_dir: Path) -> Path:
+    return Path(install_dir).resolve().parent / PREV_DIR_NAME
+
+
+def snapshot_install(install_dir: Path) -> Path | None:
+    """Copy the install to Cascade.prev once. Refuses to wipe a foreign prev folder."""
+    install_dir = Path(install_dir).resolve()
+    if not install_dir.is_dir() or not any(install_dir.iterdir()):
+        return None
+    prev = previous_install_dir(install_dir)
+    if prev == install_dir:
+        raise RuntimeError("refusing to snapshot onto the install dir")
+    if prev.exists():
+        has_files = any(prev.iterdir())
+        if has_files and not (prev / "cascade.version").is_file():
+            raise RuntimeError("refusing to replace Cascade.prev without cascade.version")
+        shutil.rmtree(prev)
+    shutil.copytree(install_dir, prev)
+    return prev
+
+
+def restore_snapshot(install_dir: Path, prev: Path) -> None:
+    install_dir = Path(install_dir).resolve()
+    prev = Path(prev).resolve()
+    if prev.name != PREV_DIR_NAME or prev.parent != install_dir.parent:
+        raise RuntimeError("refusing to restore from an unexpected folder")
+    if not (prev / "cascade.version").is_file():
+        raise RuntimeError("refusing to restore without cascade.version")
+    if install_dir.exists() and not (install_dir / "cascade.version").is_file():
+        raise RuntimeError("refusing to remove a folder without cascade.version")
+    if install_dir.exists():
+        shutil.rmtree(install_dir)
+    shutil.copytree(prev, install_dir)
+
+
+def remove_stale_files(install_dir: Path, source: Path) -> None:
+    """Delete install files that the new payload does not contain."""
+    keep: set[str] = set()
+    for dirpath, _dirs, files in os.walk(source):
+        for name in files:
+            rel = (Path(dirpath) / name).relative_to(source).as_posix()
+            keep.add(rel)
+    install_dir = Path(install_dir)
+    for dirpath, _dirs, files in os.walk(install_dir, topdown=False):
+        current = Path(dirpath)
+        for name in files:
+            rel = (current / name).relative_to(install_dir).as_posix()
+            if rel not in keep and rel not in KEEP_INSTALL_FILES:
+                (current / name).unlink()
+        if current == install_dir:
+            continue
+        rel_dir = current.relative_to(install_dir).as_posix()
+        if not (source / rel_dir).is_dir():
+            try:
+                current.rmdir()
+            except OSError:
+                pass
+
+
+def delete_staging(path: Path | None) -> None:
+    if path is None:
+        return
+    target = Path(path)
+    try:
+        if not target.exists():
+            return
+        resolved = target.resolve()
+    except OSError:
+        return
+    if not resolved.name.startswith(STAGING_PREFIXES):
+        return
+    shutil.rmtree(resolved, ignore_errors=True)
+    if not resolved.exists() or _update_test_mode() or sys.platform != "win32":
+        return
+    if any(mark in resolved.name for mark in ('"', "&", "|", ">")):
+        return
+    script = f'ping 127.0.0.1 -n 6 >nul & rmdir /s /q "{resolved}"'
+    try:
+        subprocess.Popen(
+            ["cmd", "/c", script],
+            close_fds=True,
+            creationflags=_detached_creation_flags(),
+        )
+    except OSError:
+        gui_logger().exception("staging delete schedule failed")
+
+
+def implicit_staging_dir(source: Path) -> Path | None:
+    parent = Path(source).resolve().parent
+    if parent.name.startswith("cascade-payload-"):
+        return parent
+    return None
+
+
+def accepted_payload_version(
+    manifest_path: Path | None,
+    *,
+    allow_test: bool,
+    staging_dir: Path | None,
+) -> str:
+    if manifest_path is None:
+        return APP_VERSION
+    document = load_signed_manifest(manifest_path)
+    zip_path = None
+    if staging_dir is not None:
+        candidate = Path(staging_dir) / ASSET_NAME
+        if candidate.is_file():
+            zip_path = candidate
+    if zip_path is None:
+        raise PayloadError("manifest required")
+    check_manifest(
+        document,
+        tag=str(document.get("version") or ""),
+        allow_test=allow_test,
+        zip_path=zip_path,
+    )
+    return strip_release_tag(str(document.get("version") or ""))
+
+
+def _rollback_install(install_dir: Path, prev: Path | None) -> None:
+    if prev is None:
+        return
+    try:
+        restore_snapshot(install_dir, prev)
+    except Exception:
+        gui_logger().exception("rollback restore failed")
+        return
+    show_rollback_message()
+    try:
+        start_installed_client(install_dir)
+    except OSError:
+        gui_logger().exception("rollback relaunch failed")
+
+
+def apply_extracted(
+    source: Path,
+    install_dir: Path,
+    parent_pid: int,
+    *,
+    manifest_path: Path | None = None,
+    allow_test: bool = False,
+    staging_dir: Path | None = None,
+) -> int:
     if spawn_detached_self():
         return 0
     refuse_settings_target(install_dir)
-    if getattr(sys, "frozen", False):
-        wait_for_pid(parent_pid)
+    staging = staging_dir if staging_dir is not None else implicit_staging_dir(source)
     try:
-        return _finish_install(source, install_dir)
+        if getattr(sys, "frozen", False):
+            wait_for_pid(parent_pid)
+        return _finish_install(
+            source,
+            install_dir,
+            manifest_path=manifest_path,
+            allow_test=allow_test,
+            staging_dir=staging,
+        )
     except Exception:
         gui_logger().exception("apply extracted failed")
         return 1
+    finally:
+        delete_staging(staging)
 
 
-def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path | None = None) -> int:
+def apply_zip(
+    zip_path: Path,
+    install_dir: Path,
+    parent_pid: int,
+    sig_path: Path | None = None,
+    *,
+    manifest_path: Path | None = None,
+    allow_test: bool = False,
+    staging_dir: Path | None = None,
+) -> int:
     if spawn_detached_self():
         return 0
     refuse_settings_target(install_dir)
@@ -367,13 +629,29 @@ def apply_zip(zip_path: Path, install_dir: Path, parent_pid: int, sig_path: Path
         extract_zip(zip_path, staging)
         if getattr(sys, "frozen", False):
             wait_for_pid(parent_pid)
-        return _finish_install(staging, install_dir)
+        return _finish_install(
+            staging,
+            install_dir,
+            manifest_path=manifest_path,
+            allow_test=allow_test,
+            staging_dir=staging_dir or staging,
+        )
     except Exception:
         gui_logger().exception("apply zip failed")
-        shutil.rmtree(staging, ignore_errors=True)
         return 1
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        delete_staging(staging)
+        if staging_dir is not None and staging_dir.resolve() != staging.resolve():
+            delete_staging(staging_dir)
+
+
+def _settings_unchanged(before: tuple[tuple[str, int, int], ...], after: tuple[tuple[str, int, int], ...]) -> bool:
+    """Rejected payloads are logged under logs/. That is not a settings change."""
+
+    def keep(rows: tuple[tuple[str, int, int], ...]) -> tuple[tuple[str, int, int], ...]:
+        return tuple(row for row in rows if row[0] != "logs" and not row[0].startswith("logs/"))
+
+    return keep(before) == keep(after)
 
 
 def _snapshot(path: Path) -> tuple[tuple[str, int, int], ...]:
@@ -396,6 +674,8 @@ def self_test() -> int:
     from nacl.signing import SigningKey
     import payload_security as sec
 
+    os.environ["CASCADE_UPDATE_TEST"] = "1"
+    os.environ["CASCADE_UPDATE_WATCH_SEC"] = "0"
     settings = settings_dir()
     before = _snapshot(settings)
     original = sec.UPDATE_PUBLIC_KEY_HEX
@@ -407,6 +687,7 @@ def self_test() -> int:
             install = td / "install"
             install.mkdir()
             (install / "keep.txt").write_text("keep-me", encoding="utf-8")
+            write_program_version(install, "0.0.2")
             zip_path = td / "tiny.zip"
             with zipfile.ZipFile(zip_path, "w") as archive:
                 archive.writestr("hello.txt", "from-zip")
@@ -419,9 +700,17 @@ def self_test() -> int:
                 return 1
             hello = (install / "hello.txt").read_text(encoding="utf-8")
             nested = (install / "nested" / "a.txt").read_text(encoding="utf-8")
-            keep = (install / "keep.txt").read_text(encoding="utf-8")
-            if hello != "from-zip" or nested != "nested-ok" or keep != "keep-me":
+            if hello != "from-zip" or nested != "nested-ok":
                 print("fail: install dir contents", file=sys.stderr)
+                return 1
+            if (install / "keep.txt").exists():
+                print("fail: stale install file was kept", file=sys.stderr)
+                return 1
+            if read_program_version(install) != APP_VERSION:
+                print("fail: version file", file=sys.stderr)
+                return 1
+            if not (install / "Uninstall.cmd").is_file():
+                print("fail: uninstall cmd was not rewritten", file=sys.stderr)
                 return 1
             if (install / "Cascade.exe").exists():
                 print("fail: test zip must not contain Cascade.exe", file=sys.stderr)
@@ -434,6 +723,9 @@ def self_test() -> int:
 
                 class Proc:
                     pid = 1
+
+                    def poll(self):
+                        return None
 
                 return Proc()
 
@@ -490,7 +782,7 @@ def self_test() -> int:
     finally:
         sec.UPDATE_PUBLIC_KEY_HEX = original
     after = _snapshot(settings)
-    if before != after:
+    if not _settings_unchanged(before, after):
         print("fail: settings dir changed", file=sys.stderr)
         return 1
     print("updater self-test ok")
@@ -542,10 +834,30 @@ def test_live_parent_applies(
     return 0
 
 
+def _take_option(args: list[str], name: str) -> tuple[list[str], str | None]:
+    kept: list[str] = []
+    value: str | None = None
+    index = 0
+    while index < len(args):
+        if args[index] == name and index + 1 < len(args):
+            value = args[index + 1]
+            index += 2
+            continue
+        kept.append(args[index])
+        index += 1
+    return kept, value
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args == ["--self-test"]:
         return self_test()
+    allow_test = "--allow-test" in args
+    args = [item for item in args if item != "--allow-test"]
+    args, manifest_text = _take_option(args, "--manifest")
+    args, staging_text = _take_option(args, "--staging")
+    manifest_path = Path(manifest_text) if manifest_text else None
+    staging_dir = Path(staging_text) if staging_text else None
     if args[:1] == ["--apply-extracted"]:
         if len(args) != 4:
             print(
@@ -562,7 +874,14 @@ def main(argv: list[str] | None = None) -> int:
         if not source.is_dir():
             print("extracted dir not found", file=sys.stderr)
             return 2
-        return apply_extracted(source, Path(args[2]), parent_pid)
+        return apply_extracted(
+            source,
+            Path(args[2]),
+            parent_pid,
+            manifest_path=manifest_path,
+            allow_test=allow_test,
+            staging_dir=staging_dir,
+        )
     if len(args) not in {3, 4}:
         print("usage: updater.py <zip> <install_dir> <parent_pid> [sig]", file=sys.stderr)
         print("       updater.py --apply-extracted <dir> <install_dir> <parent_pid>", file=sys.stderr)
@@ -579,7 +898,15 @@ def main(argv: list[str] | None = None) -> int:
         print("zip not found", file=sys.stderr)
         return 2
     sig_path = Path(args[3]) if len(args) == 4 else sibling_sig_path(zip_path)
-    return apply_zip(zip_path, install_dir, parent_pid, sig_path=sig_path)
+    return apply_zip(
+        zip_path,
+        install_dir,
+        parent_pid,
+        sig_path=sig_path,
+        manifest_path=manifest_path,
+        allow_test=allow_test,
+        staging_dir=staging_dir,
+    )
 
 
 if __name__ == "__main__":

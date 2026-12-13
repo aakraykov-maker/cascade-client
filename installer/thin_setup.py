@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -16,8 +17,10 @@ from pathlib import Path
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from uninstall_stub import write_uninstall_cmd
 from version import (
     APP_VERSION,
+    VERSION_FILENAME,
     compare,
     read_program_version,
     strip_release_tag,
@@ -34,6 +37,7 @@ try:
         SIG_NAME,
         api_json,
         asset_download_url,
+        download_to_file,
         download_url,
         find_named_asset,
         sibling_sig_path,
@@ -177,6 +181,21 @@ def refuse_settings_target(dest: Path) -> None:
         raise RuntimeError("refusing to change the settings directory")
 
 
+def has_program_version(dest: Path) -> bool:
+    return (Path(dest) / VERSION_FILENAME).is_file()
+
+
+def resolve_install_dest(chosen: Path) -> Path:
+    """Keep a foreign folder. Install into chosen/Cascade when it has no version file."""
+    chosen = Path(chosen)
+    if not chosen.exists() or has_program_version(chosen):
+        return chosen
+    nested = chosen / "Cascade"
+    if nested.exists() and not has_program_version(nested):
+        raise RuntimeError("refusing to remove a folder without cascade.version")
+    return nested
+
+
 def remove_program_dir(dest: Path) -> None:
     refuse_settings_target(dest)
     target = dest.resolve()
@@ -184,8 +203,18 @@ def remove_program_dir(dest: Path) -> None:
         raise RuntimeError("refusing to remove a root path")
     if target.name.lower() == "cascadeclient":
         raise RuntimeError("refusing to remove the settings directory")
-    if dest.exists():
-        shutil.rmtree(dest)
+    if not dest.exists():
+        return
+    if not has_program_version(dest):
+        raise RuntimeError("refusing to remove a folder without cascade.version")
+    shutil.rmtree(dest)
+
+
+def begin_install(work) -> threading.Thread:
+    """Run download and install off the UI thread."""
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    return thread
 
 
 def list_image_pids(exe: Path) -> list[int]:
@@ -355,7 +384,7 @@ def download_payload_zip(dest_zip: Path, dest_sig: Path) -> None:
     if zip_asset is None or sig_asset is None:
         raise RuntimeError(f"latest release has no {ASSET_NAME} and {SIG_NAME}")
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
-    dest_zip.write_bytes(download_url(asset_download_url(zip_asset)))
+    download_to_file(asset_download_url(zip_asset), dest_zip)
     dest_sig.write_bytes(download_url(asset_download_url(sig_asset)))
 
 
@@ -458,22 +487,7 @@ UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\CascadeCli
 
 
 def write_uninstall_stub(dest: Path) -> None:
-    stub = dest / "Uninstall.cmd"
-    desktop = desktop_shortcut_path()
-    start_dir = start_menu_shortcut_path().parent
-    lines = [
-        "@echo off",
-        r"reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v CascadeClient /f >nul 2>&1",
-        r"reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run /v CascadeClient /f >nul 2>&1",
-        rf"reg delete HKCU\{UNINSTALL_KEY} /f >nul 2>&1",
-        f'del /f /q "{desktop}" >nul 2>&1',
-        f'rmdir /s /q "{start_dir}" >nul 2>&1',
-        f'"{dest}\\{EXE_NAME}" --stop-helper >nul 2>&1',
-        f'schtasks /End /TN {HELPER_TASK} >nul 2>&1',
-        "cd /d %TEMP%",
-        f'rmdir /s /q "{dest}" >nul 2>&1',
-    ]
-    stub.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+    write_uninstall_cmd(dest)
 
 
 def write_uninstall_registry(dest: Path, version: str) -> None:
@@ -516,7 +530,8 @@ def planned_install_action(dest: Path, incoming: str) -> str:
     return action
 
 
-def replace_program_files(dest: Path, unpack, incoming: str, ask_close=None) -> None:
+def replace_program_files(dest: Path, unpack, incoming: str, ask_close=None) -> Path:
+    dest = resolve_install_dest(Path(dest))
     refuse_settings_target(dest)
     action = planned_install_action(dest, incoming)
     ensure_program_not_running(dest, ask_close=ask_close)
@@ -526,6 +541,7 @@ def replace_program_files(dest: Path, unpack, incoming: str, ask_close=None) -> 
     write_program_version(dest, incoming)
     write_uninstall_stub(dest)
     write_uninstall_registry(dest, incoming)
+    return dest
 
 
 def start_installed_client(dest: Path | None = None) -> None:
@@ -543,8 +559,8 @@ def start_installed_client(dest: Path | None = None) -> None:
     )
 
 
-def run_install(ask_close=None, *, github_only: bool = False, dest: Path | None = None) -> None:
-    dest = Path(dest) if dest is not None else install_dir()
+def run_install(ask_close=None, *, github_only: bool = False, dest: Path | None = None) -> Path:
+    dest = resolve_install_dest(Path(dest) if dest is not None else install_dir())
     refuse_settings_target(dest)
     payload = None if github_only else local_payload()
     release = None
@@ -561,7 +577,7 @@ def run_install(ask_close=None, *, github_only: bool = False, dest: Path | None 
         def unpack(target: Path) -> None:
             unpack_zip(payload, target)
 
-        replace_program_files(dest, unpack, incoming, ask_close=ask_close)
+        dest = replace_program_files(dest, unpack, incoming, ask_close=ask_close)
     else:
         tmp = Path(tempfile.mkdtemp(prefix="cascade-setup-dl-"))
         zip_path = tmp / ASSET_NAME
@@ -572,20 +588,21 @@ def run_install(ask_close=None, *, github_only: bool = False, dest: Path | None 
             if zip_asset is None or sig_asset is None:
                 raise RuntimeError(f"latest release has no {ASSET_NAME} and {SIG_NAME}")
             zip_path.parent.mkdir(parents=True, exist_ok=True)
-            zip_path.write_bytes(download_url(asset_download_url(zip_asset)))
+            download_to_file(asset_download_url(zip_asset), zip_path)
             sig_path.write_bytes(download_url(asset_download_url(sig_asset)))
             _verify_or_delete(zip_path, sig_path)
 
             def unpack(target: Path, z=zip_path) -> None:
                 unpack_zip(z, target)
 
-            replace_program_files(dest, unpack, incoming, ask_close=ask_close)
+            dest = replace_program_files(dest, unpack, incoming, ask_close=ask_close)
         except Exception:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
         shutil.rmtree(tmp, ignore_errors=True)
     if shortcuts_enabled():
         create_user_shortcuts(dest)
+    return dest
 
 
 def _show_fatal(message: str) -> None:
@@ -648,41 +665,71 @@ def run_gui() -> int:
     ).pack(fill="x", padx=20, pady=(0, 8))
 
     def go() -> None:
+        if str(go_btn.cget("state")) == "disabled":
+            return
+        go_btn.configure(state="disabled")
         status.set(tr("working"))
-        root.update_idletasks()
         chosen = Path(dest_var.get().strip() or default_install_dir())
-        try:
-            run_install(
-                ask_close=lambda: messagebox.askyesno(APP_NAME, tr("close_running"), parent=root),
-                github_only=True,
-                dest=chosen,
-            )
-        except NewerInstalledError as exc:
-            text = str(exc)[:240] or tr("already_newer")
-            status.set(text)
-            messagebox.showerror(APP_NAME, text, parent=root)
-            return
-        except InstallAborted as exc:
-            text = str(exc)[:240] or tr("running_cli")
-            status.set(text)
-            messagebox.showerror(APP_NAME, text, parent=root)
-            return
-        except PayloadError as exc:
-            text = str(exc)[:240] or tr("bad_sig")
-            status.set(text)
-            messagebox.showerror(APP_NAME, text, parent=root)
-            return
-        except Exception as exc:
-            status.set(tr("fail", error=str(exc)[:240]))
-            messagebox.showerror(APP_NAME, tr("fail", error=str(exc)[:240]), parent=root)
-            return
-        open_client = bool(launch_after.get())
-        dest = chosen
-        root.destroy()
-        if open_client:
-            start_installed_client(dest)
 
-    tk.Button(root, text=tr("go"), command=go).pack(pady=(0, 16))
+        def ask_close() -> bool:
+            done = threading.Event()
+            answer = {"ok": False}
+
+            def ask() -> None:
+                try:
+                    answer["ok"] = bool(
+                        messagebox.askyesno(APP_NAME, tr("close_running"), parent=root)
+                    )
+                except tk.TclError:
+                    answer["ok"] = False
+                finally:
+                    done.set()
+
+            root.after(0, ask)
+            done.wait()
+            return bool(answer["ok"])
+
+        def show_error(text: str) -> None:
+            status.set(text)
+            go_btn.configure(state="normal")
+            messagebox.showerror(APP_NAME, text, parent=root)
+
+        def work() -> None:
+            try:
+                installed = run_install(
+                    ask_close=ask_close,
+                    github_only=True,
+                    dest=chosen,
+                )
+            except NewerInstalledError as exc:
+                text = str(exc)[:240] or tr("already_newer")
+                root.after(0, lambda message=text: show_error(message))
+                return
+            except InstallAborted as exc:
+                text = str(exc)[:240] or tr("running_cli")
+                root.after(0, lambda message=text: show_error(message))
+                return
+            except PayloadError as exc:
+                text = str(exc)[:240] or tr("bad_sig")
+                root.after(0, lambda message=text: show_error(message))
+                return
+            except Exception as exc:
+                text = tr("fail", error=str(exc)[:240])
+                root.after(0, lambda message=text: show_error(message))
+                return
+
+            def finish(path: Path = installed) -> None:
+                open_client = bool(launch_after.get())
+                root.destroy()
+                if open_client:
+                    start_installed_client(path)
+
+            root.after(0, finish)
+
+        begin_install(work)
+
+    go_btn = tk.Button(root, text=tr("go"), command=go)
+    go_btn.pack(pady=(0, 16))
     root.mainloop()
     return 0
 
@@ -697,7 +744,7 @@ def main() -> int:
         return 1
     if local_payload() is not None or os.environ.get("CASCADE_INSTALL_DIR", "").strip():
         try:
-            run_install()
+            installed = run_install()
         except NewerInstalledError as exc:
             print(str(exc) or tr("already_newer"), file=sys.stderr)
             return 1
@@ -711,7 +758,7 @@ def main() -> int:
             print(tr("fail", error=str(exc)), file=sys.stderr)
             return 1
         print(tr("done"))
-        print(str(install_dir()))
+        print(str(installed))
         return 0
     return run_gui()
 

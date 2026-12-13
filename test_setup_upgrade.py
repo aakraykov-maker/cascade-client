@@ -5,9 +5,11 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from uninstall_stub import uninstall_cmd_text
 from version import APP_VERSION, read_program_version, write_program_version
 
 
@@ -109,21 +111,65 @@ def test_newer_003_left_in_place() -> None:
         expect(not (program / "app.bin").exists(), "payload not copied")
 
 
-def test_missing_version_treated_older() -> None:
+def test_missing_version_not_removed() -> None:
     setup = load_setup()
     with TemporaryDirectory(prefix="cascade-setup-test-") as raw:
         root = Path(raw)
-        program = root / "Cascade"
+        program = root / "Notes"
         program.mkdir()
         not_real_dirs(program)
-        (program / "Cascade.exe").write_bytes(b"shipped-002")
-        (program / "stale.dll").write_text("clash", encoding="utf-8")
+        (program / "Cascade.exe").write_bytes(b"foreign-exe")
+        (program / "notes.txt").write_text("keep-notes", encoding="utf-8")
         expect(read_program_version(program) is None, "no version file")
         payload = make_payload(root, "replaced")
-        install_into(setup, program, payload, "0.0.2fix")
-        expect(not (program / "stale.dll").exists(), "replaced without version file")
-        expect((program / "app.bin").read_text(encoding="utf-8") == "replaced", "new payload")
-        expect(read_program_version(program) == "0.0.2fix", "version file after replace")
+        os.environ["CASCADE_SETUP_TEST"] = "1"
+        installed = setup.replace_program_files(
+            program,
+            lambda target: setup.copy_tree(payload, target),
+            "0.0.2fix",
+        )
+        nested = program / "Cascade"
+        expect(installed == nested, "foreign folder installs into Cascade")
+        expect((program / "notes.txt").read_text(encoding="utf-8") == "keep-notes", "foreign folder kept")
+        expect((program / "Cascade.exe").read_bytes() == b"foreign-exe", "foreign exe kept")
+        expect((nested / "app.bin").read_text(encoding="utf-8") == "replaced", "payload in subfolder")
+        expect(read_program_version(nested) == "0.0.2fix", "version file in subfolder")
+        expect(read_program_version(program) is None, "foreign folder still has no version")
+
+
+def test_refuse_rmtree_without_version() -> None:
+    setup = load_setup()
+    with TemporaryDirectory(prefix="cascade-setup-test-") as raw:
+        folder = Path(raw) / "Games"
+        folder.mkdir()
+        not_real_dirs(folder)
+        (folder / "save.txt").write_text("keep", encoding="utf-8")
+        try:
+            setup.remove_program_dir(folder)
+        except RuntimeError as exc:
+            expect("cascade.version" in str(exc), "rmtree error names the version file")
+        else:
+            raise SystemExit("fail: rmtree without cascade.version must be refused")
+        expect((folder / "save.txt").read_text(encoding="utf-8") == "keep", "folder survived")
+        nested = folder / "Cascade"
+        nested.mkdir()
+        (nested / "other.txt").write_text("stay", encoding="utf-8")
+        try:
+            setup.resolve_install_dest(folder)
+        except RuntimeError as exc:
+            expect("cascade.version" in str(exc), "nested foreign folder is refused")
+        else:
+            raise SystemExit("fail: nested folder without version must be refused")
+        expect((nested / "other.txt").is_file(), "nested folder survived")
+    seen: list[int] = []
+
+    def work() -> None:
+        seen.append(threading.get_ident())
+
+    thread = setup.begin_install(work)
+    thread.join(2)
+    expect(bool(seen), "worker ran")
+    expect(seen[0] != threading.get_ident(), "install work is off the caller thread")
 
 
 def test_decide_actions() -> None:
@@ -156,7 +202,17 @@ def test_decide_actions() -> None:
     expect("/End" in src and "DarkMCascadeEngine" in src, "setup ends helper task")
     ensure = src[src.find("def ensure_program_not_running") :]
     expect("stop_installed_helper" in ensure, "replace waits for helper stop")
-    expect("--stop-helper" in src, "uninstall stub stops helper")
+    stub_src = (ROOT / "uninstall_stub.py").read_text(encoding="utf-8")
+    expect("--stop-helper" in stub_src, "uninstall stub stops helper")
+    expect("/Delete" in stub_src and "DarkMCascadeEngine" in stub_src, "stub deletes the helper task")
+    stub_text = uninstall_cmd_text(ROOT / "cascade-uninstall-test")
+    expect("%ProgramData%\\DarkMCascade" in stub_text, "stub removes helper data")
+    expect("--stop-helper" in stub_text, "stub text stops the helper")
+    expect("schtasks /Delete /TN DarkMCascadeEngine /F" in stub_text, "stub text deletes the task")
+    expect("write_uninstall_cmd" in src, "setup writes the shared stub")
+    expect("begin_install" in src, "download runs off the UI thread")
+    updater_src = (ROOT / "updater.py").read_text(encoding="utf-8")
+    expect("write_uninstall_cmd" in updater_src, "updater rewrites Uninstall.cmd")
     expect("Amnezia" not in src, "installer must not name Amnezia")
     expect("CascadePanel" not in src, "installer must not name CascadePanel")
     expect("write_uninstall_registry" in src, "HKCU uninstall key")
@@ -170,7 +226,8 @@ def main() -> int:
     test_decide_actions()
     test_older_002_replaced()
     test_newer_003_left_in_place()
-    test_missing_version_treated_older()
+    test_missing_version_not_removed()
+    test_refuse_rmtree_without_version()
     print("setup upgrade tests ok")
     return 0
 

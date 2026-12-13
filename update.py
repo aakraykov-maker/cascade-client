@@ -21,10 +21,17 @@ from payload_security import (
     PayloadError,
     SIG_NAME,
     asset_download_url,
+    download_to_file,
     download_url,
     find_named_asset,
     sibling_sig_path,
     verify_files,
+)
+from release_manifest import (
+    MANIFEST_NAME,
+    MANIFEST_SIG_NAME,
+    check_manifest,
+    load_signed_manifest,
 )
 from updater import extract_zip, payload_root
 from version import is_newer, is_test_version
@@ -41,6 +48,8 @@ class UpdateOffer:
     asset_name: str
     download_url: str
     signature_url: str
+    manifest_url: str
+    manifest_signature_url: str
 
 
 @dataclass
@@ -62,11 +71,20 @@ def offer_from_release(payload: object, local_version: str) -> UpdateOffer | Non
         return None
     zip_asset = find_named_asset(payload, ASSET_NAME)
     sig_asset = find_named_asset(payload, SIG_NAME)
-    if zip_asset is None or sig_asset is None:
+    manifest_asset = find_named_asset(payload, MANIFEST_NAME)
+    manifest_sig_asset = find_named_asset(payload, MANIFEST_SIG_NAME)
+    if (
+        zip_asset is None
+        or sig_asset is None
+        or manifest_asset is None
+        or manifest_sig_asset is None
+    ):
         return None
     try:
         zip_url = asset_download_url(zip_asset)
         sig_url = asset_download_url(sig_asset)
+        manifest_url = asset_download_url(manifest_asset)
+        manifest_sig_url = asset_download_url(manifest_sig_asset)
     except PayloadError:
         return None
     return UpdateOffer(
@@ -74,6 +92,8 @@ def offer_from_release(payload: object, local_version: str) -> UpdateOffer | Non
         asset_name=ASSET_NAME,
         download_url=zip_url,
         signature_url=sig_url,
+        manifest_url=manifest_url,
+        manifest_signature_url=manifest_sig_url,
     )
 
 
@@ -148,7 +168,57 @@ def _updater_script() -> Path:
     return Path(__file__).resolve().parent / "updater.py"
 
 
-def apply_update(offer: UpdateOffer, install_dir: str | Path, on_stage=None) -> None:
+def _apply_command(
+    offer: UpdateOffer,
+    dest: Path,
+    unpacked: Path,
+    zip_path: Path,
+    manifest_path: Path,
+    staging: Path,
+    helper: Path,
+    *,
+    allow_test: bool,
+) -> list[str]:
+    flags = ["--manifest", str(manifest_path), "--staging", str(staging)]
+    if allow_test:
+        flags.append("--allow-test")
+    if getattr(sys, "frozen", False) and helper.is_file():
+        return [
+            str(helper),
+            "--apply-extracted",
+            str(unpacked),
+            str(dest),
+            str(os.getpid()),
+            *flags,
+        ]
+    if getattr(sys, "frozen", False):
+        return [
+            sys.executable,
+            "--apply-payload",
+            str(zip_path),
+            str(dest),
+            str(os.getpid()),
+            str(sibling_sig_path(zip_path)),
+            *flags,
+        ]
+    return [
+        sys.executable,
+        str(_updater_script()),
+        "--apply-extracted",
+        str(unpacked),
+        str(dest),
+        str(os.getpid()),
+        *flags,
+    ]
+
+
+def apply_update(
+    offer: UpdateOffer,
+    install_dir: str | Path,
+    on_stage=None,
+    *,
+    allow_test: bool = False,
+) -> None:
     def stage(name: str, done: int = 0, total: int = 0) -> None:
         if on_stage is not None:
             on_stage(name, done, total)
@@ -157,58 +227,58 @@ def apply_update(offer: UpdateOffer, install_dir: str | Path, on_stage=None) -> 
     staging = Path(tempfile.mkdtemp(prefix="cascade-payload-"))
     zip_path = staging / ASSET_NAME
     sig_path = sibling_sig_path(zip_path)
+    manifest_path = staging / MANIFEST_NAME
+    manifest_sig_path = sibling_sig_path(manifest_path)
     try:
         stage("download", 0, 0)
-        zip_path.write_bytes(
-            download_url(
-                offer.download_url,
-                progress=lambda done, total: stage("download", done, total),
-            )
+        download_to_file(
+            offer.download_url,
+            zip_path,
+            progress=lambda done, total: stage("download", done, total),
         )
         sig_path.write_bytes(download_url(offer.signature_url))
+        manifest_path.write_bytes(download_url(offer.manifest_url))
+        manifest_sig_path.write_bytes(download_url(offer.manifest_signature_url))
         stage("verify", 0, 0)
+        document = load_signed_manifest(manifest_path, manifest_sig_path)
+        check_manifest(
+            document,
+            tag=offer.version,
+            allow_test=allow_test,
+            zip_path=zip_path,
+        )
         verify_files(zip_path, sig_path)
         unpacked = staging / "unpacked"
         extract_zip(zip_path, unpacked)
         helper = payload_root(unpacked) / "Cascade.exe"
+        cmd = _apply_command(
+            offer,
+            dest,
+            unpacked,
+            zip_path,
+            manifest_path,
+            staging,
+            helper,
+            allow_test=allow_test,
+        )
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     stage("install", 0, 0)
-    if getattr(sys, "frozen", False) and helper.is_file():
-        cmd = [
-            str(helper),
-            "--apply-extracted",
-            str(unpacked),
-            str(dest),
-            str(os.getpid()),
-        ]
-    elif getattr(sys, "frozen", False):
-        cmd = [
-            sys.executable,
-            "--apply-payload",
-            str(zip_path),
-            str(dest),
-            str(os.getpid()),
-        ]
-    else:
-        cmd = [
-            sys.executable,
-            str(_updater_script()),
-            str(zip_path),
-            str(dest),
-            str(os.getpid()),
-        ]
     flags = CREATE_NO_WINDOW
     if sys.platform == "win32":
         flags |= int(getattr(subprocess, "DETACHED_PROCESS", 0))
         flags |= int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         flags |= CREATE_BREAKAWAY_FROM_JOB
-    subprocess.Popen(
-        cmd,
-        close_fds=True,
-        creationflags=flags,
-    )
+    try:
+        subprocess.Popen(
+            cmd,
+            close_fds=True,
+            creationflags=flags,
+        )
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     stage("restart", 0, 0)
 
 
@@ -230,6 +300,20 @@ def _self_test_parse() -> None:
                     "/releases/download/v9.9.9/Cascade-payload.zip.sig"
                 ),
             },
+            {
+                "name": MANIFEST_NAME,
+                "browser_download_url": (
+                    "https://github.com/aakraykov-maker/cascade-client"
+                    "/releases/download/v9.9.9/manifest.json"
+                ),
+            },
+            {
+                "name": MANIFEST_SIG_NAME,
+                "browser_download_url": (
+                    "https://github.com/aakraykov-maker/cascade-client"
+                    "/releases/download/v9.9.9/manifest.json.sig"
+                ),
+            },
         ],
     }
     offer = offer_from_release(newer, "0.0.2")
@@ -237,6 +321,10 @@ def _self_test_parse() -> None:
         raise SystemExit("fail: newer tag should yield an offer")
     if offer.asset_name != ASSET_NAME or not offer.signature_url.endswith(".sig"):
         raise SystemExit("fail: asset_name or signature_url")
+    if not offer.manifest_url.endswith("manifest.json"):
+        raise SystemExit("fail: manifest_url")
+    if not offer.manifest_signature_url.endswith("manifest.json.sig"):
+        raise SystemExit("fail: manifest_signature_url")
     unsigned = {
         "tag_name": "v9.9.9",
         "assets": [

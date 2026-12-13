@@ -407,6 +407,8 @@ class CascadeUI:
         self.rebuild()
 
     def _install_dir(self) -> Path:
+        if getattr(sys, "frozen", False):
+            return Path(sys.executable).resolve().parent
         root = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
         return root / "Programs" / "Cascade"
 
@@ -517,7 +519,14 @@ class CascadeUI:
 
                     self._post(tick)
 
-                update_mod.apply_update(offer, self._install_dir(), on_stage=on_stage)
+                settings = getattr(self.controller, "settings", None)
+                profile = active_profile(settings) if isinstance(settings, dict) else None
+                update_mod.apply_update(
+                    offer,
+                    self._install_dir(),
+                    on_stage=on_stage,
+                    allow_test=allows_test_update(profile),
+                )
             except Exception:
                 gui_logger().exception("update apply failed")
                 self._post(lambda: self._update_apply_failed(manual))

@@ -97,6 +97,20 @@ def test_status_shape() -> None:
                     "/releases/download/v0.0.2fix/Cascade-payload.zip.sig"
                 ),
             },
+            {
+                "name": "manifest.json",
+                "browser_download_url": (
+                    "https://github.com/aakraykov-maker/cascade-client"
+                    "/releases/download/v0.0.2fix/manifest.json"
+                ),
+            },
+            {
+                "name": "manifest.json.sig",
+                "browser_download_url": (
+                    "https://github.com/aakraykov-maker/cascade-client"
+                    "/releases/download/v0.0.2fix/manifest.json.sig"
+                ),
+            },
         ],
     }
     offer = offer_from_release(newer, "0.0.2")
@@ -124,6 +138,20 @@ def _release(tag: str, *, prerelease: bool = False, created: str = "2026-01-01T0
                 "browser_download_url": (
                     "https://github.com/aakraykov-maker/cascade-client"
                     f"/releases/download/{tag}/Cascade-payload.zip.sig"
+                ),
+            },
+            {
+                "name": "manifest.json",
+                "browser_download_url": (
+                    "https://github.com/aakraykov-maker/cascade-client"
+                    f"/releases/download/{tag}/manifest.json"
+                ),
+            },
+            {
+                "name": "manifest.json.sig",
+                "browser_download_url": (
+                    "https://github.com/aakraykov-maker/cascade-client"
+                    f"/releases/download/{tag}/manifest.json.sig"
                 ),
             },
         ],
@@ -196,6 +224,11 @@ def test_admin_test_channel() -> None:
     junk = _release("v0.0.3beta-rc1", prerelease=True, created="2026-03-03T00:00:00Z")
     expect(pick_offer([junk, stable], "0.0.3beta", allow_test=True) is None, "non-test prerelease hidden from admin")
     expect(pick_offer([junk, stable], "0.0.3beta", allow_test=False) is None, "non-test prerelease hidden from user")
+    bare = _release("v9.9.9", prerelease=False, created="2026-05-01T00:00:00Z")
+    bare["assets"] = [
+        asset for asset in bare["assets"] if not str(asset["name"]).startswith("manifest")
+    ]
+    expect(offer_from_release(bare, "0.0.1") is None, "manifest required")
 
 
 def main() -> int:

@@ -27,6 +27,8 @@ a = Analysis(
         'update',
         'updater',
         'payload_security',
+        'release_manifest',
+        'uninstall_stub',
         'engine_helper',
         'connection',
         'client_log',

@@ -13,6 +13,7 @@ a = Analysis(
     datas=nacl_datas + cffi_datas,
     hiddenimports=[
         'payload_security',
+        'uninstall_stub',
         'nacl',
         'nacl.signing',
         'nacl.exceptions',
