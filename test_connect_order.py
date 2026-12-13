@@ -13,10 +13,15 @@ from engine import (
     drop_leftover_tun,
     failure_cleanup_sequence,
     lan_direct_cidrs,
+    leftover_tun_action,
     probe_server,
     may_steal_default_route,
+    strip_terminal_color,
     tun_adapter_present,
+    tun_name_reserved,
     tun_network,
+    wintun_devnode_present,
+    wintun_interface_guid,
     write_runtime_config,
 )
 from i18n import t
@@ -68,13 +73,50 @@ def main() -> int:
     expect("admin=DISABLED" in joined, "disables the named adapter")
     expect("powershell" not in joined.casefold(), "cleanup does not use powershell")
     expect("Remove-NetAdapter" not in joined, "no powershell adapter removal")
+    expect(
+        leftover_tun_action(alias_present=False, node_present=False) == "skip",
+        "no alias and no devnode skips cleanup",
+    )
+    expect(
+        leftover_tun_action(alias_present=True, node_present=False) == "drop",
+        "live alias is cleaned",
+    )
+    expect(
+        leftover_tun_action(alias_present=False, node_present=True) == "drop",
+        "phantom devnode still blocks the fixed wintun guid",
+    )
+    expect(
+        leftover_tun_action(alias_present=True, node_present=True) == "drop",
+        "alias and devnode are cleaned",
+    )
+    expect(
+        wintun_interface_guid("cascade") == "{8F61DDE9-51B6-F9D4-7134-8947144EA295}",
+        "cascade wintun instance guid matches sing-box md5",
+    )
+    colored = (
+        "\x1b[31mFATAL\x1b[0m[0015] start service: create adapter: "
+        "Cannot create a file when that file already exists."
+    )
+    plain = strip_terminal_color(colored)
+    expect("\x1b" not in plain and "[31m" not in plain and "[0m" not in plain, "csi color removed")
+    expect("[0015]" in plain, "logrus time field stays")
+    expect("Cannot create a file when that file already exists." in plain, "reason text stays")
+    bare = "[31mFATAL[0m[0015] start inbound[tun-in]"
+    expect(strip_terminal_color(bare) == "FATAL[0015] start inbound[tun-in]", "bare sgr without esc")
+    shown = f"{t('ready_process_exited', 'ru')} {strip_terminal_color(colored)}"
+    expect("[31m" not in shown and "Движок завершился до готовности." in shown, "dialog reason has no color")
+    alias_before = tun_adapter_present("cascade")
+    node_before = wintun_devnode_present("cascade")
+    alias_after = tun_adapter_present("cascade")
+    node_after = wintun_devnode_present("cascade")
+    expect(alias_before == alias_after and node_before == node_after, "existence check did not create or remove")
+    if not tun_name_reserved("cascade"):
+        expect(drop_leftover_tun(apply=True) == (), "nothing reserved skips cleanup")
     expect(idle["log"]["level"] == "warn", "log level is warn")
     expect("stack" not in tun, "tun stack stays at the sing-box default")
     expect(idle["route"]["rules"][0].get("action") == "sniff", "sniff runs first so DoH names are visible")
     expect(idle["inbounds"][0].get("dns_mode") == "hijack", "tun dns mode is hijack")
     expect(idle["inbounds"][0].get("strict_route") is False, "strict_route stays off")
-    if not tun_adapter_present("cascade"):
-        expect(drop_leftover_tun(apply=True) == (), "missing adapter skips cleanup")
     with TemporaryDirectory() as raw:
         dest = Path(raw) / "run.json"
         write_runtime_config(_sample(), dest, steal_default=False)
@@ -132,6 +174,8 @@ def main() -> int:
     expect("10.0.0.0/8" in t("lan_direct_hint", "ru"), "lan explanation")
     expect("Все остальные программы идут через VPN" in t("bypass_hint", "ru"), "app bypass explanation")
     app_src = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
+    fail_src = app_src[app_src.find("def _failure_text") : app_src.find("def _connect_start")]
+    expect("strip_terminal_color" in fail_src, "gui strips engine color")
     expect("probe_server" in app_src and "_tick_probe" in app_src, "idle probe")
     expect('protocol("WM_DELETE_WINDOW", self.hide_to_tray)' in app_src, "X hides to tray")
     unmap_src = app_src[app_src.find("def _on_root_unmap") : app_src.find("def _on_root_map")]

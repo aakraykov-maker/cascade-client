@@ -15,8 +15,10 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -567,12 +569,32 @@ class _DevInfoData(ctypes.Structure):
     ]
 
 
+class _DevPropKey(ctypes.Structure):
+    _fields_ = [
+        ("fmtid", _Guid),
+        ("pid", wintypes.DWORD),
+    ]
+
+
 _GUID_DEVCLASS_NET = _Guid(
     0x4D36E972,
     0xE325,
     0x11CE,
     (wintypes.BYTE * 8)(0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18),
 )
+# wintun DEVPKEY_Wintun_Name: {3361c968-2f2e-4660-b47e-699cdc4c32b9}, DEVPROPID_FIRST_USABLE + 1
+_DEVPKEY_WINTUN_NAME = _DevPropKey(
+    _Guid(
+        0x3361C968,
+        0x2F2E,
+        0x4660,
+        (wintypes.BYTE * 8)(0xB4, 0x7E, 0x69, 0x9C, 0xDC, 0x4C, 0x32, 0xB9),
+    ),
+    3,
+)
+_DEVPROP_TYPE_STRING = 0x12
+_WINTUN_ENUMERATOR = "SWD\\Wintun"
+_TERMINAL_COLOR = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\[[0-9;]*m")
 
 _k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
 _k32.CreateJobObjectW.restype = wintypes.HANDLE
@@ -679,6 +701,25 @@ _setupapi.SetupDiOpenDevRegKey.argtypes = [
 _setupapi.SetupDiOpenDevRegKey.restype = wintypes.HKEY
 _setupapi.SetupDiDestroyDeviceInfoList.argtypes = [wintypes.HANDLE]
 _setupapi.SetupDiDestroyDeviceInfoList.restype = wintypes.BOOL
+_setupapi.SetupDiGetDeviceInstanceIdW.argtypes = [
+    wintypes.HANDLE,
+    ctypes.POINTER(_DevInfoData),
+    wintypes.LPWSTR,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+]
+_setupapi.SetupDiGetDeviceInstanceIdW.restype = wintypes.BOOL
+_setupapi.SetupDiGetDevicePropertyW.argtypes = [
+    wintypes.HANDLE,
+    ctypes.POINTER(_DevInfoData),
+    ctypes.POINTER(_DevPropKey),
+    ctypes.POINTER(wintypes.DWORD),
+    wintypes.LPVOID,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+    wintypes.DWORD,
+]
+_setupapi.SetupDiGetDevicePropertyW.restype = wintypes.BOOL
 _setupapi.SetupDiGetDeviceRegistryPropertyW.argtypes = [
     wintypes.HANDLE,
     ctypes.POINTER(_DevInfoData),
@@ -1403,22 +1444,157 @@ def stop_engine_images(*, keep_pid: int | None = None) -> None:
             kernel32.CloseHandle(handle)
 
 
+def strip_terminal_color(text: str) -> str:
+    """Remove sing-box console color codes. Keeps the logrus time field [0015]."""
+    return _TERMINAL_COLOR.sub("", text)
+
+
+def wintun_interface_guid(name: str) -> str:
+    """Instance GUID sing-box passes to WintunCreateAdapter: MD5("wintun" + name).
+
+    The first 16 digest bytes are a Windows GUID (little-endian Data1/Data2/Data3).
+    CreateAdapter fails with ERROR_ALREADY_EXISTS while this instance id still exists,
+    even when the NDIS alias is already gone.
+    """
+    digest = hashlib.md5(b"wintun" + str(name).encode("utf-8")).digest()
+    data1, data2, data3 = struct.unpack_from("<IHH", digest)
+    data4 = digest[8:16]
+    return "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}" % (
+        data1,
+        data2,
+        data3,
+        data4[0],
+        data4[1],
+        data4[2],
+        data4[3],
+        data4[4],
+        data4[5],
+        data4[6],
+        data4[7],
+    )
+
+
+def leftover_tun_action(*, alias_present: bool, node_present: bool) -> str:
+    """'drop' while the cascade alias or its Wintun devnode still reserves the name.
+
+    An alias that disappeared is not enough: sing-box asks Wintun for a fixed
+    instance id, and a phantom node with that id still makes CreateAdapter fail.
+    """
+    if alias_present or node_present:
+        return "drop"
+    return "skip"
+
+
+def _device_instance_id(devs: int, info: _DevInfoData) -> str:
+    buf = ctypes.create_unicode_buffer(260)
+    needed = wintypes.DWORD(len(buf))
+    ok = _setupapi.SetupDiGetDeviceInstanceIdW(
+        devs,
+        ctypes.byref(info),
+        buf,
+        len(buf),
+        ctypes.byref(needed),
+    )
+    if not ok:
+        return ""
+    return str(buf.value or "")
+
+
+def _wintun_property_name(devs: int, info: _DevInfoData) -> str:
+    buf = ctypes.create_unicode_buffer(128)
+    kind = wintypes.DWORD()
+    needed = wintypes.DWORD()
+    ok = _setupapi.SetupDiGetDevicePropertyW(
+        devs,
+        ctypes.byref(info),
+        ctypes.byref(_DEVPKEY_WINTUN_NAME),
+        ctypes.byref(kind),
+        ctypes.cast(buf, wintypes.LPVOID),
+        ctypes.sizeof(buf),
+        ctypes.byref(needed),
+        0,
+    )
+    if not ok or int(kind.value) != _DEVPROP_TYPE_STRING:
+        return ""
+    return str(buf.value or "")
+
+
+def _wintun_devinsts(name: str) -> list[int]:
+    """DevInst values for this cascade name. Read-only. Does not create a device."""
+    if sys.platform != "win32":
+        return []
+    want_guid = wintun_interface_guid(name).casefold()
+    want_bare = want_guid.strip("{}")
+    want_name = str(name).casefold()
+    devs = _setupapi.SetupDiGetClassDevsW(
+        ctypes.byref(_GUID_DEVCLASS_NET),
+        _WINTUN_ENUMERATOR,
+        None,
+        0,
+    )
+    if not devs or devs == _INVALID_HANDLE:
+        return []
+    found: list[int] = []
+    try:
+        index = 0
+        while index < 256:
+            info = _DevInfoData()
+            info.cbSize = ctypes.sizeof(_DevInfoData)
+            if not _setupapi.SetupDiEnumDeviceInfo(devs, index, ctypes.byref(info)):
+                break
+            index += 1
+            suffix = _device_instance_id(devs, info).rsplit("\\", 1)[-1].casefold()
+            named = _wintun_property_name(devs, info).casefold() == want_name
+            same_instance = suffix == want_guid or suffix == want_bare
+            if named or same_instance:
+                found.append(int(info.DevInst))
+    finally:
+        _setupapi.SetupDiDestroyDeviceInfoList(devs)
+    return found
+
+
+def wintun_devnode_present(name: str = TUN_INTERFACE_NAME) -> bool:
+    """True when the named Wintun devnode exists, including a phantom. Does not create one."""
+    return bool(_wintun_devinsts(name))
+
+
+def tun_name_reserved(name: str = TUN_INTERFACE_NAME) -> bool:
+    """True when CreateAdapter(name) would collide with an alias or a leftover devnode."""
+    return (
+        leftover_tun_action(
+            alias_present=tun_adapter_present(name),
+            node_present=wintun_devnode_present(name),
+        )
+        == "drop"
+    )
+
+
+def _uninstall_wintun_devnode(name: str) -> None:
+    for devinst in _wintun_devinsts(name):
+        _cfgmgr32.CM_Uninstall_DevNode(int(devinst), 0)
+
+
 def drop_leftover_tun(*, apply: bool) -> tuple[tuple[str, ...], ...]:
-    """Drop cascade routes only when that adapter exists. No PowerShell."""
+    """Drop cascade routes only when that adapter or its Wintun devnode exists. No PowerShell."""
     commands = leftover_tun_commands()
     if not apply:
         return commands
-    if not tun_adapter_present(TUN_INTERFACE_NAME):
+    if not tun_name_reserved(TUN_INTERFACE_NAME):
         return ()
     deadline = time.monotonic() + 1.5
-    while time.monotonic() < deadline and tun_adapter_present(TUN_INTERFACE_NAME):
+    while time.monotonic() < deadline and tun_name_reserved(TUN_INTERFACE_NAME):
         time.sleep(0.05)
-    if not tun_adapter_present(TUN_INTERFACE_NAME):
+    if not tun_name_reserved(TUN_INTERFACE_NAME):
         return ()
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    for cmd in commands:
-        subprocess.run(list(cmd), capture_output=True, check=False, creationflags=flags)
-    _uninstall_named_adapter(TUN_INTERFACE_NAME)
+    if tun_adapter_present(TUN_INTERFACE_NAME):
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        for cmd in commands:
+            subprocess.run(list(cmd), capture_output=True, check=False, creationflags=flags)
+        _uninstall_named_adapter(TUN_INTERFACE_NAME)
+    _uninstall_wintun_devnode(TUN_INTERFACE_NAME)
+    gone = time.monotonic() + 3.0
+    while time.monotonic() < gone and tun_name_reserved(TUN_INTERFACE_NAME):
+        time.sleep(0.05)
     return commands
 
 

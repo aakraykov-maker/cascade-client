@@ -27,6 +27,7 @@ from engine import (
     job_limit_flags,
     reserve_loopback_port,
     tun_adapter_present,
+    wintun_devnode_present,
     wait_until_ready,
     write_runtime_config,
 )
@@ -230,7 +231,7 @@ def _assert_configs() -> None:
 
 
 def main() -> int:
-    before = tun_adapter_present("cascade")
+    before = (tun_adapter_present("cascade"), wintun_devnode_present("cascade"))
     _assert_ctypes()
     _assert_job_object()
     _assert_waiter_records_exit()
@@ -238,7 +239,7 @@ def main() -> int:
     _assert_readiness()
     _assert_socks_clash()
     _assert_configs()
-    after = tun_adapter_present("cascade")
+    after = (tun_adapter_present("cascade"), wintun_devnode_present("cascade"))
     expect(before == after, "tests did not create or remove the cascade adapter")
     print("engine supervisor tests ok")
     return 0

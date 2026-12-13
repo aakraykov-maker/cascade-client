@@ -38,6 +38,7 @@ from engine import (
     parse_profile_text,
     probe_server_kind,
     process_names,
+    strip_terminal_color,
     write_runtime_config,
 )
 from engine_helper import (
@@ -729,9 +730,9 @@ class Controller:
         if reply.get("error") == "denied":
             return t("helper_denied", get_language())
         if key is None:
-            return str(reply.get("error") or "helper start failed")[:400]
+            return strip_terminal_color(str(reply.get("error") or "helper start failed"))[:400]
         text = t(key, get_language())
-        detail = str(reply.get("detail") or "").strip()
+        detail = strip_terminal_color(str(reply.get("detail") or "").strip())
         if detail and reason == "process_exited":
             return f"{text} {detail}"[:400]
         return text
