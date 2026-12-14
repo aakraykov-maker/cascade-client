@@ -4,17 +4,19 @@ Own Windows per-user app. Path `E:\Projects\cascade-client`. Not a build of amne
 
 ## Hard rule (this PC and the laptop)
 
-This PC is not the test machine. Do **not** start the Cascade tunnel here. Do **not** press Connect. Do **not** launch the installed client here (`Cascade.exe` can autoconnect and steal the network). Amnezia must stay. Silent reinstall over the per-user install is allowed. Starting the app or clicking Connect is **not**, unless the user explicitly asks again.
+Agents must not start the Cascade tunnel here, press Connect, or launch the installed client (`Cascade.exe` can autoconnect and steal the network) unless the owner explicitly asks again. Silent reinstall over the per-user install is allowed. On 2026-12-15 the owner did run the installed test client on this PC once; the result is under Where work stopped. Amnezia was turned back on and must stay unless the owner turns it off for that retest.
 
-The owner tests only on the laptop, by hand, following the written steps. Agents must not SSH to the laptop, install on it, launch its client, or change its task. Subagents: medium reasoning, fast off.
+Laptop checks stay the owner's, by hand. Agents must not SSH to the laptop, install on it, launch its client, or change its task. Subagents: medium reasoning, fast off.
 
 Stable **Latest** for everyone stays **`v0.0.4beta`**. Test builds are GitHub prereleases. Do not promote a test build to Latest. Do not install **v0.0.4betatest.4** or **.5** (incomplete).
 
-## Where work stopped (2026-12-14)
+## Where work stopped (2026-12-15)
 
-Stages 1–9 are done. Do not redo them. Do not start Stage 10 until the owner says to continue in the new chat. Latest stays **v0.0.4beta** (`publishedAt` 2026-12-07T19:58:56Z). Do not promote a test build.
+Stages 1–9 are done. Do not redo them. Do not start Stage 10 until the owner says to continue. Latest stays **v0.0.4beta** (`publishedAt` 2026-12-07T19:58:56Z). Do not promote a test build.
 
-Current test prerelease is **v0.0.4betatest.24**, commit `a2e4d5c`, https://github.com/aakraykov-maker/cascade-client/releases/tag/v0.0.4betatest.24 (prerelease, not draft). Assets: `Cascade-payload.zip`, `Cascade-payload.zip.sig`, `CascadeSetup.exe`, `manifest.json`, `manifest.json.sig`. The laptop passed .24 with no error (update, first connect, reboot). The adapter error was seen on this PC before .24. This PC was not retested after .24. Do not launch the client here to check.
+Current test prerelease is **v0.0.4betatest.24**, commit `a2e4d5c`, https://github.com/aakraykov-maker/cascade-client/releases/tag/v0.0.4betatest.24 (prerelease, not draft). Assets: `Cascade-payload.zip`, `Cascade-payload.zip.sig`, `CascadeSetup.exe`, `manifest.json`, `manifest.json.sig`. The laptop passed .24 with no error (update, first connect, reboot). The adapter error was seen on this PC before .24.
+
+2026-12-15 smoke on this PC, installed test client: engine exited before ready; sing-box FATAL start inbound/tun[tun-in] configure tun interface: The system cannot find the file specified. That is local TUN setup, before any server handshake. It happened after the owner turned Amnezia off to use the cascade client. Not caused by server stage 1. No client code change. Phone V2Box on mobile data and home Wi-Fi worked (ya.ru and youtube). Telegram delay is pre-existing; leave it. Amnezia was turned back on. Retest is still open: quit Amnezia fully, then press Connect once. Do not treat this as a client bug to fix in stage 2. Agents still must not launch the client to check.
 
 **Stage 7** is .19 then .20. Owner installed .19, then updated to .20 in the app. Profiles stayed in `%LOCALAPPDATA%\CascadeClient`. A later public Latest is safe for people still on v0.0.4beta only if the version compares newer than `0.0.4beta`, is not a test suffix, the release is not a draft or prerelease, the zip is signed the same way, and the manifest channel is exactly `stable`. The first hop from v0.0.4beta does not read the manifest. A manifest channel left as `test` still installs on that first hop, then the next update fails and the install stays. `CascadeSetup.exe` still downloads GitHub `/releases/latest`. Quitting the new window within 10 seconds rolls back; closing to the tray does not. The old updater always writes into `%LOCALAPPDATA%\Programs\Cascade`.
 
@@ -32,7 +34,7 @@ Stages **1–5** are accepted. The owner said «продолжай» after them.
 
 Mobile first page load over the VPN stays slow on purpose. Do not “fix” it. Steam and Discord voice do not work. The owner asked to remember that. It is not part of stages 1–6 and it is not Stage 7. On Windows 11 the cascade adapter is seen via Win+R `ncpa.cpl`. The owner confirmed the adapter appears and disappears quickly. That part is fine.
 
-Last known per-user install version file on this PC is **0.0.4betatest.9**. Do not launch it to check.
+An older reading of the per-user install version file on this PC was **0.0.4betatest.9**. The 2026-12-15 smoke used the installed test client on the current test line (**v0.0.4betatest.24**). Do not treat .9 as the installed client. Do not launch it to check.
 
 Older UI stop (2026-12-08): Discord-like window, tray, update restarter, connect lock. User has not confirmed the tray look or lock hover by eye after .8/.9 of the 0.0.3 line.
 
@@ -54,7 +56,7 @@ A version string that ends in the suffix `test` (example `0.0.3betatest`) is a t
 
 Old clients in the field still use GitHub `/releases/latest`, which ignores prereleases. A test release must be published as a GitHub prerelease (not as latest) so those clients never select it. Do not rely on replacing the asset after publish.
 
-On this PC the install version file is **0.0.4betatest.9** (admin test channel). Laptop was put on **0.0.3betatest.2** once over SSH (profile mylaptop). 0.0.2fix8 Accept did not apply on the old client.
+On this PC an older install-version reading was **0.0.4betatest.9** (admin test channel). The 2026-12-15 smoke used the installed test client on the current test line (**v0.0.4betatest.24**). Laptop was put on **0.0.3betatest.2** once over SSH (profile mylaptop). 0.0.2fix8 Accept did not apply on the old client.
 
 **Update apply:** the old client started the payload restarter as a non-detached child and then exited, so Windows killed apply; a leftover install-dir `Cascade.exe --engine-helper` also locked the exe (`Cascade.exe.new` left behind, version unchanged). The payload restarter now detaches, waits, terminates leftover install-dir `Cascade.exe`, copies, and relaunches with `--after-update` and no autoconnect. Git tag and release `v0.0.3betatest.5` were removed because that payload still failed the helper lock. **Do not recreate .5.**
 
