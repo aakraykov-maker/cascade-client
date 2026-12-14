@@ -723,6 +723,7 @@ class Controller:
             "version_failed": "ready_version_failed",
             "tun_absent": "ready_tun_absent",
             "deadline": "ready_deadline",
+            "unreachable": "ready_unreachable",
             "bad_fields": "helper_bad_fields",
             "path_rejected": "helper_path_rejected",
             "acl": "helper_acl",

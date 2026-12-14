@@ -73,6 +73,8 @@ def _assert_common(conf: dict) -> None:
     expect(rules[reject_at].get("method") != "drop", "ipv6 is not silently dropped")
     expect(rules[reject_at].get("no_drop") is True, "flood still replies unreachable")
     proxy = next(item for item in conf["outbounds"] if item.get("tag") == "proxy")
+    expect("network" not in proxy, "proxy outbound has no network key")
+    expect(proxy.get("packet_encoding") == "xudp", "proxy packet_encoding xudp")
     return proxy
 
 

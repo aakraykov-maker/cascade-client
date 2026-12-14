@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
+from client_log import helper_logger
 from connection import parse_clash_connections, parse_clash_traffic
 from i18n import t
 from redact import redact_text
@@ -1024,6 +1025,9 @@ class EngineSupervisor:
         self.api_port: int = 0
         self.api_secret: str = ""
         self._stderr_read: int | None = None
+        self._stderr_repeat_key: str | None = None
+        self._stderr_suppressed: int = 0
+        self._stderr_log_disabled: bool = False
         self._lock = threading.Lock()
         self._waiter: threading.Thread | None = None
 
@@ -1123,9 +1127,39 @@ class EngineSupervisor:
         line = text.strip()
         if not line:
             return
+        redacted = redact_text(line)
+        suppressed = 0
+        emit_line = False
         with self._lock:
             self.stderr_lines.append(line)
             del self.stderr_lines[:-_STDERR_KEEP]
+            if self._stderr_repeat_key == redacted:
+                self._stderr_suppressed += 1
+            else:
+                suppressed = self._stderr_suppressed
+                self._stderr_suppressed = 0
+                self._stderr_repeat_key = redacted
+                emit_line = True
+        if suppressed:
+            self._write_stderr_log(f"suppressed {suppressed} repeat(s)")
+        if emit_line:
+            self._write_stderr_log(redacted)
+
+    def _flush_stderr_suppressed(self) -> None:
+        with self._lock:
+            suppressed = self._stderr_suppressed
+            self._stderr_suppressed = 0
+        if suppressed:
+            self._write_stderr_log(f"suppressed {suppressed} repeat(s)")
+
+    def _write_stderr_log(self, redacted_line: str) -> None:
+        # A full disk must not kill the waiter that reaps the engine.
+        if self._stderr_log_disabled:
+            return
+        try:
+            helper_logger().warning("sing-box: %s", redacted_line)
+        except Exception:
+            self._stderr_log_disabled = True
 
     def _drain_stderr(self) -> None:
         handle = self._stderr_read
@@ -1148,6 +1182,7 @@ class EngineSupervisor:
         finally:
             _close_handle(handle)
             self._stderr_read = None
+            self._flush_stderr_suppressed()
 
     def _waiter_main(self) -> None:
         self._drain_stderr()
@@ -1639,7 +1674,6 @@ def build_singbox_config(
         "server": profile.host,
         "server_port": profile.port,
         "uuid": profile.uuid,
-        "network": "tcp",
         "packet_encoding": "xudp",
     }
     if server_cidr is None:
