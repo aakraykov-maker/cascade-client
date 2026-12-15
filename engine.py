@@ -370,7 +370,8 @@ def probe_server(host: str, port: int, timeout: float = 2.0) -> bool:
     return probe_server_kind(host, port, timeout=timeout) == "up"
 
 
-TUN_INTERFACE_NAME = "cascade"
+TUN_INTERFACE_NAME = "D.Mayar's NET"
+LEGACY_TUN_NAMES = ("cascade",)
 
 
 def may_steal_default_route(*, path_ready: bool) -> bool:
@@ -388,9 +389,12 @@ def failure_cleanup_sequence() -> tuple[str, ...]:
     return ("stop_engine", "drop_leftover_tun")
 
 
-def leftover_tun_commands() -> tuple[tuple[str, ...], ...]:
-    """Netsh route and interface commands. Run only when the cascade adapter exists."""
-    name = TUN_INTERFACE_NAME
+def leftover_tun_commands(name: str = TUN_INTERFACE_NAME) -> tuple[tuple[str, ...], ...]:
+    """Netsh route and interface commands. Run only when that adapter exists.
+
+    The name is quoted inside the parameter so a space or apostrophe stays one value.
+    """
+    quoted = f'"{name}"'
     tun_net = str(tun_network())
     return (
         (
@@ -400,7 +404,7 @@ def leftover_tun_commands() -> tuple[tuple[str, ...], ...]:
             "delete",
             "route",
             "prefix=0.0.0.0/1",
-            f"interface={name}",
+            f"interface={quoted}",
         ),
         (
             "netsh",
@@ -409,7 +413,7 @@ def leftover_tun_commands() -> tuple[tuple[str, ...], ...]:
             "delete",
             "route",
             "prefix=128.0.0.0/1",
-            f"interface={name}",
+            f"interface={quoted}",
         ),
         (
             "netsh",
@@ -418,7 +422,7 @@ def leftover_tun_commands() -> tuple[tuple[str, ...], ...]:
             "delete",
             "route",
             "prefix=0.0.0.0/0",
-            f"interface={name}",
+            f"interface={quoted}",
         ),
         (
             "netsh",
@@ -427,9 +431,9 @@ def leftover_tun_commands() -> tuple[tuple[str, ...], ...]:
             "delete",
             "route",
             f"prefix={tun_net}",
-            f"interface={name}",
+            f"interface={quoted}",
         ),
-        ("netsh", "interface", "set", "interface", f"name={name}", "admin=DISABLED"),
+        ("netsh", "interface", "set", "interface", f"name={quoted}", "admin=DISABLED"),
     )
 
 
@@ -856,7 +860,7 @@ def _uplink_ipv4() -> str | None:
         friendly = ""
         if name_ptr:
             friendly = ctypes.wstring_at(name_ptr)
-        usable = oper == 1 and if_type != 24 and friendly.casefold() != TUN_INTERFACE_NAME
+        usable = oper == 1 and if_type != 24 and friendly.casefold() != TUN_INTERFACE_NAME.casefold()
         if usable:
             found = _first_ipv4(unicast)
             if found:
@@ -1609,28 +1613,36 @@ def _uninstall_wintun_devnode(name: str) -> None:
         _cfgmgr32.CM_Uninstall_DevNode(int(devinst), 0)
 
 
-def drop_leftover_tun(*, apply: bool) -> tuple[tuple[str, ...], ...]:
-    """Drop cascade routes only when that adapter or its Wintun devnode exists. No PowerShell."""
-    commands = leftover_tun_commands()
-    if not apply:
-        return commands
-    if not tun_name_reserved(TUN_INTERFACE_NAME):
+def _drop_named_tun(name: str) -> tuple[tuple[str, ...], ...]:
+    commands = leftover_tun_commands(name)
+    if not tun_name_reserved(name):
         return ()
     deadline = time.monotonic() + 1.5
-    while time.monotonic() < deadline and tun_name_reserved(TUN_INTERFACE_NAME):
+    while time.monotonic() < deadline and tun_name_reserved(name):
         time.sleep(0.05)
-    if not tun_name_reserved(TUN_INTERFACE_NAME):
+    if not tun_name_reserved(name):
         return ()
-    if tun_adapter_present(TUN_INTERFACE_NAME):
+    if tun_adapter_present(name):
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         for cmd in commands:
             subprocess.run(list(cmd), capture_output=True, check=False, creationflags=flags)
-        _uninstall_named_adapter(TUN_INTERFACE_NAME)
-    _uninstall_wintun_devnode(TUN_INTERFACE_NAME)
+        _uninstall_named_adapter(name)
+    _uninstall_wintun_devnode(name)
     gone = time.monotonic() + 3.0
-    while time.monotonic() < gone and tun_name_reserved(TUN_INTERFACE_NAME):
+    while time.monotonic() < gone and tun_name_reserved(name):
         time.sleep(0.05)
     return commands
+
+
+def drop_leftover_tun(*, apply: bool) -> tuple[tuple[str, ...], ...]:
+    """Drop routes for the current TUN name and legacy names when reserved. No PowerShell."""
+    names = (TUN_INTERFACE_NAME, *LEGACY_TUN_NAMES)
+    if not apply:
+        return tuple(cmd for name in names for cmd in leftover_tun_commands(name))
+    ran: list[tuple[str, ...]] = []
+    for name in names:
+        ran.extend(_drop_named_tun(name))
+    return tuple(ran)
 
 
 def build_singbox_config(

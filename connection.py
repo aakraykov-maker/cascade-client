@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 from enum import Enum
 
 from i18n import t
@@ -12,6 +13,11 @@ HEALTH_INTERVAL_SEC = 60.0
 PROBE_INTERVAL_SEC = 45.0
 STATS_INTERVAL_SEC = 1.0
 PROBE_HICCUP_LIMIT = 3
+RETRY_BACKOFF_SEC = (2, 5, 10, 20, 30)
+RETRY_STEADY_SEC = 60
+RETRY_JITTER_SEC = 12.0
+RESUME_GRACE_SEC = 30.0
+RECONNECT_WAIT_KEY = "reconnect_wait"
 
 _LOSS_KEYS = {
     "path_down",
@@ -186,10 +192,35 @@ def format_session_line(down: int, up: int, seconds: int, lang: str) -> str:
     return f"{caption}: ↓ {left} · ↑ {right} · {format_duration(seconds)}"
 
 
+class RetryDecision:
+    """What the app should do about an automatic retry. Never a modal."""
+
+    def __init__(self, action: str, detail_key: str = "", delay_sec: float | None = None) -> None:
+        self.action = action
+        self.detail_key = detail_key
+        self.delay_sec = delay_sec
+
+
+def backoff_delay(
+    index: int,
+    jitter: float | None = None,
+    *,
+    rng: random.Random | None = None,
+) -> float:
+    """Seconds to wait before the next automatic attempt. No sleep here."""
+    step = index if index >= 0 else 0
+    if step < len(RETRY_BACKOFF_SEC):
+        return float(RETRY_BACKOFF_SEC[step])
+    if jitter is None:
+        source = rng if rng is not None else random
+        jitter = float(source.uniform(-RETRY_JITTER_SEC, RETRY_JITTER_SEC))
+    return max(0.0, float(RETRY_STEADY_SEC) + float(jitter))
+
+
 class ConnectionMachine:
     """Button phases and the hiccup-versus-drop rules. The app applies the result."""
 
-    def __init__(self) -> None:
+    def __init__(self, rng: random.Random | None = None) -> None:
         self.phase = Phase.DISCONNECTED
         self.pending: str | None = None
         self.generation = 0
@@ -200,7 +231,15 @@ class ConnectionMachine:
         self.session_down = 0
         self.session_up = 0
         self.connected_at: float | None = None
+        self.want_connected = False
+        self.retry_delay_sec: float | None = None
+        self.retry_due_at: float | None = None
         self._probe_misses = 0
+        self._retry_index = 0
+        self._retry_pending = False
+        self._attempt_automatic = False
+        self._resume_grace_until: float | None = None
+        self._rng = rng
 
     def button_state(self) -> str:
         if self.phase is Phase.CONNECTED:
@@ -226,15 +265,21 @@ class ConnectionMachine:
         return "status_off"
 
     def request_connect(self) -> str:
+        """User Connect. Sets want_connected. A failed manual attempt does not arm backoff."""
+        return self._request_connect(automatic=False)
+
+    def request_autoconnect(self) -> str:
+        """Autoconnect. Sets want_connected. A failed attempt arms backoff."""
+        return self._request_connect(automatic=True)
+
+    def _request_connect(self, *, automatic: bool) -> str:
         if self.phase is Phase.DISCONNECTING:
             return "stop_busy"
+        self.want_connected = True
         if self.phase is Phase.CONNECTING or self.phase is Phase.CONNECTED:
             return "ignored"
-        self.phase = Phase.CONNECTING
-        self.generation += 1
-        self.detail_key = ""
-        self.recovery_key = ""
-        self._reset_counters()
+        self._clear_retry()
+        self._enter_connecting(automatic=automatic)
         return "start"
 
     def connect_succeeded(self, now: float) -> None:
@@ -245,16 +290,32 @@ class ConnectionMachine:
         self._probe_misses = 0
         self.detail_key = ""
         self.recovery_key = ""
+        self._attempt_automatic = False
+        self._clear_retry()
 
-    def connect_failed(self, reason_key: str) -> None:
+    def connect_failed(self, reason_key: str, now: float | None = None, *, jitter: float | None = None) -> None:
         if self.phase is not Phase.CONNECTING:
             return
+        automatic = self._attempt_automatic
+        self._attempt_automatic = False
         self.phase = Phase.ERROR
         self.detail_key = reason_key
         self.recovery_key = ""
         self._reset_counters()
+        if automatic and self.want_connected:
+            self._arm_retry(now, jitter=jitter)
 
     def request_disconnect(self) -> str:
+        """User Disconnect. Clears want_connected and the retry schedule."""
+        self._abandon_reconnect()
+        return self._stop_for_user()
+
+    def request_quit(self) -> str:
+        """Quit. Clears want_connected and the retry schedule."""
+        self._abandon_reconnect()
+        return self._stop_for_user()
+
+    def _stop_for_user(self) -> str:
         """Tray or button disconnect. Connecting cancels. Disconnecting does not bump."""
         if self.phase is Phase.DISCONNECTING:
             return "stop_busy"
@@ -314,7 +375,7 @@ class ConnectionMachine:
             return "ignored"
         return "hiccup"
 
-    def note_probe(self, kind: str) -> str:
+    def note_probe(self, kind: str, now: float | None = None, *, jitter: float | None = None) -> str:
         """`up`, `hiccup`, or `unreachable`. One miss stays connected; three drop."""
         if kind not in {"up", "hiccup", "unreachable"}:
             kind = "hiccup"
@@ -322,9 +383,12 @@ class ConnectionMachine:
             if kind == "up":
                 self._probe_misses = 0
                 return "ok"
+            if self._path_down_suppressed(now):
+                return "grace"
             self._probe_misses += 1
             if self._probe_misses >= PROBE_HICCUP_LIMIT:
                 self._fail("path_down")
+                self._arm_loss(now, jitter=jitter)
                 return "error"
             return "hiccup"
         if self.phase is Phase.DISCONNECTED or self.phase is Phase.ERROR:
@@ -335,11 +399,43 @@ class ConnectionMachine:
                     self.recovery_key = "path_recovered"
                     return "recovered"
                 return "ok"
+            if self._path_down_suppressed(now):
+                return "grace"
             self.phase = Phase.ERROR
             self.detail_key = "path_down"
             self.recovery_key = ""
+            self._arm_loss(now, jitter=jitter)
             return "error"
         return "ignored"
+
+    def note_uplink_changed(self) -> str:
+        """Uplink IP change is a grace, not a drop. Does not record path_down."""
+        return "grace"
+
+    def note_resumed(self, now: float) -> str:
+        """30s grace after resume. path_down is suppressed until `now` reaches the end. No thread."""
+        self._resume_grace_until = float(now) + RESUME_GRACE_SEC
+        return "grace"
+
+    def poll_retry(self, *, now: float, uplink: bool, probe_up: bool) -> RetryDecision:
+        """Start an automatic connect only when the schedule is due and both gates are open."""
+        if not self.want_connected or not self._retry_pending:
+            return RetryDecision("idle")
+        if self.retry_due_at is None:
+            delay = float(self.retry_delay_sec or 0.0)
+            self.retry_due_at = float(now) + delay
+        due = self.retry_due_at
+        if due is None:
+            return RetryDecision("idle")
+        if self.phase in {Phase.CONNECTING, Phase.CONNECTED, Phase.DISCONNECTING}:
+            return RetryDecision("idle")
+        delay = self.retry_delay_sec
+        if float(now) < due or not uplink or not probe_up:
+            return RetryDecision("wait", RECONNECT_WAIT_KEY, delay)
+        self.retry_due_at = None
+        self._retry_pending = False
+        self._enter_connecting(automatic=True)
+        return RetryDecision("start", "", delay)
 
     def health_check(self, *, engine_alive: bool, api_ok: bool, adapter_present: bool) -> str:
         if self.phase is not Phase.CONNECTED:
@@ -385,3 +481,46 @@ class ConnectionMachine:
         self.session_up = 0
         self.connected_at = None
         self._probe_misses = 0
+
+    def _enter_connecting(self, *, automatic: bool) -> None:
+        self._attempt_automatic = automatic
+        self.phase = Phase.CONNECTING
+        self.generation += 1
+        self.detail_key = ""
+        self.recovery_key = ""
+        self._reset_counters()
+
+    def _abandon_reconnect(self) -> None:
+        self.want_connected = False
+        self._attempt_automatic = False
+        self._clear_retry()
+
+    def _clear_retry(self) -> None:
+        self._retry_index = 0
+        self._retry_pending = False
+        self.retry_delay_sec = None
+        self.retry_due_at = None
+
+    def _arm_retry(self, now: float | None, *, jitter: float | None) -> None:
+        delay = backoff_delay(self._retry_index, jitter, rng=self._rng)
+        self._retry_index += 1
+        self.retry_delay_sec = delay
+        self._retry_pending = True
+        if now is None:
+            self.retry_due_at = None
+        else:
+            self.retry_due_at = float(now) + delay
+
+    def _arm_loss(self, now: float | None, *, jitter: float | None) -> None:
+        if self.want_connected and not self._retry_pending:
+            self._arm_retry(now, jitter=jitter)
+
+    def _path_down_suppressed(self, now: float | None) -> bool:
+        if self._resume_grace_until is None:
+            return False
+        if now is None:
+            return True
+        if float(now) < self._resume_grace_until:
+            return True
+        self._resume_grace_until = None
+        return False

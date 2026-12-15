@@ -13,6 +13,8 @@ from tempfile import TemporaryDirectory
 
 from engine import (
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    LEGACY_TUN_NAMES,
+    TUN_INTERFACE_NAME,
     EngineSupervisor,
     ReadinessReason,
     VlessProfile,
@@ -230,8 +232,13 @@ def _assert_configs() -> None:
             check_config(dest)
 
 
+def _tun_presence() -> tuple[tuple[str, bool, bool], ...]:
+    names = (TUN_INTERFACE_NAME, *LEGACY_TUN_NAMES)
+    return tuple((name, tun_adapter_present(name), wintun_devnode_present(name)) for name in names)
+
+
 def main() -> int:
-    before = (tun_adapter_present("cascade"), wintun_devnode_present("cascade"))
+    before = _tun_presence()
     _assert_ctypes()
     _assert_job_object()
     _assert_waiter_records_exit()
@@ -239,8 +246,8 @@ def main() -> int:
     _assert_readiness()
     _assert_socks_clash()
     _assert_configs()
-    after = (tun_adapter_present("cascade"), wintun_devnode_present("cascade"))
-    expect(before == after, "tests did not create or remove the cascade adapter")
+    after = _tun_presence()
+    expect(before == after, "tests did not create or remove tun adapters")
     print("engine supervisor tests ok")
     return 0
 

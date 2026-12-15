@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import subprocess
+from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from engine import (
+    LEGACY_TUN_NAMES,
+    TUN_INTERFACE_NAME,
     VlessProfile,
     build_singbox_config,
     connect_sequence,
@@ -32,6 +37,24 @@ from version import APP_VERSION, is_newer
 def expect(cond: bool, msg: str) -> None:
     if not cond:
         raise SystemExit(f"fail: {msg}")
+
+
+def _windows_argv(args: tuple[str, ...]) -> tuple[str, ...]:
+    """Parse the command line subprocess would pass to netsh. Does not run netsh."""
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    argc = ctypes.c_int()
+    parsed = shell32.CommandLineToArgvW(subprocess.list2cmdline(args), ctypes.byref(argc))
+    if not parsed:
+        raise SystemExit("fail: CommandLineToArgvW")
+    try:
+        return tuple(parsed[index] for index in range(int(argc.value)))
+    finally:
+        kernel32.LocalFree(parsed)
 
 
 def _sample() -> VlessProfile:
@@ -66,8 +89,17 @@ def main() -> int:
     expect(armed["inbounds"][0]["strict_route"] is False, "strict_route stays off")
     cmds = drop_leftover_tun(apply=False)
     expect(cmds[0][0] == "netsh", "cleanup is netsh")
-    joined = " ".join(" ".join(part) for part in cmds)
-    expect("cascade" in joined, "cleanup names tun iface")
+    flat = [part for cmd in cmds for part in cmd]
+    joined = " ".join(flat)
+    expect(TUN_INTERFACE_NAME == "D.Mayar's NET", "tun name spelling")
+    expect(f'interface="{TUN_INTERFACE_NAME}"' in flat, "netsh keeps the spaced name in one interface argument")
+    expect(f'name="{TUN_INTERFACE_NAME}"' in flat, "netsh keeps the spaced name in one name argument")
+    expect(LEGACY_TUN_NAMES == ("cascade",), "legacy drop name")
+    expect('interface="cascade"' in flat, "legacy cascade interface is dropped")
+    expect('name="cascade"' in flat, "legacy cascade adapter is disabled")
+    expect(not any(part == "NET" for part in flat), "adapter name is not split on the space")
+    for cmd in cmds:
+        expect(_windows_argv(cmd) == cmd, "netsh argv survives the Windows command line")
     expect("0.0.0.0/1" in joined, "drops split default 0/1")
     expect("128.0.0.0/1" in joined, "drops split default 128/1")
     expect("admin=DISABLED" in joined, "disables the named adapter")
@@ -91,7 +123,11 @@ def main() -> int:
     )
     expect(
         wintun_interface_guid("cascade") == "{8F61DDE9-51B6-F9D4-7134-8947144EA295}",
-        "cascade wintun instance guid matches sing-box md5",
+        "legacy cascade wintun guid stays reachable",
+    )
+    expect(
+        wintun_interface_guid(TUN_INTERFACE_NAME) == "{593FB2A5-E7BB-5C02-3E36-32DBDEAD0B9F}",
+        "new tun name guid matches sing-box md5",
     )
     colored = (
         "\x1b[31mFATAL\x1b[0m[0015] start service: create adapter: "
@@ -105,12 +141,17 @@ def main() -> int:
     expect(strip_terminal_color(bare) == "FATAL[0015] start inbound[tun-in]", "bare sgr without esc")
     shown = f"{t('ready_process_exited', 'ru')} {strip_terminal_color(colored)}"
     expect("[31m" not in shown and "Движок завершился до готовности." in shown, "dialog reason has no color")
-    alias_before = tun_adapter_present("cascade")
-    node_before = wintun_devnode_present("cascade")
-    alias_after = tun_adapter_present("cascade")
-    node_after = wintun_devnode_present("cascade")
-    expect(alias_before == alias_after and node_before == node_after, "existence check did not create or remove")
-    if not tun_name_reserved("cascade"):
+    drop_names = (TUN_INTERFACE_NAME, *LEGACY_TUN_NAMES)
+    for name in drop_names:
+        alias_before = tun_adapter_present(name)
+        node_before = wintun_devnode_present(name)
+        alias_after = tun_adapter_present(name)
+        node_after = wintun_devnode_present(name)
+        expect(
+            alias_before == alias_after and node_before == node_after,
+            "existence check did not create or remove",
+        )
+    if not any(tun_name_reserved(name) for name in drop_names):
         expect(drop_leftover_tun(apply=True) == (), "nothing reserved skips cleanup")
     expect(idle["log"]["level"] == "warn", "log level is warn")
     expect("stack" not in tun, "tun stack stays at the sing-box default")
@@ -167,7 +208,8 @@ def main() -> int:
     expect(t("subtitle", "ru") == "VPN подключение", "home subtitle")
     expect(t("ready_process_exited", "ru") == "Движок завершился до готовности.", "ru engine exit")
     expect(t("ready_version_failed", "ru") == "Движок не подтвердил готовность.", "ru version")
-    expect(t("ready_tun_absent", "ru") == "Адаптер cascade не появился.", "ru adapter")
+    expect(t("ready_tun_absent", "ru") == "Адаптер D.Mayar's NET не появился.", "ru adapter")
+    expect(t("ready_tun_absent", "en") == "The D.Mayar's NET adapter did not appear.", "en adapter")
     expect(t("ready_deadline", "ru") == "Подключение не успело за 20 секунд.", "ru deadline")
     expect(t("ready_deadline", "en") == "The connection was not ready within 20 seconds.", "en deadline")
     expect("личный каскад" not in t("subtitle", "ru"), "old subtitle gone")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import socket
 import threading
 import time
@@ -14,6 +15,11 @@ from connection import (
     HEALTH_INTERVAL_SEC,
     PROBE_HICCUP_LIMIT,
     PROBE_INTERVAL_SEC,
+    RECONNECT_WAIT_KEY,
+    RESUME_GRACE_SEC,
+    RETRY_BACKOFF_SEC,
+    RETRY_JITTER_SEC,
+    RETRY_STEADY_SEC,
     STATUS_INTERVAL_SEC,
     ConnectionMachine,
     Phase,
@@ -373,9 +379,130 @@ def _assert_helper_stats_shape() -> None:
             set_helper_root(None)
 
 
+def _drop_path(machine: ConnectionMachine, now: float) -> None:
+    for _ in range(PROBE_HICCUP_LIMIT - 1):
+        expect(machine.note_probe("unreachable", now) == "hiccup", "probe miss stays connected")
+    expect(machine.note_probe("unreachable", now) == "error", "probe limit drops")
+    expect(machine.detail_key == "path_down", "drop is path_down")
+
+
+def _assert_reconnect_policy() -> None:
+    machine = ConnectionMachine()
+    expect(machine.request_autoconnect() == "start", "autoconnect starts")
+    expect(machine.want_connected is True, "autoconnect wants the tunnel")
+    now = 0.0
+    seen: list[float] = []
+    for step in range(7):
+        jitter = None if step < 5 else (4.5 if step == 5 else -4.5)
+        machine.connect_failed("connect_failed", now, jitter=jitter)
+        delay = machine.retry_delay_sec
+        expect(delay is not None, "failed automatic attempt arms a delay")
+        assert delay is not None
+        seen.append(delay)
+        due = machine.retry_due_at
+        expect(due == now + delay, "due is now plus the chosen delay")
+        early = machine.poll_retry(now=now, uplink=True, probe_up=True)
+        expect(early.action == "wait", "retry waits out the delay")
+        expect(early.detail_key == RECONNECT_WAIT_KEY, "wait carries the later UI key")
+        expect(early.delay_sec == delay, "wait exposes the delay")
+        expect(early.action != "show_modal", "automatic retry is not a modal")
+        expect(machine.phase is Phase.ERROR, "waiting does not start the tunnel")
+        blocked = machine.poll_retry(now=float(due), uplink=False, probe_up=True)
+        expect(blocked.action == "wait", "missing uplink does not start")
+        expect(machine.retry_due_at == due, "missing uplink keeps the schedule")
+        expect(machine.want_connected is True, "missing uplink keeps want_connected")
+        expect(machine.phase is Phase.ERROR, "missing uplink does not enter connecting")
+        blind = machine.poll_retry(now=float(due), uplink=True, probe_up=False)
+        expect(blind.action == "wait", "missing probe does not start")
+        expect(machine.retry_due_at == due, "missing probe keeps the schedule")
+        started = machine.poll_retry(now=float(due), uplink=True, probe_up=True)
+        expect(started.action == "start", "open gates start the attempt")
+        expect(started.detail_key == "", "start has no modal key")
+        expect(started.action != "show_modal", "start is not a modal")
+        expect(machine.phase is Phase.CONNECTING, "retry enters connecting")
+        now = float(due)
+    expect(seen[:5] == [float(item) for item in RETRY_BACKOFF_SEC], "backoff is 2, 5, 10, 20, 30")
+    expect(seen[5] == RETRY_STEADY_SEC + 4.5, "steady step adds jitter")
+    expect(seen[6] == RETRY_STEADY_SEC - 4.5, "steady step can subtract jitter")
+
+    twin = random.Random(1)
+    expected = RETRY_STEADY_SEC + twin.uniform(-RETRY_JITTER_SEC, RETRY_JITTER_SEC)
+    seeded = ConnectionMachine(rng=random.Random(1))
+    expect(seeded.request_autoconnect() == "start", "seeded autoconnect")
+    seeded_now = 0.0
+    for _ in range(5):
+        seeded.connect_failed("connect_failed", seeded_now, jitter=0.0)
+        seeded_due = seeded.retry_due_at
+        expect(seeded_due is not None, "seeded schedule")
+        assert seeded_due is not None
+        expect(
+            seeded.poll_retry(now=seeded_due, uplink=True, probe_up=True).action == "start",
+            "seeded rung starts",
+        )
+        seeded_now = seeded_due
+    seeded.connect_failed("connect_failed", seeded_now, jitter=None)
+    expect(seeded.retry_delay_sec == expected, "default jitter comes from the machine rng")
+    expect(48.0 <= float(seeded.retry_delay_sec or 0) <= 72.0, "jitter stays inside sixty plus or minus twelve")
+
+    machine.connect_succeeded(now)
+    expect(machine.retry_delay_sec is None and machine.retry_due_at is None, "success clears the ladder")
+    _drop_path(machine, now)
+    expect(machine.retry_delay_sec == float(RETRY_BACKOFF_SEC[0]), "the next loss starts again at 2s")
+    expect(machine.want_connected is True, "a loss keeps the wish to reconnect")
+
+    waiting = ConnectionMachine()
+    expect(waiting.request_autoconnect() == "start", "quit setup starts")
+    waiting.connect_failed("connect_failed", 0.0, jitter=0.0)
+    expect(waiting.retry_delay_sec == 2.0, "quit setup armed")
+    expect(waiting.request_disconnect() == "ignored", "disconnect while down is not a stop")
+    expect(waiting.want_connected is False, "disconnect clears want_connected")
+    expect(waiting.retry_delay_sec is None and waiting.retry_due_at is None, "disconnect clears the schedule")
+    expect(waiting.poll_retry(now=100.0, uplink=True, probe_up=True).action == "idle", "cleared schedule does not start")
+
+    quitting = ConnectionMachine()
+    expect(quitting.request_autoconnect() == "start", "second quit setup")
+    quitting.connect_failed("connect_failed", 0.0, jitter=0.0)
+    expect(quitting.request_quit() == "ignored", "quit while down clears without a stop")
+    expect(quitting.want_connected is False, "quit clears want_connected")
+    expect(quitting.retry_delay_sec is None and quitting.retry_due_at is None, "quit clears the schedule")
+
+    live = ConnectionMachine()
+    expect(live.request_connect() == "start", "manual connect")
+    live.connect_succeeded(1.0)
+    expect(live.request_quit() == "stop", "quit while connected stops")
+    expect(live.want_connected is False, "quit while connected clears the wish")
+
+    manual = ConnectionMachine()
+    expect(manual.request_connect() == "start", "manual attempt")
+    manual.connect_failed("connect_failed", 0.0, jitter=0.0)
+    expect(manual.want_connected is True, "manual connect still wants the tunnel")
+    expect(manual.retry_delay_sec is None, "a failed manual attempt does not arm backoff")
+
+    changed = ConnectionMachine()
+    expect(changed.request_connect() == "start", "uplink setup")
+    changed.connect_succeeded(1.0)
+    expect(changed.note_uplink_changed() == "grace", "uplink change is a grace")
+    expect(changed.phase is Phase.CONNECTED, "uplink change is not a drop")
+    expect(changed.detail_key == "", "uplink change does not set path_down")
+    expect(changed.retry_delay_sec is None, "uplink change does not arm a retry")
+
+    resumed = ConnectionMachine()
+    expect(resumed.request_connect() == "start", "resume setup")
+    resumed.connect_succeeded(0.0)
+    expect(resumed.note_resumed(100.0) == "grace", "resume starts a grace")
+    expect(RESUME_GRACE_SEC == 30.0, "resume grace is 30s")
+    expect(resumed.note_probe("unreachable", 129.9) == "grace", "path_down is suppressed during grace")
+    expect(resumed.phase is Phase.CONNECTED, "grace keeps the tunnel")
+    expect(resumed.detail_key != "path_down", "grace does not record path_down")
+    expect(resumed.retry_delay_sec is None, "suppressed path_down does not arm")
+    expect(resumed.note_probe("unreachable", 130.0) == "hiccup", "grace ends on the 30s mark")
+    expect(resumed.phase is Phase.CONNECTED, "the first miss after grace stays connected")
+
+
 def main() -> int:
     _assert_strings()
     _assert_machine()
+    _assert_reconnect_policy()
     _assert_parse()
     _assert_fake_clash()
     _assert_open_traffic_stream()

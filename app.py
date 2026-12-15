@@ -31,6 +31,7 @@ from connection import (
 from engine import (
     ProfileError,
     VlessProfile,
+    _uplink_ipv4,
     build_singbox_config,
     check_config,
     ensure_engine,
@@ -55,6 +56,7 @@ from engine_helper import (
     try_run_existing_task,
     wait_for_helper,
 )
+from gui_instance import claim_gui_mutex, register_show_message
 from i18n import t
 from store import (
     APP_NAME,
@@ -78,6 +80,7 @@ from store import (
 from ui import CascadeUI, paste_into_text
 
 _NIM_ADD = 0
+_NIM_MODIFY = 1
 _NIM_DELETE = 2
 _NIF_MESSAGE = 1
 _NIF_ICON = 2
@@ -86,6 +89,20 @@ _WM_TRAY = 0x8001
 _WM_LBUTTONUP = 0x0202
 _WM_LBUTTONDBLCLK = 0x0203
 _WM_RBUTTONUP = 0x0205
+_WM_POWERBROADCAST = 0x0218
+_PBT_APMRESUMECRITICAL = 0x0006
+_PBT_APMRESUMESUSPEND = 0x0007
+_PBT_APMRESUMEAUTOMATIC = 0x0012
+_RESUME_WPARAMS = {
+    _PBT_APMRESUMECRITICAL,
+    _PBT_APMRESUMESUSPEND,
+    _PBT_APMRESUMEAUTOMATIC,
+}
+_HEALTH_LOSS = frozenset({
+    "health_engine_dead",
+    "health_api_lost",
+    "health_adapter_gone",
+})
 _ERROR_CLASS_ALREADY_EXISTS = 1410
 _TRAY_CLASS = "CascadeClientTrayWnd"
 _WS_POPUP = 0x80000000
@@ -274,6 +291,15 @@ class Controller:
         self._in_tray = False
         self._taskbar_min = False
         self._tray_cmd = ""
+        self._power_resume = False
+        self._uplink_value = None
+        self._uplink_known = False
+        self._uplink_up = False
+        self._uplink_sampled_at = 0.0
+        self._probe_up = False
+        self._reconnect_delay_sec = None
+        self._tray_tip_text = APP_NAME
+        self._show_msg = 0
         self._tray_poll_armed = False
         self._connect_lock_until = 0.0
         self._quitting = False
@@ -296,7 +322,7 @@ class Controller:
             and active_profile(self.settings)
             and not skip_autoconnect
         ):
-            root.after(400, self.connect)
+            root.after(400, self.autoconnect)
 
     def refresh_list(self) -> None:
         self.ui.render_profiles(self.settings.get("profiles") or [], self.settings.get("active_id") or "")
@@ -350,15 +376,28 @@ class Controller:
         except tk.TclError:
             return
 
+    def _reconnect_probe_due(self) -> bool:
+        return (
+            bool(self.link.want_connected)
+            and not self._tunnel_up()
+            and not self._busy
+            and not self._stopping
+            and not self._quitting
+        )
+
+    def _idle_probe_allowed(self) -> bool:
+        if self._reconnect_probe_due():
+            return True
+        return should_probe_idle(
+            window_visible=self._window_visible(),
+            busy=bool(self._busy),
+            tunnel_up=self.process is not None,
+        )
+
     def _tick_probe(self) -> None:
         self._probe_token += 1
         token = self._probe_token
-        visible = self._window_visible()
-        if not should_probe_idle(
-            window_visible=visible,
-            busy=bool(self._busy),
-            tunnel_up=self.process is not None,
-        ):
+        if not self._idle_probe_allowed():
             self._schedule_probe()
             return
         item = active_profile(self.settings)
@@ -384,14 +423,11 @@ class Controller:
     def _probe_done(self, token: int, kind: str) -> None:
         if token != self._probe_token:
             return
-        if not should_probe_idle(
-            window_visible=self._window_visible(),
-            busy=bool(self._busy),
-            tunnel_up=self.process is not None,
-        ):
+        if not self._idle_probe_allowed():
             return
+        self._probe_up = kind == "up"
         self.ui.set_reach_lamp(kind == "up", connecting=False)
-        action = self.link.note_probe(kind)
+        action = self.link.note_probe(kind, now=time.monotonic())
         if action == "error":
             self._show_detail("path_down", "error")
             return
@@ -663,6 +699,12 @@ class Controller:
         self.ui.set_reach_lamp(False, connecting=True)
 
     def connect(self) -> None:
+        self._request_and_start(automatic=False)
+
+    def autoconnect(self) -> None:
+        self._request_and_start(automatic=True)
+
+    def _request_and_start(self, *, automatic: bool) -> None:
         if self._stopping:
             self._show_stop_busy()
             return
@@ -670,11 +712,23 @@ class Controller:
             return
         item = active_profile(self.settings)
         if item is None:
-            self.ui.info(t("add_config_first", get_language()))
+            if not automatic:
+                self.ui.info(t("add_config_first", get_language()))
             return
         if skip_live_tun():
             return
-        if self.link.request_connect() != "start":
+        if automatic:
+            outcome = self.link.request_autoconnect()
+        else:
+            outcome = self.link.request_connect()
+        if outcome != "start":
+            return
+        self._arm_connect_attempt(item)
+
+    def _arm_connect_attempt(self, item: dict | None) -> None:
+        if item is None or self._stopping or self._busy or self.process is not None:
+            return
+        if skip_live_tun():
             return
         self._busy = True
         self._run_id += 1
@@ -819,12 +873,13 @@ class Controller:
     def _connect_failed(self, exc: Exception | None, run_id: int) -> None:
         if run_id != self._run_id:
             return
+        automatic = self.link.phase is Phase.CONNECTING and bool(self.link._attempt_automatic)
         if self.link.phase is Phase.CONNECTING:
             if exc is None:
                 self.link.cancel_attempt()
                 self.link.stop_finished()
             else:
-                self.link.connect_failed("connect_failed")
+                self.link.connect_failed("connect_failed", now=time.monotonic())
         elif self.link.phase is Phase.DISCONNECTING:
             self.link.pending = None
             self.link.stop_finished()
@@ -836,7 +891,7 @@ class Controller:
         self.ui.draw_connect("off")
         self.ui.set_reach_lamp(False, connecting=False)
         self._show_idle_stats()
-        if exc is not None:
+        if exc is not None and not automatic:
             self.ui.error(str(exc)[:400])
 
     def disconnect(self) -> None:
@@ -892,8 +947,24 @@ class Controller:
             self._show_detail("", "")
             self.ui.draw_connect("off")
         self._show_idle_stats()
+        if reason in _HEALTH_LOSS and self.link.want_connected and not self._quitting:
+            self.autoconnect()
+
+    def _reconnect_wait_text(self, delay_sec: float | None) -> str:
+        seconds = max(0, int(delay_sec or 0))
+        return t("reconnect_wait", get_language()).replace("N", str(seconds))
 
     def _show_detail(self, key: str, kind: str) -> None:
+        if key == "reconnect_wait":
+            text = self._reconnect_wait_text(self._reconnect_delay_sec)
+        else:
+            text = t(key, get_language()) if key else ""
+        if (
+            key == self._detail_key
+            and kind == self._detail_kind
+            and text == self.ui.detail_var.get()
+        ):
+            return
         self._detail_key = key
         self._detail_kind = kind
         if key == "path_recovered":
@@ -902,8 +973,46 @@ class Controller:
             self._recovery_key = ""
         elif not key:
             self._recovery_key = ""
-        text = t(key, get_language()) if key else ""
         self.ui.set_detail(text, kind=kind)
+        if key == "reconnect_wait":
+            self._push_tray_tip(text)
+        else:
+            self._push_tray_tip(APP_NAME)
+
+    def _show_reconnect_wait(self, delay_sec: float | None) -> None:
+        self._reconnect_delay_sec = delay_sec
+        self._show_detail("reconnect_wait", "")
+
+    def _apply_retry(self, decision) -> None:
+        action = decision.action
+        if action == "wait":
+            self._show_reconnect_wait(decision.delay_sec)
+            return
+        if action != "start":
+            return
+        self._arm_connect_attempt(active_profile(self.settings))
+
+    def _note_uplink_sample(self) -> None:
+        current = _uplink_ipv4()
+        if self._uplink_known and current != self._uplink_value:
+            self.link.note_uplink_changed()
+        self._uplink_value = current
+        self._uplink_known = True
+        self._uplink_up = current is not None
+
+    def _poll_link_retry(self) -> None:
+        now = time.monotonic()
+        if now - self._uplink_sampled_at >= 1.0:
+            self._uplink_sampled_at = now
+            self._note_uplink_sample()
+        decision = self.link.poll_retry(now=now, uplink=self._uplink_up, probe_up=self._probe_up)
+        self._apply_retry(decision)
+
+    def _drain_power_resume(self) -> None:
+        if not self._power_resume:
+            return
+        self._power_resume = False
+        self.link.note_resumed(time.monotonic())
 
     def _show_lost(self, reason_key: str) -> None:
         self.ui.draw_connect("off")
@@ -926,7 +1035,8 @@ class Controller:
 
     def repaint_connection(self) -> None:
         if self._detail_key:
-            self._show_detail(self._detail_key, self._detail_kind or "error")
+            kind = self._detail_kind if self._detail_key == "reconnect_wait" else (self._detail_kind or "error")
+            self._show_detail(self._detail_key, kind)
         self._show_current_stats()
 
     def _connected_watch(self, run_id: int) -> bool:
@@ -1000,7 +1110,8 @@ class Controller:
         if self.link.status_sample(reached=reached, engine_running=running) == "error":
             self._stop_after_loss(self.link.detail_key)
             return
-        if self.link.note_probe(kind) == "error":
+        self._probe_up = kind == "up"
+        if self.link.note_probe(kind, now=time.monotonic()) == "error":
             self._stop_after_loss(self.link.detail_key)
 
     def _health_tick(self, run_id: int) -> None:
@@ -1166,6 +1277,7 @@ class Controller:
     def _quit_from_tray(self) -> None:
         if self._quitting:
             return
+        self.link.request_quit()
         self._quitting = True
         self._request_stop_and_destroy()
 
@@ -1330,6 +1442,9 @@ class Controller:
 
     def _poll_tray_cmd(self) -> None:
         try:
+            if not self._quitting:
+                self._drain_power_resume()
+                self._poll_link_retry()
             self._dispatch_tray_cmd()
             if self._tray_added and not self._quitting:
                 self.root.after(50, self._poll_tray_cmd)
@@ -1357,9 +1472,18 @@ class Controller:
         kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
         kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
         hinst = kernel32.GetModuleHandleW(None)
+        show_msg = register_show_message()
+        self._show_msg = show_msg
 
         def wndproc(h, msg, wparam, lparam):
             try:
+                if show_msg and int(msg) == show_msg:
+                    self._tray_cmd = "show"
+                    return 0
+                if int(msg) == _WM_POWERBROADCAST:
+                    if int(wparam) in _RESUME_WPARAMS:
+                        self._power_resume = True
+                        return 1
                 if msg == _WM_TRAY:
                     notify = int(lparam) & 0xFFFF
                     if notify in {_WM_LBUTTONUP, _WM_LBUTTONDBLCLK}:
@@ -1464,8 +1588,16 @@ class Controller:
         data.uFlags = _NIF_MESSAGE | _NIF_ICON | _NIF_TIP
         data.uCallbackMessage = _WM_TRAY
         data.hIcon = self._load_tray_icon()
-        data.szTip = APP_NAME[:127]
+        data.szTip = self._tray_tip_text[:127]
         return bool(ctypes.windll.shell32.Shell_NotifyIconW(action, ctypes.byref(data)))
+
+    def _push_tray_tip(self, tip: str) -> None:
+        shown = (tip or APP_NAME)[:127]
+        if shown == self._tray_tip_text:
+            return
+        self._tray_tip_text = shown
+        if self._tray_added:
+            self._notify_icon(_NIM_MODIFY)
 
     def _add_tray(self) -> bool:
         if self._tray_added:
@@ -1760,6 +1892,14 @@ def main() -> int:
         return install_helper_elevated()
     if "--selftest" in sys.argv:
         return run_selftest()
+    if any(arg.startswith("--apply-") for arg in sys.argv):
+        return 2
+    try:
+        owned = claim_gui_mutex(after_update="--after-update" in sys.argv)
+    except OSError:
+        return 1
+    if not owned:
+        return 0
     enable_taskbar_icon()
     root = tk.Tk()
     Controller(root)
