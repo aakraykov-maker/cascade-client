@@ -195,6 +195,69 @@ def enable_text_paste(widget: tk.Text) -> None:
     top.bind("<Menu>", post_menu)
 
 
+def bind_bypass_entry_paste(widget: tk.Entry, on_paste) -> None:
+    """Add pasted text from this Entry only. Do not bind the toplevel."""
+    menu = tk.Menu(
+        widget, tearoff=0, bg=CARD, fg=TEXT, activebackground="#1a3344", activeforeground=CYAN
+    )
+
+    def perform(_event: tk.Event | None = None) -> str:
+        if getattr(widget, "_bypass_paste_seen", False):
+            return "break"
+        widget._bypass_paste_seen = True
+
+        def finish() -> None:
+            try:
+                on_paste()
+            finally:
+                widget._bypass_paste_seen = False
+
+        try:
+            widget.after_idle(finish)
+        except tk.TclError:
+            widget._bypass_paste_seen = False
+        return "break"
+
+    menu.add_command(label=t("paste"), command=lambda: perform(None))
+
+    def post_menu(event: tk.Event) -> str:
+        widget.focus_set()
+        x = int(getattr(event, "x_root", 0) or 0)
+        y = int(getattr(event, "y_root", 0) or 0)
+        if x <= 0 and y <= 0:
+            x = widget.winfo_rootx() + 8
+            y = widget.winfo_rooty() + max(8, widget.winfo_height())
+        try:
+            menu.post(x, y)
+        except tk.TclError:
+            pass
+        return "break"
+
+    def on_key(event: tk.Event) -> str | None:
+        state = int(getattr(event, "state", 0) or 0)
+        keycode = int(getattr(event, "keycode", 0) or 0)
+        if keycode == VK_APPS:
+            return post_menu(event)
+        if keycode == VK_V and state & CONTROL_MASK:
+            return perform(event)
+        return None
+
+    def on_shift_insert(event: tk.Event) -> str:
+        return perform(event)
+
+    widget.bind("<KeyPress>", on_key)
+    widget.bind("<Shift-Insert>", on_shift_insert)
+    widget.bind("<<Paste>>", perform)
+    widget.bind("<Control-v>", perform)
+    widget.bind("<Control-V>", perform)
+    widget.bind("<Button-3>", post_menu)
+    widget.bind("<App>", post_menu)
+    widget.bind("<Menu>", post_menu)
+    widget._bypass_paste_menu = menu
+    widget._bypass_on_key = on_key
+    widget._bypass_on_shift_insert = on_shift_insert
+
+
 CARD = "#141a22"
 LINE = "#1e2a38"
 TEXT = "#e8eef6"
@@ -852,6 +915,26 @@ class CascadeUI:
             color = LAMP_OK if self._lamp_ok else LAMP_BAD
         lamp.create_oval(2, 2, 14, 14, fill=color, outline=color)
 
+    def _bypass_segment_button(self, parent: tk.Misc, name: str, text: str) -> tk.Button:
+        button = tk.Button(
+            parent,
+            text=text,
+            command=lambda n=name: self._show_bypass_segment(n),
+            bg=BG,
+            fg=MUTED,
+            bd=0,
+            font=("Segoe UI", 10),
+            padx=4,
+            pady=8,
+            highlightthickness=0,
+            relief="flat",
+            activebackground=CARD,
+            activeforeground=CYAN,
+            cursor="hand2",
+        )
+        button.pack(side="left", expand=True, fill="x", padx=1, pady=1)
+        return button
+
     def _ghost_button(self, master, text, command) -> tk.Button:
         return tk.Button(
             master,
@@ -987,7 +1070,20 @@ class CascadeUI:
             font=("Segoe UI Semibold", 12),
             anchor="w",
         ).pack(fill="x", pady=(12, 4))
-        tk.Label(
+        if getattr(self, "_bypass_segment", None) not in {"programs", "sites", "ips"}:
+            self._bypass_segment = "programs"
+        self.bypass_segment_bar = tk.Frame(self.settings_exceptions, bg=LINE)
+        self.bypass_segment_bar.pack(fill="x", pady=(4, 4))
+        self.bypass_seg_programs = self._bypass_segment_button(
+            self.bypass_segment_bar, "programs", t("bypass_programs")
+        )
+        self.bypass_seg_sites = self._bypass_segment_button(
+            self.bypass_segment_bar, "sites", t("bypass_sites")
+        )
+        self.bypass_seg_ips = self._bypass_segment_button(
+            self.bypass_segment_bar, "ips", t("bypass_ips")
+        )
+        self.bypass_hint_label = tk.Label(
             self.settings_exceptions,
             text=t("bypass_hint"),
             bg=BG,
@@ -996,17 +1092,48 @@ class CascadeUI:
             wraplength=360,
             justify="left",
             anchor="w",
-        ).pack(fill="x")
-        actions = tk.Frame(self.settings_exceptions, bg=BG)
-        actions.pack(fill="x", pady=(8, 4))
+        )
+        self.bypass_hint_label.pack(fill="x")
+        self.bypass_actions_host = tk.Frame(self.settings_exceptions, bg=BG)
+        self.bypass_actions_host.pack(fill="x", pady=(8, 4))
+        self.program_actions = tk.Frame(self.bypass_actions_host, bg=BG)
+        self.program_actions.pack(fill="x")
         self.add_program_btn = self._ghost_button(
-            actions, t("add_program"), self.controller.add_bypass
+            self.program_actions, t("add_program"), self.controller.add_bypass
         )
         self.add_program_btn.pack(side="left", expand=True, fill="x", padx=(0, 6))
-        self._ghost_button(actions, t("remove"), self.controller.remove_bypass).pack(
+        self._ghost_button(self.program_actions, t("remove"), self.controller.remove_bypass).pack(
             side="left", expand=True, fill="x", padx=(6, 0)
         )
+        self.bypass_entry_row = tk.Frame(self.bypass_actions_host, bg=BG)
+        self.bypass_entry = tk.Entry(
+            self.bypass_entry_row,
+            bg=CARD,
+            fg=TEXT,
+            insertbackground=CYAN,
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=LINE,
+            highlightcolor=CYAN,
+            relief="flat",
+            font=("Segoe UI", 11),
+        )
+        self.bypass_entry.pack(fill="x", ipady=6, pady=(0, 6))
+        self.bypass_entry.bind("<Return>", self._on_bypass_entry_return)
+        bind_bypass_entry_paste(self.bypass_entry, self._paste_bypass_entries)
+        entry_buttons = tk.Frame(self.bypass_entry_row, bg=BG)
+        entry_buttons.pack(fill="x")
+        self.bypass_add_btn = self._ghost_button(
+            entry_buttons, t("add"), self._add_bypass_from_entry
+        )
+        self.bypass_add_btn.pack(side="left", expand=True, fill="x", padx=(0, 6))
+        self.bypass_remove_btn = self._ghost_button(
+            entry_buttons, t("remove"), self._remove_bypass_entry
+        )
+        self.bypass_remove_btn.pack(side="left", expand=True, fill="x", padx=(6, 0))
         self._bypass_paths: list[str] = []
+        self._bypass_domains: list[str] = []
+        self._bypass_cidrs: list[str] = []
         bypass_card = SoftCard(self.settings_exceptions)
         bypass_card.pack(fill="both", expand=True, pady=(4, 8))
         self.bypass_host = bypass_card.inner
@@ -1022,7 +1149,7 @@ class CascadeUI:
         )
         self.bypass_list = tk.Listbox(
             self.bypass_host,
-            height=12,
+            height=8,
             bg=CARD,
             fg=TEXT,
             bd=0,
@@ -1033,7 +1160,28 @@ class CascadeUI:
             font=("Segoe UI", 10),
             exportselection=False,
         )
-        self.render_bypass([])
+        lan_wrap = SoftCard(self.settings_exceptions)
+        lan_wrap.pack(fill="x", pady=(0, 8))
+        lan_inner = tk.Frame(lan_wrap.inner, bg=CARD)
+        lan_inner.pack(fill="x", padx=8, pady=4)
+        lan_texts = tk.Frame(lan_inner, bg=CARD)
+        lan_texts.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            lan_texts, text=t("lan_direct"), bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w"
+        ).pack(fill="x")
+        tk.Label(
+            lan_texts,
+            text=t("lan_direct_hint"),
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+            anchor="w",
+            wraplength=260,
+            justify="left",
+        ).pack(fill="x")
+        self.lan_direct_var = tk.BooleanVar(value=False)
+        Switch(lan_inner, self.lan_direct_var, command=self.controller.on_lan_direct).pack(side="right")
+        self._show_bypass_segment(self._bypass_segment)
 
         app_wrap = SoftCard(self.settings_application)
         app_wrap.pack(fill="x", pady=(12, 8))
@@ -1080,28 +1228,6 @@ class CascadeUI:
             row4, t("save_report"), self._on_save_report
         )
         self.save_report_btn.pack(fill="x", pady=(8, 0))
-
-        lan_wrap = SoftCard(self.settings_other)
-        lan_wrap.pack(fill="x", pady=(8, 8))
-        lan_inner = tk.Frame(lan_wrap.inner, bg=CARD)
-        lan_inner.pack(fill="x", padx=8, pady=4)
-        lan_texts = tk.Frame(lan_inner, bg=CARD)
-        lan_texts.pack(side="left", fill="x", expand=True)
-        tk.Label(
-            lan_texts, text=t("lan_direct"), bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12), anchor="w"
-        ).pack(fill="x")
-        tk.Label(
-            lan_texts,
-            text=t("lan_direct_hint"),
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 9),
-            anchor="w",
-            wraplength=260,
-            justify="left",
-        ).pack(fill="x")
-        self.lan_direct_var = tk.BooleanVar(value=False)
-        Switch(lan_inner, self.lan_direct_var, command=self.controller.on_lan_direct).pack(side="right")
         self._show_settings_section("home")
 
     def show(self, page: str) -> None:
@@ -1461,28 +1587,121 @@ class CascadeUI:
             filetypes=[(t("exe_filter"), "*.exe")],
         )
 
-    def render_bypass(self, paths: list[str]) -> None:
-        self._bypass_paths = [str(path) for path in paths]
+    def _paint_bypass_list(self, labels: list[str], empty_text: str) -> None:
         self.bypass_list.delete(0, "end")
+        self.bypass_empty.configure(text=empty_text)
         self.bypass_empty.pack_forget()
         self.bypass_list.pack_forget()
-        if not self._bypass_paths:
+        if not labels:
             self.bypass_empty.pack(fill="both", expand=True, padx=12, pady=12)
             return
-        for path in self._bypass_paths:
-            self.bypass_list.insert("end", Path(path).name)
+        for label in labels:
+            self.bypass_list.insert("end", label)
         self.bypass_list.pack(fill="both", expand=True, padx=8, pady=8)
 
-    def selected_bypass(self) -> str:
-        if not self._bypass_paths:
+    def _show_bypass_segment(self, name: str) -> None:
+        if name not in {"programs", "sites", "ips"}:
+            name = "programs"
+        self._bypass_segment = name
+        buttons = {
+            "programs": self.bypass_seg_programs,
+            "sites": self.bypass_seg_sites,
+            "ips": self.bypass_seg_ips,
+        }
+        for key, button in buttons.items():
+            selected = key == name
+            button.configure(
+                bg=CARD if selected else BG,
+                fg=CYAN if selected else MUTED,
+                activebackground=CARD,
+                activeforeground=CYAN,
+            )
+        if name == "programs":
+            self.bypass_entry_row.pack_forget()
+            self.program_actions.pack(fill="x")
+            self.bypass_hint_label.configure(text=t("bypass_hint"))
+            labels = [Path(path).name for path in self._bypass_paths]
+            self._paint_bypass_list(labels, t("bypass_empty"))
+            return
+        self.program_actions.pack_forget()
+        self.bypass_entry_row.pack(fill="x")
+        if name == "sites":
+            self.bypass_hint_label.configure(text=t("bypass_sites_hint"))
+            self._paint_bypass_list(list(self._bypass_domains), t("bypass_empty_rules"))
+        else:
+            self.bypass_hint_label.configure(text=t("bypass_ips_hint"))
+            self._paint_bypass_list(list(self._bypass_cidrs), t("bypass_empty_rules"))
+        self.bypass_entry.focus_set()
+
+    def _on_bypass_entry_return(self, _event: tk.Event) -> str:
+        self._add_bypass_from_entry()
+        return "break"
+
+    def _bypass_kind(self) -> str:
+        if self._bypass_segment == "ips":
+            return "ips"
+        return "sites"
+
+    def _add_bypass_from_entry(self) -> None:
+        if self._bypass_segment not in {"sites", "ips"}:
+            return
+        text = self.bypass_entry.get()
+        if not text.strip():
+            return
+        if self.controller.add_bypass_batch(self._bypass_kind(), text):
+            self.bypass_entry.delete(0, "end")
+
+    def _paste_bypass_entries(self) -> None:
+        if self._bypass_segment not in {"sites", "ips"}:
+            return
+        text = read_clipboard(self.bypass_entry)
+        self.controller.add_bypass_batch(self._bypass_kind(), text)
+
+    def _remove_bypass_entry(self) -> None:
+        if self._bypass_segment == "ips":
+            self.controller.remove_bypass_cidr()
+            return
+        if self._bypass_segment == "sites":
+            self.controller.remove_bypass_domain()
+
+    def render_bypass(self, paths: list[str]) -> None:
+        self._bypass_paths = [str(path) for path in paths]
+        if getattr(self, "_bypass_segment", "programs") != "programs":
+            return
+        labels = [Path(path).name for path in self._bypass_paths]
+        self._paint_bypass_list(labels, t("bypass_empty"))
+
+    def render_bypass_domains(self, items: list[str]) -> None:
+        self._bypass_domains = [str(item) for item in items if str(item).strip()]
+        if getattr(self, "_bypass_segment", "programs") != "sites":
+            return
+        self._paint_bypass_list(list(self._bypass_domains), t("bypass_empty_rules"))
+
+    def render_bypass_cidrs(self, items: list[str]) -> None:
+        self._bypass_cidrs = [str(item) for item in items if str(item).strip()]
+        if getattr(self, "_bypass_segment", "programs") != "ips":
+            return
+        self._paint_bypass_list(list(self._bypass_cidrs), t("bypass_empty_rules"))
+
+    def _selected_row(self, items: list[str], segment: str) -> str:
+        if getattr(self, "_bypass_segment", "programs") != segment or not items:
             return ""
         selected = self.bypass_list.curselection()
         if not selected:
             return ""
         index = int(selected[0])
-        if index < 0 or index >= len(self._bypass_paths):
+        if index < 0 or index >= len(items):
             return ""
-        return self._bypass_paths[index]
+        return items[index]
+
+    def selected_bypass(self) -> str:
+        return self._selected_row(self._bypass_paths, "programs")
+
+    def selected_bypass_domain(self) -> str:
+        return self._selected_row(self._bypass_domains, "sites")
+
+    def selected_bypass_cidr(self) -> str:
+        return self._selected_row(self._bypass_cidrs, "ips")
 
     def _place_dialog(self, dialog: tk.Toplevel) -> None:
         dialog.update_idletasks()

@@ -36,6 +36,14 @@ STRINGS: dict[str, dict[str, str]] = {
             "Все остальные программы идут через VPN."
         ),
         "bypass_empty": "Список пуст — все программы идут через VPN.",
+        "bypass_programs": "Программы",
+        "bypass_sites": "Сайты",
+        "bypass_ips": "IP-адреса",
+        "bypass_sites_hint": "Домен или несколько через запятую и с новой строки.",
+        "bypass_ips_hint": "Адрес или сеть, несколько через запятую и с новой строки.",
+        "bypass_empty_rules": "Список пуст.",
+        "bypass_not_added": "Эти строки не добавлены.",
+        "pick_bypass_row": "Выберите строку в списке.",
         "lan_direct": "Локальная сеть напрямую",
         "lan_direct_hint": (
             "Адреса 10.0.0.0/8, 172.16.0.0/12 и 192.168.0.0/16 идут напрямую "
@@ -148,6 +156,14 @@ STRINGS: dict[str, dict[str, str]] = {
             "Every other program uses the VPN."
         ),
         "bypass_empty": "The list is empty — every program uses the VPN.",
+        "bypass_programs": "Programs",
+        "bypass_sites": "Sites",
+        "bypass_ips": "IP addresses",
+        "bypass_sites_hint": "A domain, or several separated by commas and new lines.",
+        "bypass_ips_hint": "An address or network, or several separated by commas and new lines.",
+        "bypass_empty_rules": "The list is empty.",
+        "bypass_not_added": "Those lines were not added.",
+        "pick_bypass_row": "Select a line in the list.",
         "lan_direct": "Local network direct",
         "lan_direct_hint": (
             "Destinations in 10.0.0.0/8, 172.16.0.0/12, and 192.168.0.0/16 go direct "

@@ -43,6 +43,7 @@ from engine import (
     strip_terminal_color,
     write_runtime_config,
 )
+from bypass_rules import split_entries
 from engine_helper import (
     helper_call,
     helper_is_current,
@@ -62,6 +63,8 @@ from i18n import t
 from store import (
     APP_NAME,
     active_profile,
+    add_bypass_cidr as store_add_bypass_cidr,
+    add_bypass_domain as store_add_bypass_domain,
     add_bypass_exe,
     add_profile,
     apply_autostart,
@@ -73,6 +76,8 @@ from store import (
     launch_command,
     set_autostart_run_command,
     load_settings,
+    remove_bypass_cidr as store_remove_bypass_cidr,
+    remove_bypass_domain as store_remove_bypass_domain,
     remove_bypass_exe,
     remove_profile,
     runtime_config_path,
@@ -339,6 +344,18 @@ class Controller:
             if path:
                 paths.append(path)
         self.ui.render_bypass(paths)
+        self.refresh_bypass_domains()
+        self.refresh_bypass_cidrs()
+
+    def refresh_bypass_domains(self) -> None:
+        raw = self.settings.get("bypass_domains") or []
+        items = [str(item) for item in raw if str(item).strip()]
+        self.ui.render_bypass_domains(items)
+
+    def refresh_bypass_cidrs(self) -> None:
+        raw = self.settings.get("bypass_cidrs") or []
+        items = [str(item) for item in raw if str(item).strip()]
+        self.ui.render_bypass_cidrs(items)
 
     def _post_ui(self, callback) -> None:
         self._ui_queue.put(callback)
@@ -524,6 +541,51 @@ class Controller:
             return
         remove_bypass_exe(self.settings, path)
         self.refresh_bypass()
+        self._reapply_if_connected()
+
+    def add_bypass_batch(self, kind: str, text: str) -> bool:
+        if kind == "sites":
+            add_one = store_add_bypass_domain
+            key = "bypass_domains"
+            refresh = self.refresh_bypass_domains
+        elif kind == "ips":
+            add_one = store_add_bypass_cidr
+            key = "bypass_cidrs"
+            refresh = self.refresh_bypass_cidrs
+        else:
+            return False
+        before = list(self.settings.get(key) or [])
+        rejected = False
+        for piece in split_entries(text):
+            reason = add_one(self.settings, piece)
+            if reason:
+                rejected = True
+        after = list(self.settings.get(key) or [])
+        stored = after != before
+        if stored:
+            refresh()
+        if rejected:
+            self.ui.error(t("bypass_not_added", get_language()))
+        if stored:
+            self._reapply_if_connected()
+        return not rejected
+
+    def remove_bypass_domain(self) -> None:
+        raw = self.ui.selected_bypass_domain()
+        if not str(raw).strip():
+            self.ui.info(t("pick_bypass_row", get_language()))
+            return
+        store_remove_bypass_domain(self.settings, raw)
+        self.refresh_bypass_domains()
+        self._reapply_if_connected()
+
+    def remove_bypass_cidr(self) -> None:
+        raw = self.ui.selected_bypass_cidr()
+        if not str(raw).strip():
+            self.ui.info(t("pick_bypass_row", get_language()))
+            return
+        store_remove_bypass_cidr(self.settings, raw)
+        self.refresh_bypass_cidrs()
         self._reapply_if_connected()
 
     def _reapply_if_connected(self) -> None:
