@@ -10,15 +10,21 @@ Laptop checks stay the owner's, by hand. Agents must not SSH to the laptop, inst
 
 Stable **Latest** for everyone stays **`v0.0.4beta`**. Test builds are GitHub prereleases. Do not promote a test build to Latest. Do not install **v0.0.4betatest.4** or **.5** (incomplete).
 
-## Where work stopped (2026-12-16)
+## Where work stopped (2026-12-17)
 
-Long-plan stage 7 is done. Test prerelease **v0.0.4betatest.28** (source `0.0.4betatest.28`); detail is the .28 subsection below. Do not redo stage 7.
+Long-plan stages 1–8 are done. Test prerelease **v0.0.4betatest.28** (source `0.0.4betatest.28`); detail is the .28 subsection below. Do not redo stage 7. Stage 6 is .26 then .27 below. Before stage 7, the owner confirmed installed **0.0.4betatest.27** was tested and fine.
 
-Before stage 7, the owner confirmed installed **0.0.4betatest.27** was tested and fine.
+Panel stage 8 is the PIN unlock; the owner confirmed the dist exe. Google sign-in is cancelled.
 
-Next long-plan step is stage 8 in `cascade-panel` (Google sign-in). Not started. Do not start it until the owner says to continue.
+Stage 9's repair is already applied: the long VPS exit queue was replaced with fq_codel. Do not redo it. It stays open until the owner says the minute-long foreign stalls are gone.
 
-Latest stays **v0.0.4beta**. Do not promote a test build. Long-plan stages 1–5 and the DNS split are done in `cascade-panel/CONTEXT.md`. Stage 6 is .26 then .27 below. Do not start long-plan stage 9 (foreign-exit stall; it needs collector history). The older client stages 1–9 through .25 are a different numbering and stay done.
+Stage 10 (maintenance window: Keenetic reboot, VPS reboot, WAN unplug, power-loss writeup) is cancelled. Do not run it. Agents must not reboot the Keenetic or the VPS.
+
+R1–R5 were not started. Do not begin them unless the owner asks in that chat.
+
+On 2026-12-17 odarkmo was rebooted exactly once and came back; that reboot is verified. SSH returned in about 55 seconds. Keenetic was not rebooted. VPS was not rebooted. Do not send a second odarkmo reboot unless the owner asks. Service check is in `cascade-panel/CONTEXT.md`.
+
+Latest stays **v0.0.4beta**. Do not promote a test build. Long-plan stages 1–5 and the DNS split are done in `cascade-panel/CONTEXT.md`. The older client stages 1–9 through .25 are a different numbering and stay done.
 
 ### v0.0.4betatest.26
 
@@ -38,7 +44,7 @@ Owner test the same evening: exclusions work. 2ip.ru redirects to 2ip.io, so an 
 
 ## Earlier stop (2026-12-15)
 
-The 2026-12-15 client step (Stage 2 of that day's plan) shipped as GitHub prerelease **v0.0.4betatest.25**, tag commit `60d7e8b`. It is a prerelease. Latest stays **v0.0.4beta** (2026-12-07). Do not promote a test build. Assets: signed payload, signature, installer, signed manifest. Channel test. Stages 1–9 of the older client run are done. Do not redo them. The current stop is the 2026-12-16 section above.
+The 2026-12-15 client step (Stage 2 of that day's plan) shipped as GitHub prerelease **v0.0.4betatest.25**, tag commit `60d7e8b`. It is a prerelease. Latest stays **v0.0.4beta** (2026-12-07). Do not promote a test build. Assets: signed payload, signature, installer, signed manifest. Channel test. Stages 1–9 of the older client run are done. Do not redo them. The current stop is the 2026-12-17 section above.
 
 Proxy outbound in `build_singbox_config` has no network key; `packet_encoding` remains `xudp`. Proof: with `network` `tcp` injected only on a JSON copy, sing-box 1.14.7 stderr contains `UDP is not supported by outbound: proxy`; the real config does not. Script `test_singbox_udp_piece4.py`. No TUN. No new vless line is required for UDP. Do not build a second config per user.
 

@@ -93,7 +93,7 @@ _helper_root_override: Path | None = None
 def helper_command() -> list[str]:
     if getattr(sys, "frozen", False):
         return [str(Path(sys.executable).resolve()), "--engine-helper"]
-    script = str((Path(__file__).resolve().parent / "app.py"))
+    script = str((Path(__file__).resolve().parent / "cascade_entry.py"))
     return [sys.executable, script, "--engine-helper"]
 
 
@@ -1248,7 +1248,7 @@ def request_install_helper(owner_hwnd: int = 0) -> bool:
         params = "--install-helper"
     else:
         exe = sys.executable
-        script = str(Path(__file__).resolve().parent / "app.py")
+        script = str(Path(__file__).resolve().parent / "cascade_entry.py")
         params = f'"{script}" --install-helper'
     owner = elevation_owner_hwnd(owner_hwnd)
     if owner:

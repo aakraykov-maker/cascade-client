@@ -4,19 +4,17 @@ from __future__ import annotations
 
 import ctypes
 import math
-import os
 import sys
-import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
-import update as update_mod
+import update_flow
 import version
 from client_log import gui_logger, write_report_zip
 from connection import format_session_line, format_speed_line
 from i18n import t as i18n_t
-from store import APP_NAME, active_profile, allows_test_update, get_language, set_language
+from store import APP_NAME, get_language, set_language
 
 
 def t(key: str) -> str:
@@ -470,10 +468,7 @@ class CascadeUI:
         self.rebuild()
 
     def _install_dir(self) -> Path:
-        if getattr(sys, "frozen", False):
-            return Path(sys.executable).resolve().parent
-        root = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
-        return root / "Programs" / "Cascade"
+        return update_flow.install_dir()
 
     def _check_update_on_startup(self) -> None:
         if self._update_checked:
@@ -527,25 +522,29 @@ class CascadeUI:
         self.speed_var.set(speed)
         self.session_var.set(session)
 
-    def _run_update_check(self, manual: bool) -> None:
-        def work() -> None:
-            offer = None
-            failed = False
-            try:
-                settings = getattr(self.controller, "settings", None)
-                profile = active_profile(settings) if isinstance(settings, dict) else None
-                status = update_mod.check_for_update_status(
-                    version.APP_VERSION,
-                    allow_test=allows_test_update(profile),
-                )
-                offer = status.offer
-                failed = bool(status.failed)
-            except Exception:
-                gui_logger().exception("update check failed")
-                failed = True
-            self._post(lambda o=offer, f=failed, m=manual: self._finish_update_check(o, f, m))
+    def set_traffic_values(
+        self,
+        down_bps: int,
+        up_bps: int,
+        sess_down: int,
+        sess_up: int,
+        seconds: int,
+    ) -> None:
+        lang = get_language()
+        self.set_traffic(
+            format_speed_line(down_bps, up_bps, lang),
+            format_session_line(sess_down, sess_up, seconds, lang),
+        )
 
-        threading.Thread(target=work, daemon=True).start()
+    def _run_update_check(self, manual: bool) -> None:
+        settings = getattr(self.controller, "settings", None)
+        update_flow.begin_update_check(
+            manual=manual,
+            local_version=version.APP_VERSION,
+            allow_test=update_flow.allow_test_for_settings(settings),
+            post=self._post,
+            on_finished=self._finish_update_check,
+        )
 
     def _finish_update_check(self, offer: object, failed: bool, manual: bool) -> None:
         if offer is None:
@@ -571,30 +570,21 @@ class CascadeUI:
 
     def _begin_update_apply(self, offer: object, manual: bool) -> None:
         self._show_update_progress("download", 0, 0)
+        settings = getattr(self.controller, "settings", None)
 
-        def work() -> None:
-            try:
-                def on_stage(name: str, done: int, total: int) -> None:
-                    def tick(n=name, d=done, t=total) -> None:
-                        self._show_update_progress(n, d, t)
-                        if n == "restart":
-                            self._update_apply_takeover()
+        def on_stage(name: str, done: int, total: int) -> None:
+            self._show_update_progress(name, done, total)
+            if name == "restart":
+                self._update_apply_takeover()
 
-                    self._post(tick)
-
-                settings = getattr(self.controller, "settings", None)
-                profile = active_profile(settings) if isinstance(settings, dict) else None
-                update_mod.apply_update(
-                    offer,
-                    self._install_dir(),
-                    on_stage=on_stage,
-                    allow_test=allows_test_update(profile),
-                )
-            except Exception:
-                gui_logger().exception("update apply failed")
-                self._post(lambda: self._update_apply_failed(manual))
-
-        threading.Thread(target=work, daemon=True).start()
+        update_flow.begin_update_apply(
+            offer=offer,
+            install_dir=self._install_dir(),
+            allow_test=update_flow.allow_test_for_settings(settings),
+            post=self._post,
+            on_stage=on_stage,
+            on_failed=lambda: self._update_apply_failed(manual),
+        )
 
     def _update_apply_failed(self, manual: bool) -> None:
         self._hide_update_progress()

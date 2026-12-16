@@ -7,7 +7,7 @@ nacl_datas, nacl_binaries, nacl_hidden = collect_all("nacl")
 cffi_datas, cffi_binaries, cffi_hidden = collect_all("cffi")
 
 a = Analysis(
-    ['app.py'],
+    ['cascade_entry.py'],
     pathex=[],
     binaries=nacl_binaries + cffi_binaries,
     datas=[
@@ -38,6 +38,16 @@ a = Analysis(
         'nacl.exceptions',
         '_cffi_backend',
         'cffi',
+        'cascade_entry',
+        'gui_main',
+        'helper_main',
+        'updater_main',
+        'tk_scheduler',
+        'ui_port',
+        'update_flow',
+        'latency',
+        'gui_instance',
+        'bypass_rules',
         *nacl_hidden,
         *cffi_hidden,
     ],

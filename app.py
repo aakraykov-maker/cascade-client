@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import queue
 import sys
 import threading
 import time
@@ -25,8 +24,6 @@ from connection import (
     STATUS_INTERVAL_SEC,
     ConnectionMachine,
     Phase,
-    format_session_line,
-    format_speed_line,
     should_probe_idle,
 )
 from engine import (
@@ -47,18 +44,16 @@ from bypass_rules import split_entries
 from engine_helper import (
     helper_call,
     helper_is_current,
-    install_helper_elevated,
     recover_stale_path,
     request_install_helper,
     retire_other_helper,
-    serve as serve_engine_helper,
     stop_helper_process,
     task_definition_current,
     teardown_vpn_session,
     try_run_existing_task,
     wait_for_helper,
 )
-from gui_instance import claim_gui_mutex, register_show_message
+from gui_instance import register_show_message
 from i18n import t
 from store import (
     APP_NAME,
@@ -83,6 +78,7 @@ from store import (
     runtime_config_path,
     save_settings,
 )
+from tk_scheduler import TkScheduler
 from ui import CascadeUI, paste_into_text
 
 _NIM_ADD = 0
@@ -263,7 +259,6 @@ class Controller:
         self._stopping = False
         self._run_id = 0
         self._after_disconnect = None
-        self._ui_queue: queue.Queue = queue.Queue()
         self.link = ConnectionMachine()
         self._drop_reason = ""
         self._detail_key = ""
@@ -320,16 +315,16 @@ class Controller:
         root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         root.bind("<Unmap>", self._on_root_unmap, add="+")
         root.bind("<Map>", self._on_root_map, add="+")
+        self.sched = TkScheduler(root)
         self._ensure_always_tray()
-        root.after(30, self._drain_ui)
-        root.after(int(PROBE_INTERVAL_SEC * 1000), self._tick_probe)
+        self.sched.after(int(PROBE_INTERVAL_SEC * 1000), self._tick_probe)
         skip_autoconnect = "--after-update" in sys.argv
         if (
             self.settings.get("autoconnect")
             and active_profile(self.settings)
             and not skip_autoconnect
         ):
-            root.after(400, self.autoconnect)
+            self.sched.after(400, self.autoconnect)
 
     def refresh_list(self) -> None:
         self.ui.render_profiles(self.settings.get("profiles") or [], self.settings.get("active_id") or "")
@@ -358,22 +353,7 @@ class Controller:
         self.ui.render_bypass_cidrs(items)
 
     def _post_ui(self, callback) -> None:
-        self._ui_queue.put(callback)
-
-    def _drain_ui(self) -> None:
-        while True:
-            try:
-                callback = self._ui_queue.get_nowait()
-            except queue.Empty:
-                break
-            try:
-                callback()
-            except Exception:
-                gui_logger().exception("ui callback")
-        try:
-            self.root.after(30, self._drain_ui)
-        except tk.TclError:
-            return
+        self.sched.post(callback)
 
     def _window_visible(self) -> bool:
         if self._in_tray or self._quitting or self._taskbar_min:
@@ -391,7 +371,7 @@ class Controller:
 
     def _schedule_probe(self) -> None:
         try:
-            self.root.after(int(PROBE_INTERVAL_SEC * 1000), self._tick_probe)
+            self.sched.after(int(PROBE_INTERVAL_SEC * 1000), self._tick_probe)
         except tk.TclError:
             return
 
@@ -616,7 +596,7 @@ class Controller:
             job = getattr(self, attr, None)
             if job is not None:
                 try:
-                    self.root.after_cancel(job)
+                    self.sched.after_cancel(job)
                 except (tk.TclError, ValueError):
                     pass
             setattr(self, attr, None)
@@ -626,13 +606,13 @@ class Controller:
         self._hold_fired = False
         self._hold_t0 = time.monotonic()
         try:
-            self._hold_show_job = self.root.after(
+            self._hold_show_job = self.sched.after(
                 int(CONNECT_HOLD_SHOW_SEC * 1000), self._hold_show_ring
             )
-            self._hold_abort_job = self.root.after(
+            self._hold_abort_job = self.sched.after(
                 int(CONNECT_HOLD_TOTAL_SEC * 1000), self._hold_force_abort
             )
-            self._hold_tick_job = self.root.after(40, self._hold_tick_ring)
+            self._hold_tick_job = self.sched.after(40, self._hold_tick_ring)
         except tk.TclError:
             return
 
@@ -652,7 +632,7 @@ class Controller:
         if time.monotonic() - self._hold_t0 >= CONNECT_HOLD_SHOW_SEC:
             self.ui.show_connect_hold_ring(self._hold_fill())
         try:
-            self._hold_tick_job = self.root.after(40, self._hold_tick_ring)
+            self._hold_tick_job = self.sched.after(40, self._hold_tick_ring)
         except tk.TclError:
             self._hold_tick_job = None
 
@@ -727,7 +707,7 @@ class Controller:
                 done.set()
 
         def later() -> None:
-            self.root.after_idle(run)
+            self.sched.after_idle(run)
 
         self._post_ui(later)
         done.wait()
@@ -1109,18 +1089,19 @@ class Controller:
         self._show_detail(reason_key, "error")
 
     def _show_idle_stats(self) -> None:
-        lang = get_language()
-        self.ui.set_traffic(format_speed_line(0, 0, lang), format_session_line(0, 0, 0, lang))
+        self.ui.set_traffic_values(0, 0, 0, 0, 0)
 
     def _show_current_stats(self) -> None:
         if self.link.phase is not Phase.CONNECTED:
             self._show_idle_stats()
             return
-        lang = get_language()
         seconds = self.link.session_seconds(time.monotonic())
-        self.ui.set_traffic(
-            format_speed_line(self.link.down_bps, self.link.up_bps, lang),
-            format_session_line(self.link.session_down, self.link.session_up, seconds, lang),
+        self.ui.set_traffic_values(
+            self.link.down_bps,
+            self.link.up_bps,
+            self.link.session_down,
+            self.link.session_up,
+            seconds,
         )
 
     def repaint_connection(self) -> None:
@@ -1139,9 +1120,9 @@ class Controller:
         )
 
     def _arm_watch(self, run_id: int) -> None:
-        self.root.after(int(STATS_INTERVAL_SEC * 1000), lambda rid=run_id: self._stats_tick(rid))
-        self.root.after(int(STATUS_INTERVAL_SEC * 1000), lambda rid=run_id: self._status_tick(rid))
-        self.root.after(int(HEALTH_INTERVAL_SEC * 1000), lambda rid=run_id: self._health_tick(rid))
+        self.sched.after(int(STATS_INTERVAL_SEC * 1000), lambda rid=run_id: self._stats_tick(rid))
+        self.sched.after(int(STATUS_INTERVAL_SEC * 1000), lambda rid=run_id: self._status_tick(rid))
+        self.sched.after(int(HEALTH_INTERVAL_SEC * 1000), lambda rid=run_id: self._health_tick(rid))
 
     def _stats_tick(self, run_id: int) -> None:
         if not self._connected_watch(run_id):
@@ -1153,7 +1134,7 @@ class Controller:
 
         threading.Thread(target=work, daemon=True).start()
         try:
-            self.root.after(int(STATS_INTERVAL_SEC * 1000), lambda rid=run_id: self._stats_tick(rid))
+            self.sched.after(int(STATS_INTERVAL_SEC * 1000), lambda rid=run_id: self._stats_tick(rid))
         except tk.TclError:
             return
 
@@ -1190,7 +1171,7 @@ class Controller:
 
         threading.Thread(target=work, daemon=True).start()
         try:
-            self.root.after(int(STATUS_INTERVAL_SEC * 1000), lambda rid=run_id: self._status_tick(rid))
+            self.sched.after(int(STATUS_INTERVAL_SEC * 1000), lambda rid=run_id: self._status_tick(rid))
         except tk.TclError:
             return
 
@@ -1214,7 +1195,7 @@ class Controller:
 
         threading.Thread(target=work, daemon=True).start()
         try:
-            self.root.after(int(HEALTH_INTERVAL_SEC * 1000), lambda rid=run_id: self._health_tick(rid))
+            self.sched.after(int(HEALTH_INTERVAL_SEC * 1000), lambda rid=run_id: self._health_tick(rid))
         except tk.TclError:
             return
 
@@ -1323,7 +1304,7 @@ class Controller:
             pending = self.root.tk.splitlist(self.root.tk.call("after", "info"))
             for item in pending:
                 try:
-                    self.root.after_cancel(item)
+                    self.sched.after_cancel(item)
                 except tk.TclError:
                     pass
             self.root.destroy()
@@ -1533,7 +1514,7 @@ class Controller:
             return
         self._tray_poll_armed = True
         try:
-            self.root.after(50, self._poll_tray_cmd)
+            self.sched.after(50, self._poll_tray_cmd)
         except tk.TclError:
             self._tray_poll_armed = False
 
@@ -1544,7 +1525,7 @@ class Controller:
                 self._poll_link_retry()
             self._dispatch_tray_cmd()
             if self._tray_added and not self._quitting:
-                self.root.after(50, self._poll_tray_cmd)
+                self.sched.after(50, self._poll_tray_cmd)
             else:
                 self._tray_poll_armed = False
         except tk.TclError:
@@ -1968,41 +1949,3 @@ def run_selftest() -> int:
     root.destroy()
     print("selftest ok")
     return 0
-
-
-def main() -> int:
-    if len(sys.argv) >= 2 and sys.argv[1] == "--apply-payload":
-        from updater import main as apply_main
-
-        return apply_main(sys.argv[2:])
-    if len(sys.argv) >= 2 and sys.argv[1] == "--apply-extracted":
-        from updater import main as apply_main
-
-        return apply_main(["--apply-extracted", *sys.argv[2:]])
-    if "--engine-helper" in sys.argv:
-        return serve_engine_helper()
-    if "--stop-helper" in sys.argv:
-        teardown_vpn_session(timeout=20.0)
-        stop_helper_process(timeout=12.0)
-        return 0
-    if "--install-helper" in sys.argv:
-        return install_helper_elevated()
-    if "--selftest" in sys.argv:
-        return run_selftest()
-    if any(arg.startswith("--apply-") for arg in sys.argv):
-        return 2
-    try:
-        owned = claim_gui_mutex(after_update="--after-update" in sys.argv)
-    except OSError:
-        return 1
-    if not owned:
-        return 0
-    enable_taskbar_icon()
-    root = tk.Tk()
-    Controller(root)
-    root.mainloop()
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

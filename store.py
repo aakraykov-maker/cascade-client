@@ -239,7 +239,7 @@ def launch_executable() -> str:
 def launch_command() -> str:
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
-    script = Path(__file__).resolve().parent / "app.py"
+    script = Path(__file__).resolve().parent / "cascade_entry.py"
     return f'"{launch_executable()}" "{script}"'
 
 
