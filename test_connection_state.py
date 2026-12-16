@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 
 from connection import (
     HEALTH_INTERVAL_SEC,
+    PATH_DOWN_STREAK_SEC,
     PROBE_HICCUP_LIMIT,
     PROBE_INTERVAL_SEC,
     RECONNECT_WAIT_KEY,
@@ -68,6 +69,8 @@ def _assert_strings() -> None:
     expect(STATUS_INTERVAL_SEC == 5.0, "status every 5s")
     expect(HEALTH_INTERVAL_SEC == 60.0, "health every 60s")
     expect(PROBE_INTERVAL_SEC == 45.0, "probe every 45s")
+    expect(PATH_DOWN_STREAK_SEC == 30.0, "a miss streak drops at 30s")
+    expect(PROBE_HICCUP_LIMIT == 3, "three samples are not the drop")
 
 
 def _assert_machine() -> None:
@@ -78,18 +81,34 @@ def _assert_machine() -> None:
     expect(machine.note_probe("hiccup") == "hiccup", "one probe miss is a hiccup")
     expect(machine.phase is Phase.CONNECTED, "one probe miss stays connected")
     expect(machine.note_probe("up") == "ok", "probe recovers the miss count")
-    for _ in range(PROBE_HICCUP_LIMIT - 1):
-        expect(machine.note_probe("hiccup") == "hiccup", "soft misses stay connected")
-    expect(machine.note_probe("hiccup") == "error", "repeated probe misses drop")
+    streak = 1000.0
+    for step in range(PROBE_HICCUP_LIMIT - 1):
+        expect(
+            machine.note_probe("hiccup", streak + step * STATUS_INTERVAL_SEC) == "hiccup",
+            "soft misses stay connected",
+        )
+    third = streak + (PROBE_HICCUP_LIMIT - 1) * STATUS_INTERVAL_SEC
+    expect(machine.note_probe("hiccup", third) == "hiccup", "three misses stay connected")
+    expect(machine.phase is Phase.CONNECTED, "three misses do not drop")
+    expect(machine.note_probe("hiccup", streak + PATH_DOWN_STREAK_SEC) == "error", "a 30s miss streak drops")
     expect(machine.phase is Phase.ERROR, "drop is an error")
     expect(machine.detail_key == "path_down", "repeated misses look like no network")
     expect(machine.button_state() == "off", "error uses the off button")
 
     machine = _connected()
-    expect(machine.note_probe("unreachable") == "hiccup", "one wifi loss is a hiccup")
+    wifi = 2000.0
+    expect(machine.note_probe("unreachable", wifi) == "hiccup", "one wifi loss is a hiccup")
     expect(machine.phase is Phase.CONNECTED, "one wifi loss stays connected")
-    expect(machine.note_probe("unreachable") == "hiccup", "second wifi loss still waits")
-    expect(machine.note_probe("unreachable") == "error", "third wifi loss is the error")
+    expect(machine.note_probe("unreachable", wifi + STATUS_INTERVAL_SEC) == "hiccup", "second wifi loss still waits")
+    expect(
+        machine.note_probe("unreachable", wifi + 2 * STATUS_INTERVAL_SEC) == "hiccup",
+        "third wifi loss stays connected",
+    )
+    expect(machine.phase is Phase.CONNECTED, "three wifi misses stay connected")
+    expect(
+        machine.note_probe("unreachable", wifi + PATH_DOWN_STREAK_SEC) == "error",
+        "a 30s wifi miss streak drops",
+    )
     expect(machine.detail_key == "path_down", "wifi text key")
     expect(machine.note_probe("up") == "recovered", "path back")
     expect(machine.phase is Phase.DISCONNECTED, "recovery allows connect")
@@ -380,9 +399,17 @@ def _assert_helper_stats_shape() -> None:
 
 
 def _drop_path(machine: ConnectionMachine, now: float) -> None:
-    for _ in range(PROBE_HICCUP_LIMIT - 1):
-        expect(machine.note_probe("unreachable", now) == "hiccup", "probe miss stays connected")
-    expect(machine.note_probe("unreachable", now) == "error", "probe limit drops")
+    start = float(now)
+    for step in range(PROBE_HICCUP_LIMIT):
+        expect(
+            machine.note_probe("unreachable", start + step * STATUS_INTERVAL_SEC) == "hiccup",
+            "probe miss stays connected",
+        )
+    expect(machine.phase is Phase.CONNECTED, "three misses stay connected")
+    expect(
+        machine.note_probe("unreachable", start + PATH_DOWN_STREAK_SEC) == "error",
+        "a 30s miss streak drops",
+    )
     expect(machine.detail_key == "path_down", "drop is path_down")
 
 

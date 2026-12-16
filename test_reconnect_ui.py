@@ -230,6 +230,59 @@ def _assert_power_flag() -> None:
         _close(root)
 
 
+def _prime_tunnel(application: Controller) -> None:
+    application._quitting = False
+    application._stopping = False
+    application.process = True
+    application._api_lost_streak = 0
+    application.link.phase = Phase.DISCONNECTED
+    application.link.detail_key = ""
+    expect(application.link.request_connect() == "start", "health fixture connects")
+    application.link.connect_succeeded(1.0)
+    expect(application.link.phase is Phase.CONNECTED, "health fixture is connected")
+
+
+def _assert_api_lost_needs_two() -> None:
+    root, application = _controller()
+    stops: list[str] = []
+    application._stop_after_loss = lambda key: stops.append(key)  # type: ignore[method-assign]
+    lost = {"ok": True, "healthy": False, "reason": "health_api_lost"}
+    try:
+        _prime_tunnel(application)
+        application._apply_health(application._run_id, lost)
+        expect(stops == [], "one health_api_lost does not stop")
+        expect(application.link.phase is Phase.CONNECTED, "one health_api_lost leaves the tunnel up")
+        expect(application.process is True, "one health_api_lost keeps the process")
+        application._apply_health(application._run_id, lost)
+        expect(stops == ["health_api_lost"], "two health_api_lost results stop")
+
+        _prime_tunnel(application)
+        stops.clear()
+        application._apply_health(application._run_id, lost)
+        application._apply_health(application._run_id, {"ok": True, "healthy": True})
+        application._apply_health(application._run_id, lost)
+        expect(stops == [], "a healthy result breaks the api-lost streak")
+        expect(application.link.phase is Phase.CONNECTED, "one loss after recovery stays up")
+
+        _prime_tunnel(application)
+        stops.clear()
+        application._apply_health(
+            application._run_id,
+            {"ok": True, "healthy": False, "reason": "health_engine_dead"},
+        )
+        expect(stops == ["health_engine_dead"], "a dead engine stops at once")
+
+        _prime_tunnel(application)
+        stops.clear()
+        application._apply_health(
+            application._run_id,
+            {"ok": True, "healthy": False, "reason": "health_adapter_gone"},
+        )
+        expect(stops == ["health_adapter_gone"], "a missing adapter stops at once")
+    finally:
+        _close(root)
+
+
 def main() -> int:
     _assert_strings()
     _assert_autoconnect_and_connect()
@@ -238,6 +291,7 @@ def main() -> int:
     _assert_wait_is_detail()
     _assert_hidden_probe_gate()
     _assert_power_flag()
+    _assert_api_lost_needs_two()
     print("reconnect ui tests ok")
     return 0
 

@@ -18,6 +18,7 @@ import store
 import version
 from client_log import gui_logger
 from connection import (
+    HEALTH_API_LOST_LIMIT,
     HEALTH_INTERVAL_SEC,
     PROBE_INTERVAL_SEC,
     STATS_INTERVAL_SEC,
@@ -297,6 +298,7 @@ class Controller:
         self._uplink_up = False
         self._uplink_sampled_at = 0.0
         self._probe_up = False
+        self._api_lost_streak = 0
         self._reconnect_delay_sec = None
         self._tray_tip_text = APP_NAME
         self._show_msg = 0
@@ -863,6 +865,7 @@ class Controller:
         self._connect_lock_until = 0.0
         self._watch_host = host
         self._watch_port = int(port)
+        self._api_lost_streak = 0
         self._drop_reason = ""
         self._show_detail("", "")
         self.ui.draw_connect("on")
@@ -1134,11 +1137,18 @@ class Controller:
         if not reply.get("ok"):
             return
         if reply.get("healthy"):
+            self._api_lost_streak = 0
             engine_alive, api_ok, adapter = True, True, True
         else:
             reason = str(reply.get("reason") or "")
             if reason not in {"health_engine_dead", "health_api_lost", "health_adapter_gone"}:
                 reason = "health_engine_dead"
+            if reason == "health_api_lost":
+                self._api_lost_streak += 1
+                if self._api_lost_streak < HEALTH_API_LOST_LIMIT:
+                    return
+            else:
+                self._api_lost_streak = 0
             engine_alive = reason != "health_engine_dead"
             api_ok = reason != "health_api_lost"
             adapter = reason != "health_adapter_gone"

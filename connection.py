@@ -13,6 +13,8 @@ HEALTH_INTERVAL_SEC = 60.0
 PROBE_INTERVAL_SEC = 45.0
 STATS_INTERVAL_SEC = 1.0
 PROBE_HICCUP_LIMIT = 3
+PATH_DOWN_STREAK_SEC = 30.0
+HEALTH_API_LOST_LIMIT = 2
 RETRY_BACKOFF_SEC = (2, 5, 10, 20, 30)
 RETRY_STEADY_SEC = 60
 RETRY_JITTER_SEC = 12.0
@@ -235,6 +237,7 @@ class ConnectionMachine:
         self.retry_delay_sec: float | None = None
         self.retry_due_at: float | None = None
         self._probe_misses = 0
+        self._probe_miss_since: float | None = None
         self._retry_index = 0
         self._retry_pending = False
         self._attempt_automatic = False
@@ -288,6 +291,7 @@ class ConnectionMachine:
         self.phase = Phase.CONNECTED
         self.connected_at = float(now)
         self._probe_misses = 0
+        self._probe_miss_since = None
         self.detail_key = ""
         self.recovery_key = ""
         self._attempt_automatic = False
@@ -376,17 +380,20 @@ class ConnectionMachine:
         return "hiccup"
 
     def note_probe(self, kind: str, now: float | None = None, *, jitter: float | None = None) -> str:
-        """`up`, `hiccup`, or `unreachable`. One miss stays connected; three drop."""
+        """`up`, `hiccup`, or `unreachable`. One miss stays connected. A 30s miss streak drops."""
         if kind not in {"up", "hiccup", "unreachable"}:
             kind = "hiccup"
         if self.phase is Phase.CONNECTED:
             if kind == "up":
                 self._probe_misses = 0
+                self._probe_miss_since = None
                 return "ok"
             if self._path_down_suppressed(now):
+                self._probe_misses = 0
+                self._probe_miss_since = None
                 return "grace"
             self._probe_misses += 1
-            if self._probe_misses >= PROBE_HICCUP_LIMIT:
+            if self._probe_streak_elapsed(now) >= PATH_DOWN_STREAK_SEC:
                 self._fail("path_down")
                 self._arm_loss(now, jitter=jitter)
                 return "error"
@@ -415,6 +422,8 @@ class ConnectionMachine:
     def note_resumed(self, now: float) -> str:
         """30s grace after resume. path_down is suppressed until `now` reaches the end. No thread."""
         self._resume_grace_until = float(now) + RESUME_GRACE_SEC
+        self._probe_misses = 0
+        self._probe_miss_since = None
         return "grace"
 
     def poll_retry(self, *, now: float, uplink: bool, probe_up: bool) -> RetryDecision:
@@ -481,6 +490,7 @@ class ConnectionMachine:
         self.session_up = 0
         self.connected_at = None
         self._probe_misses = 0
+        self._probe_miss_since = None
 
     def _enter_connecting(self, *, automatic: bool) -> None:
         self._attempt_automatic = automatic
@@ -514,6 +524,16 @@ class ConnectionMachine:
     def _arm_loss(self, now: float | None, *, jitter: float | None) -> None:
         if self.want_connected and not self._retry_pending:
             self._arm_retry(now, jitter=jitter)
+
+    def _probe_streak_elapsed(self, now: float | None) -> float:
+        """Seconds since the first miss of this streak. A sample with no clock does not advance it."""
+        if now is None:
+            return 0.0
+        stamp = float(now)
+        if self._probe_miss_since is None:
+            self._probe_miss_since = stamp
+            return 0.0
+        return stamp - self._probe_miss_since
 
     def _path_down_suppressed(self, now: float | None) -> bool:
         if self._resume_grace_until is None:
