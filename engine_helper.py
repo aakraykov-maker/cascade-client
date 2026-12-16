@@ -22,6 +22,7 @@ from bypass_rules import validate_cidr_list, validate_domain_list
 from client_log import helper_logger
 from connection import combine_rates, judge_health, rate_from_totals
 from engine import (
+    LEGACY_TUN_NAMES,
     READY_DEADLINE_SEC,
     TUN_INTERFACE_NAME,
     EngineSupervisor,
@@ -88,6 +89,26 @@ _HOST_RE = re.compile(
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
 )
 _helper_root_override: Path | None = None
+_OWN_TUN_ALIASES = frozenset(name.casefold() for name in (TUN_INTERFACE_NAME, *LEGACY_TUN_NAMES))
+_AF_INET = 2
+_GAA_SKIP_ANYCAST = 0x0002
+_GAA_SKIP_MULTICAST = 0x0004
+_GAA_SKIP_DNS = 0x0008
+_IF_OPER_UP = 1
+_ERROR_BUFFER_OVERFLOW = 111
+_iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+_iphlpapi.GetAdaptersAddresses.argtypes = [
+    wintypes.ULONG,
+    wintypes.ULONG,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.POINTER(wintypes.ULONG),
+]
+_iphlpapi.GetAdaptersAddresses.restype = wintypes.ULONG
+_iphlpapi.GetIpForwardTable2.argtypes = [wintypes.USHORT, ctypes.POINTER(ctypes.c_void_p)]
+_iphlpapi.GetIpForwardTable2.restype = wintypes.ULONG
+_iphlpapi.FreeMibTable.argtypes = [ctypes.c_void_p]
+_iphlpapi.FreeMibTable.restype = None
 
 
 def helper_command() -> list[str]:
@@ -842,13 +863,178 @@ def start_config_document(fields: StartFields) -> dict:
     )
 
 
+class _SockaddrInet(ctypes.Union):
+    _fields_ = [("raw", ctypes.c_byte * 28), ("align", wintypes.ULONG)]
+
+
+class _IpAddressPrefix(ctypes.Structure):
+    _fields_ = [("Prefix", _SockaddrInet), ("PrefixLength", ctypes.c_uint8)]
+
+
+class _MibIpForwardRow2(ctypes.Structure):
+    _fields_ = [
+        ("InterfaceLuid", ctypes.c_uint64),
+        ("InterfaceIndex", wintypes.ULONG),
+        ("DestinationPrefix", _IpAddressPrefix),
+        ("NextHop", _SockaddrInet),
+        ("SitePrefixLength", ctypes.c_uint8),
+        ("ValidLifetime", wintypes.ULONG),
+        ("PreferredLifetime", wintypes.ULONG),
+        ("Metric", wintypes.ULONG),
+        ("Protocol", wintypes.ULONG),
+        ("Loopback", wintypes.BOOLEAN),
+        ("AutoconfigureAddress", wintypes.BOOLEAN),
+        ("Publish", wintypes.BOOLEAN),
+        ("Immortal", wintypes.BOOLEAN),
+        ("Age", wintypes.ULONG),
+        ("Origin", wintypes.ULONG),
+    ]
+
+
+@dataclass(frozen=True)
+class UplinkRoute:
+    alias: str
+    route_metric: int
+    interface_metric: int
+    up: bool
+    has_ipv4: bool
+    if_type: int
+
+
+def winning_uplink_alias(rows: list[UplinkRoute]) -> str | None:
+    """Up IPv4 default route with the lowest route metric plus interface metric."""
+    best_alias: str | None = None
+    best_metric: int | None = None
+    for row in rows:
+        if not row.up or not row.has_ipv4 or not row.alias:
+            continue
+        if row.alias.casefold() in _OWN_TUN_ALIASES:
+            continue
+        metric = row.route_metric + row.interface_metric
+        if best_metric is None or metric < best_metric:
+            best_metric = metric
+            best_alias = row.alias
+    return best_alias
+
+
+def apply_uplink_bind(document: dict, alias: str | None) -> None:
+    if not alias:
+        return
+    for outbound in document["outbounds"]:
+        if outbound.get("tag") in {"proxy", "direct"}:
+            outbound["bind_interface"] = alias
+
+
+def _ipv4_present(unicast: int) -> bool:
+    seen = 0
+    while unicast and seen < 32:
+        seen += 1
+        nxt = int(ctypes.c_void_p.from_address(unicast + 8).value or 0)
+        sockaddr = int(ctypes.c_void_p.from_address(unicast + 16).value or 0)
+        if sockaddr and int(ctypes.c_ushort.from_address(sockaddr).value) == _AF_INET:
+            octets = ctypes.string_at(sockaddr + 4, 4)
+            if octets != b"\x00\x00\x00\x00" and octets[0] != 127:
+                return True
+        if not nxt or nxt == unicast:
+            break
+        unicast = nxt
+    return False
+
+
+def _adapters_by_index() -> dict[int, tuple[str, int, bool, bool, int]] | None:
+    if sys.platform != "win32":
+        return None
+    flags = _GAA_SKIP_ANYCAST | _GAA_SKIP_MULTICAST | _GAA_SKIP_DNS
+    size = wintypes.ULONG(16 * 1024)
+    for _ in range(3):
+        buf = ctypes.create_string_buffer(int(size.value))
+        ret = _iphlpapi.GetAdaptersAddresses(_AF_INET, flags, None, buf, ctypes.byref(size))
+        if ret == 0:
+            break
+        if ret != _ERROR_BUFFER_OVERFLOW:
+            return None
+    else:
+        return None
+    found: dict[int, tuple[str, int, bool, bool, int]] = {}
+    addr = ctypes.addressof(buf)
+    end = addr + len(buf)
+    while addr and addr < end:
+        length = int(ctypes.c_ulong.from_address(addr).value)
+        if length < 112:
+            break
+        next_ptr = int(ctypes.c_void_p.from_address(addr + 8).value or 0)
+        if length >= 220:
+            if_index = int(ctypes.c_ulong.from_address(addr + 4).value)
+            unicast = int(ctypes.c_void_p.from_address(addr + 24).value or 0)
+            name_ptr = int(ctypes.c_void_p.from_address(addr + 72).value or 0)
+            if_type = int(ctypes.c_ulong.from_address(addr + 100).value)
+            oper = int(ctypes.c_ulong.from_address(addr + 104).value)
+            interface_metric = int(ctypes.c_ulong.from_address(addr + 216).value)
+            alias = ctypes.wstring_at(name_ptr) if name_ptr else ""
+            found[if_index] = (alias, if_type, oper == _IF_OPER_UP, _ipv4_present(unicast), interface_metric)
+        if not next_ptr or next_ptr == addr:
+            break
+        addr = next_ptr
+    return found
+
+
+def _ipv4_default_route_metrics() -> list[tuple[int, int]] | None:
+    if sys.platform != "win32":
+        return None
+    table = ctypes.c_void_p()
+    status = _iphlpapi.GetIpForwardTable2(_AF_INET, ctypes.byref(table))
+    if status != 0 or not table.value:
+        return None
+    try:
+        raw = int(table.value)
+        count = int(ctypes.c_ulong.from_address(raw).value)
+        row_size = ctypes.sizeof(_MibIpForwardRow2)
+        routes: list[tuple[int, int]] = []
+        for index in range(count):
+            row = _MibIpForwardRow2.from_address(raw + 8 + index * row_size)
+            family = int(ctypes.c_ushort.from_address(ctypes.addressof(row.DestinationPrefix.Prefix)).value)
+            if family != _AF_INET or int(row.DestinationPrefix.PrefixLength) != 0:
+                continue
+            routes.append((int(row.InterfaceIndex), int(row.Metric)))
+        return routes
+    finally:
+        _iphlpapi.FreeMibTable(table)
+
+
+def enumerate_uplink_routes() -> list[UplinkRoute]:
+    """Read IPv4 default routes. Does not change adapters, routes, or metrics."""
+    adapters = _adapters_by_index()
+    routes = _ipv4_default_route_metrics()
+    if adapters is None or routes is None:
+        return []
+    rows: list[UplinkRoute] = []
+    for if_index, route_metric in routes:
+        found = adapters.get(if_index)
+        if found is None:
+            continue
+        alias, if_type, up, has_ipv4, interface_metric = found
+        rows.append(
+            UplinkRoute(
+                alias=alias,
+                route_metric=route_metric,
+                interface_metric=interface_metric,
+                up=up,
+                has_ipv4=has_ipv4,
+                if_type=if_type,
+            )
+        )
+    return rows
+
+
 def write_start_config(fields: StartFields) -> Path:
     run = helper_data_root() / "run"
     run.mkdir(parents=True, exist_ok=True)
     if not apply_acl(run_dir_acl_args(run)):
         raise OSError("run acl")
     dest = run_config_path()
-    dest.write_text(json.dumps(start_config_document(fields), indent=2), encoding="utf-8")
+    document = start_config_document(fields)
+    apply_uplink_bind(document, winning_uplink_alias(enumerate_uplink_routes()))
+    dest.write_text(json.dumps(document, indent=2), encoding="utf-8")
     if not apply_acl(run_dir_acl_args(dest)):
         try:
             dest.unlink()

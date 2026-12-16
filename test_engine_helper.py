@@ -9,12 +9,15 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from engine import VlessProfile, build_singbox_config
+from engine import LEGACY_TUN_NAMES, TUN_INTERFACE_NAME, VlessProfile, build_singbox_config
 from engine_helper import (
     AUTH_TOKEN,
     ERR_FIELDS,
     ERR_PATH,
     EngineSession,
+    UplinkRoute,
+    apply_uplink_bind,
+    winning_uplink_alias,
     current_user_sam,
     handle_message,
     consent_execute_mask,
@@ -72,7 +75,37 @@ def _good_start(secret: str, **extra: object) -> dict:
     return body
 
 
+def _check_uplink_bind() -> None:
+    expect(TUN_INTERFACE_NAME == "D.Mayar's NET", "tun alias spelling")
+    expect(ord(TUN_INTERFACE_NAME[TUN_INTERFACE_NAME.index("'")]) == 39, "ascii apostrophe")
+    expect("cascade" in LEGACY_TUN_NAMES, "legacy tun name is listed")
+    virtual = UplinkRoute("VirtualUplink", 0, 5, True, True, 53)
+    physical = UplinkRoute("Ethernet", 25, 25, True, True, 6)
+    own = UplinkRoute("D.Mayar's NET", 0, 1, True, True, 53)
+    legacy = UplinkRoute("cascade", 0, 1, True, True, 53)
+    expect(
+        winning_uplink_alias([physical, virtual, own]) == "VirtualUplink",
+        "virtual default route wins",
+    )
+    expect(winning_uplink_alias([own, physical]) == "Ethernet", "own tun is never chosen")
+    expect(winning_uplink_alias([legacy, physical]) == "Ethernet", "legacy tun is never chosen")
+    expect(winning_uplink_alias([own]) is None, "only own tun omits bind")
+    expect(winning_uplink_alias([own, legacy]) is None, "only tun aliases omit bind")
+    document = {
+        "outbounds": [
+            {"type": "vless", "tag": "proxy"},
+            {"type": "direct", "tag": "direct"},
+        ]
+    }
+    apply_uplink_bind(document, None)
+    expect(all("bind_interface" not in item for item in document["outbounds"]), "bind omitted")
+    apply_uplink_bind(document, winning_uplink_alias([physical, virtual, own]))
+    expect(document["outbounds"][0]["bind_interface"] == "VirtualUplink", "proxy bind")
+    expect(document["outbounds"][1]["bind_interface"] == "VirtualUplink", "direct bind")
+
+
 def main() -> int:
+    _check_uplink_bind()
     with TemporaryDirectory(prefix="cascade-helper-") as raw:
         root = Path(raw)
         set_helper_root(root)
