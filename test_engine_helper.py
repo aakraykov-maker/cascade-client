@@ -65,6 +65,8 @@ def _good_start(secret: str, **extra: object) -> dict:
         "uuid": "00000000-0000-0000-0000-000000000000",
         "bypass": ["game.exe"],
         "lan_direct": False,
+        "bypass_domains": [],
+        "bypass_cidrs": [],
     }
     body.update(extra)
     return body
@@ -79,7 +81,7 @@ def main() -> int:
             session = EngineSession()
             ping = handle_message(session, {"op": "ping", "auth": secret})
             expect(ping.get("ok") is True, "ping ok")
-            expect(ping.get("proto") == 2, "ping proto")
+            expect(ping.get("proto") == 3, "ping proto")
             expect(ping.get("version") == APP_VERSION, "ping version")
             expect(set(ping) == {"ok", "proto", "version"}, "ping shape")
             denied = handle_message(session, {"op": "ping"})
@@ -136,6 +138,14 @@ def main() -> int:
                 {"type": "ws"},
                 {"sni": "example.invalid"},
                 {"extra": 1},
+                {"bypass_domains": "example.ru"},
+                {"bypass_cidrs": "203.0.113.0/24"},
+                {"bypass_domains": ["example.ru", 1]},
+                {"bypass_cidrs": [1]},
+                {"bypass_domains": ["not a domain"]},
+                {"bypass_cidrs": ["127.0.0.0/8"]},
+                {"bypass_domains": ["example.ru", "not a domain"]},
+                {"bypass_cidrs": ["203.0.113.0/24", "127.0.0.1/32"]},
             ]
             for override in cases:
                 body = _good_start(secret)
@@ -144,6 +154,56 @@ def main() -> int:
                 expect(reply.get("reason") == "bad_fields", f"rejected {sorted(override)}")
                 expect(reply.get("error") == ERR_FIELDS, "russian field error")
             expect(not (root / "run" / "config.json").exists(), "bad fields wrote no config")
+            missing_domains = _good_start(secret)
+            missing_domains.pop("bypass_domains")
+            missing_domains_reply = handle_message(session, missing_domains)
+            expect(missing_domains_reply.get("reason") == "bad_fields", "missing domains rejected")
+            missing_cidrs = _good_start(secret)
+            missing_cidrs.pop("bypass_cidrs")
+            missing_cidrs_reply = handle_message(session, missing_cidrs)
+            expect(missing_cidrs_reply.get("reason") == "bad_fields", "missing cidrs rejected")
+            expect(not (root / "run" / "config.json").exists(), "missing lists wrote no config")
+            empty_fields = parse_start_message(_good_start(secret))
+            expect(not isinstance(empty_fields, str), "empty bypass lists pass")
+            expect(
+                empty_fields.bypass_domains == [] and empty_fields.bypass_cidrs == [],
+                "empty lists stay empty",
+            )
+            empty_doc = start_config_document(empty_fields)
+            expect(
+                not any(
+                    rule.get("domain_suffix") == ["example.ru"]
+                    or rule.get("ip_cidr") == ["203.0.113.0/24"]
+                    for rule in empty_doc["route"]["rules"]
+                ),
+                "empty lists add no user bypass rules",
+            )
+            listed = parse_start_message(
+                _good_start(
+                    secret,
+                    bypass_domains=["example.ru"],
+                    bypass_cidrs=["203.0.113.0/24"],
+                )
+            )
+            expect(not isinstance(listed, str), "valid bypass lists pass")
+            expect(listed.bypass_domains == ["example.ru"], "normalized domain kept")
+            expect(listed.bypass_cidrs == ["203.0.113.0/24"], "normalized cidr kept")
+            listed_doc = start_config_document(listed)
+            listed_rules = listed_doc["route"]["rules"]
+            expect(
+                any(
+                    rule.get("domain_suffix") == ["example.ru"] and rule.get("outbound") == "direct"
+                    for rule in listed_rules
+                ),
+                "example.ru is a direct suffix rule",
+            )
+            expect(
+                any(
+                    rule.get("ip_cidr") == ["203.0.113.0/24"] and rule.get("outbound") == "direct"
+                    for rule in listed_rules
+                ),
+                "203.0.113.0/24 is a direct cidr rule",
+            )
             plain = parse_start_message(_good_start(secret, security="none", type="tcp", sni=""))
             expect(not isinstance(plain, str), "plain optional fields pass")
             profile = VlessProfile(

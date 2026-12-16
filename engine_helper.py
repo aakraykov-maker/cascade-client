@@ -18,6 +18,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
+from bypass_rules import validate_cidr_list, validate_domain_list
 from client_log import helper_logger
 from connection import combine_rates, judge_health, rate_from_totals
 from engine import (
@@ -44,7 +45,7 @@ from version import APP_VERSION
 
 HELPER_HOST = "127.0.0.1"
 HELPER_PORT = 41791
-HELPER_PROTO = 2
+HELPER_PROTO = 3
 AUTH_TOKEN = "DarkMCascadeEngine"
 TASK_NAME = "DarkMCascadeEngine"
 READY_WAIT_SEC = 25.0
@@ -77,6 +78,8 @@ _START_KEYS = {
     "sid",
     "flow",
     "type",
+    "bypass_domains",
+    "bypass_cidrs",
 }
 _PLAIN_SECURITY = {"", "none", "0"}
 _OPTIONAL_LIMITS = {"security": 32, "type": 32, "sni": 253, "fp": 64, "pbk": 128, "sid": 128, "flow": 64}
@@ -757,6 +760,12 @@ def _valid_bypass_name(value: object) -> bool:
     return folded.endswith(".exe") and folded != ".exe"
 
 
+def _required_string_list(value: object) -> list[str] | None:
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        return None
+    return value
+
+
 @dataclass(frozen=True)
 class StartFields:
     host: str
@@ -764,6 +773,8 @@ class StartFields:
     uuid: str
     bypass: list[str]
     lan_direct: bool
+    bypass_domains: list[str]
+    bypass_cidrs: list[str]
 
 
 def parse_start_message(message: dict) -> StartFields | str:
@@ -777,6 +788,8 @@ def parse_start_message(message: dict) -> StartFields | str:
     uid = message.get("uuid")
     bypass = message.get("bypass")
     lan_direct = message.get("lan_direct")
+    domains_raw = _required_string_list(message.get("bypass_domains"))
+    cidrs_raw = _required_string_list(message.get("bypass_cidrs"))
     if host is None:
         return ERR_FIELDS
     if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
@@ -786,6 +799,12 @@ def parse_start_message(message: dict) -> StartFields | str:
     if not isinstance(bypass, list) or any(not _valid_bypass_name(item) for item in bypass):
         return ERR_FIELDS
     if not isinstance(lan_direct, bool):
+        return ERR_FIELDS
+    if domains_raw is None or cidrs_raw is None:
+        return ERR_FIELDS
+    domains, domain_rejects = validate_domain_list(domains_raw)
+    cidrs, cidr_rejects = validate_cidr_list(cidrs_raw)
+    if domain_rejects or cidr_rejects:
         return ERR_FIELDS
     for name, limit in _OPTIONAL_LIMITS.items():
         if not _plain_optional(message.get(name), limit):
@@ -806,6 +825,8 @@ def parse_start_message(message: dict) -> StartFields | str:
         uuid=uid,
         bypass=[str(item) for item in bypass],
         lan_direct=lan_direct,
+        bypass_domains=domains,
+        bypass_cidrs=cidrs,
     )
 
 
@@ -816,6 +837,8 @@ def start_config_document(fields: StartFields) -> dict:
         fields.bypass,
         steal_default=False,
         lan_direct=fields.lan_direct,
+        bypass_domains=fields.bypass_domains,
+        bypass_cidrs=fields.bypass_cidrs,
     )
 
 

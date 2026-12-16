@@ -62,6 +62,7 @@ def _assert_shared(conf: dict) -> None:
     local = _tagged(conf, "local")
     expect(local.get("type") == "local" and local.get("detour") == "direct", "local stays direct")
     expect(conf["dns"].get("final") == "house", "default dns is the house resolver")
+    expect(conf["dns"].get("reverse_mapping") is True, "dns reverse_mapping")
     expect(conf["route"].get("default_domain_resolver") == "house", "route resolver is house")
     tun = conf["inbounds"][0]
     expect(tun.get("dns_mode") == "hijack", "windows tun dns mode is hijack")
@@ -77,11 +78,70 @@ def main() -> int:
     ip_conf = build_singbox_config(_profile(DOC_V4), [], lan_direct=True)
     _assert_shared(ip_conf)
     expect(not ip_conf["dns"].get("rules"), "ip profile has no local dns rule")
+    bypassed = build_singbox_config(
+        _profile(DOC_V4),
+        [],
+        lan_direct=True,
+        bypass_domains=["example.ru", "localhost", ""],
+        bypass_cidrs=["203.0.113.0/24", "0.0.0.0/0", "nope"],
+    )
+    _assert_shared(bypassed)
+    route = bypassed["route"]["rules"]
+    lan_at = next(i for i, rule in enumerate(route) if "10.0.0.0/8" in (rule.get("ip_cidr") or []))
+    cidr_at = next(
+        i
+        for i, rule in enumerate(route)
+        if rule.get("ip_cidr") == ["203.0.113.0/24"] and rule.get("outbound") == "direct"
+    )
+    suffix_at = next(
+        i
+        for i, rule in enumerate(route)
+        if rule.get("domain_suffix") == ["example.ru"] and rule.get("outbound") == "direct"
+    )
+    reject_at = next(i for i, rule in enumerate(route) if rule.get("ip_version") == 6)
+    expect(lan_at < cidr_at < suffix_at < reject_at, "user direct rules sit after lan and before ipv6 reject")
+    expect(
+        bypassed["dns"].get("rules")
+        == [{"domain_suffix": ["example.ru"], "action": "route", "server": "local"}],
+        "user suffix uses local dns",
+    )
+    dumped = json.dumps(bypassed)
+    expect("localhost" not in dumped, "rejected domain stays out")
+    expect("0.0.0.0/0" not in dumped, "rejected cidr stays out")
+    empty = build_singbox_config(
+        _profile(DOC_HOST),
+        [],
+        lan_direct=False,
+        bypass_domains=[],
+        bypass_cidrs=[],
+    )
+    expect(empty["dns"].get("reverse_mapping") is True, "empty lists still set reverse_mapping")
+    expect(
+        empty["dns"].get("rules") == [{"domain": [DOC_HOST], "action": "route", "server": "local"}],
+        "empty suffix list keeps the exact hostname rule",
+    )
+    expect(
+        not any(
+            rule.get("outbound") == "direct" and "domain_suffix" in rule
+            for rule in empty["route"]["rules"]
+        ),
+        "empty domain list adds no direct suffix rule",
+    )
+    expect(
+        not any(
+            rule.get("outbound") == "direct" and "ip_cidr" in rule
+            for rule in empty["route"]["rules"]
+        ),
+        "empty cidr list adds no direct cidr rule",
+    )
     with TemporaryDirectory(prefix="cascade-s8-") as raw:
         dest = Path(raw) / "run.json"
         write_runtime_config(_profile(DOC_HOST), dest, lan_direct=False, steal_default=True)
+        user_dest = Path(raw) / "bypass.json"
+        user_dest.write_text(json.dumps(bypassed, indent=2), encoding="utf-8")
         try:
             check_config(dest)
+            check_config(user_dest)
         except RuntimeError as exc:
             raise SystemExit(f"fail: sing-box check: {exc}") from exc
         loaded = json.loads(dest.read_text(encoding="utf-8"))

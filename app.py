@@ -742,9 +742,13 @@ class Controller:
         self._lamp_busy()
         bypass = list(self.settings.get("bypass_exes") or [])
         lan_direct = bool(self.settings.get("lan_direct", False))
+        raw_domains = self.settings.get("bypass_domains", [])
+        raw_cidrs = self.settings.get("bypass_cidrs", [])
+        bypass_domains = list(raw_domains) if isinstance(raw_domains, list) else raw_domains
+        bypass_cidrs = list(raw_cidrs) if isinstance(raw_cidrs, list) else raw_cidrs
         threading.Thread(
             target=self._connect_worker,
-            args=(item, bypass, lan_direct, run_id),
+            args=(item, bypass, lan_direct, bypass_domains, bypass_cidrs, run_id),
             daemon=True,
         ).start()
 
@@ -756,7 +760,14 @@ class Controller:
             return state
         return "dead"
 
-    def _start_engine(self, profile: VlessProfile, bypass_names: list[str], lan_direct: bool) -> dict:
+    def _start_engine(
+        self,
+        profile: VlessProfile,
+        bypass_names: list[str],
+        lan_direct: bool,
+        bypass_domains: object,
+        bypass_cidrs: object,
+    ) -> dict:
         return helper_call(
             {
                 "op": "start",
@@ -765,6 +776,8 @@ class Controller:
                 "uuid": profile.uuid,
                 "bypass": list(bypass_names),
                 "lan_direct": bool(lan_direct),
+                "bypass_domains": bypass_domains,
+                "bypass_cidrs": bypass_cidrs,
             },
             timeout=40.0,
         )
@@ -799,9 +812,13 @@ class Controller:
         profile: VlessProfile,
         bypass_names: list[str],
         lan_direct: bool,
+        bypass_domains: object,
+        bypass_cidrs: object,
         run_id: int,
     ) -> dict:
-        reply = self._start_engine(profile, bypass_names, lan_direct)
+        reply = self._start_engine(
+            profile, bypass_names, lan_direct, bypass_domains, bypass_cidrs
+        )
         if run_id != self._run_id:
             return {"ok": False, "error": "cancelled"}
         if self._reply_state(reply) == "ready":
@@ -811,7 +828,13 @@ class Controller:
         return reply
 
     def _connect_worker(
-        self, item: dict, bypass: list[str], lan_direct: bool, run_id: int
+        self,
+        item: dict,
+        bypass: list[str],
+        lan_direct: bool,
+        bypass_domains: object,
+        bypass_cidrs: object,
+        run_id: int,
     ) -> None:
         engine_err: list[BaseException] = []
 
@@ -833,7 +856,9 @@ class Controller:
                 return
             profile = parse_profile_text(str(item.get("body") or ""))
             names = process_names(bypass)
-            reply = self._connect_start(profile, names, lan_direct, run_id)
+            reply = self._connect_start(
+                profile, names, lan_direct, bypass_domains, bypass_cidrs, run_id
+            )
             if run_id != self._run_id:
                 self._stop_engine()
                 return

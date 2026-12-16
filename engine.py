@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
+from bypass_rules import validate_cidr_list, validate_domain_list
 from client_log import helper_logger
 from connection import parse_clash_connections, parse_clash_traffic
 from i18n import t
@@ -247,8 +248,8 @@ DOH_DOMAIN_SUFFIXES = (
 )
 
 
-def _dns_document(profile: VlessProfile) -> dict:
-    """House resolver via the tunnel. Local DNS is only the outbound hostname."""
+def _dns_document(profile: VlessProfile, bypass_suffixes: list[str] | None = None) -> dict:
+    """House resolver via the tunnel. Local DNS is the outbound hostname and user suffixes."""
     document: dict = {
         "servers": [
             {
@@ -262,12 +263,17 @@ def _dns_document(profile: VlessProfile) -> dict:
         ],
         "final": "house",
         "strategy": "ipv4_only",
+        "reverse_mapping": True,
     }
+    rules: list[dict] = []
     if server_direct_cidr(profile.host) is None:
         host = (profile.host or "").strip().rstrip(".")
-        document["rules"] = [
-            {"domain": [host], "action": "route", "server": "local"},
-        ]
+        rules.append({"domain": [host], "action": "route", "server": "local"})
+    suffixes = list(bypass_suffixes or [])
+    if suffixes:
+        rules.append({"domain_suffix": suffixes, "action": "route", "server": "local"})
+    if rules:
+        document["rules"] = rules
     return document
 
 
@@ -1651,7 +1657,13 @@ def build_singbox_config(
     *,
     steal_default: bool = False,
     lan_direct: bool = False,
+    bypass_domains: list[str] | None = None,
+    bypass_cidrs: list[str] | None = None,
 ) -> dict:
+    domains, _dropped_domains = validate_domain_list(
+        [] if bypass_domains is None else bypass_domains
+    )
+    cidrs, _dropped_cidrs = validate_cidr_list([] if bypass_cidrs is None else bypass_cidrs)
     server_cidr = server_direct_cidr(profile.host)
     # sniff is non-final so later rules still run. hijack-dns reads DNS wire format.
     # DoH names are handed to that same action; HTTP DoH is not decoded, so those
@@ -1668,6 +1680,10 @@ def build_singbox_config(
         lan_cidrs = lan_direct_cidrs(profile.host)
         if lan_cidrs:
             rules.append({"ip_cidr": lan_cidrs, "outbound": "direct"})
+    if cidrs:
+        rules.append({"ip_cidr": cidrs, "outbound": "direct"})
+    if domains:
+        rules.append({"domain_suffix": domains, "outbound": "direct"})
     rules.append(
         {
             "ip_version": 6,
@@ -1692,7 +1708,7 @@ def build_singbox_config(
         proxy["domain_resolver"] = "local"
     return {
         "log": {"level": "warn", "timestamp": True},
-        "dns": _dns_document(profile),
+        "dns": _dns_document(profile, domains),
         "inbounds": [
             {
                 "type": "tun",

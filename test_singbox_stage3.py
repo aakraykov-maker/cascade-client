@@ -150,6 +150,49 @@ def main() -> int:
     )
     expect(_reject_index(lan_off["route"]["rules"]) > 0, "reject still present when lan off")
 
+    bypassed = build_singbox_config(
+        _profile(DOC_V4),
+        [],
+        lan_direct=True,
+        bypass_domains=["example.ru"],
+        bypass_cidrs=["203.0.113.0/24"],
+    )
+    _assert_common(bypassed)
+    rules_user = bypassed["route"]["rules"]
+    lan_at_user = next(
+        i for i, rule in enumerate(rules_user) if "10.0.0.0/8" in (rule.get("ip_cidr") or [])
+    )
+    cidr_at = next(
+        i
+        for i, rule in enumerate(rules_user)
+        if rule.get("ip_cidr") == ["203.0.113.0/24"] and rule.get("outbound") == "direct"
+    )
+    suffix_at = next(
+        i
+        for i, rule in enumerate(rules_user)
+        if rule.get("domain_suffix") == ["example.ru"] and rule.get("outbound") == "direct"
+    )
+    expect(
+        lan_at_user < cidr_at < suffix_at < _reject_index(rules_user),
+        "user cidr and suffix sit after lan-direct and before ipv6 reject",
+    )
+    expect(bypassed["dns"].get("reverse_mapping") is True, "dns reverse_mapping")
+    empty = build_singbox_config(
+        _profile(DOC_V4),
+        [],
+        lan_direct=False,
+        bypass_domains=[],
+        bypass_cidrs=[],
+    )
+    expect(
+        not any(rule.get("domain_suffix") == ["example.ru"] for rule in empty["route"]["rules"]),
+        "empty domain list adds no suffix rule",
+    )
+    expect(
+        not any(rule.get("ip_cidr") == ["203.0.113.0/24"] for rule in empty["route"]["rules"]),
+        "empty cidr list adds no cidr rule",
+    )
+
     _check(_profile(DOC_V4), lan_direct=False, label="ipv4")
     _check(_profile(DOC_V6), lan_direct=False, label="ipv6")
     _check(_profile(DOC_HOST), lan_direct=False, label="hostname")

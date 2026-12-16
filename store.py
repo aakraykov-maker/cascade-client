@@ -12,6 +12,7 @@ import winreg
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from bypass_rules import normalize_cidr, normalize_domain, validate_cidr_list, validate_domain_list
 from client_log import gui_logger
 from i18n import t
 
@@ -46,6 +47,8 @@ def default_settings() -> dict:
         "active_id": "",
         "profiles": [],
         "bypass_exes": [],
+        "bypass_domains": [],
+        "bypass_cidrs": [],
         "language": "ru",
         "lan_direct": False,
     }
@@ -100,6 +103,8 @@ def _settings_from_loaded(loaded: dict) -> dict:
     if isinstance(profiles, list):
         data["profiles"] = [p for p in profiles if isinstance(p, dict) and p.get("id") and p.get("body")]
     data["bypass_exes"] = _clean_bypass(loaded.get("bypass_exes"))
+    data["bypass_domains"] = _clean_domain_list(loaded.get("bypass_domains"))
+    data["bypass_cidrs"] = _clean_cidr_list(loaded.get("bypass_cidrs"))
     data["language"] = _parse_language(loaded.get("language"))
     data["lan_direct"] = bool(loaded.get("lan_direct", False))
     for key, value in loaded.items():
@@ -169,6 +174,22 @@ def _clean_bypass(raw: object) -> list[dict]:
     return cleaned
 
 
+def _string_list(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, str)]
+
+
+def _clean_domain_list(raw: object) -> list[str]:
+    accepted, _rejected = validate_domain_list(_string_list(raw))
+    return accepted
+
+
+def _clean_cidr_list(raw: object) -> list[str]:
+    accepted, _rejected = validate_cidr_list(_string_list(raw))
+    return accepted
+
+
 def save_settings(data: dict) -> None:
     global _language_cache
     path = settings_path()
@@ -185,6 +206,10 @@ def save_settings(data: dict) -> None:
     merged.pop("minimize_on_close", None)
     if "bypass_exes" in merged:
         merged["bypass_exes"] = _clean_bypass(merged.get("bypass_exes"))
+    if "bypass_domains" in merged:
+        merged["bypass_domains"] = _clean_domain_list(merged.get("bypass_domains"))
+    if "bypass_cidrs" in merged:
+        merged["bypass_cidrs"] = _clean_cidr_list(merged.get("bypass_cidrs"))
     text = json.dumps(merged, ensure_ascii=False, indent=2)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
@@ -321,6 +346,54 @@ def remove_bypass_exe(data: dict, path: str) -> None:
         if Path(item["path"]).name.lower() != name
     ]
     save_settings(data)
+
+
+def add_bypass_domain(settings: dict, raw: str) -> str | None:
+    items = _clean_domain_list(settings.get("bypass_domains"))
+    value, reason = normalize_domain(raw)
+    if value is None:
+        return reason if reason is not None else "bad_label"
+    if value in items:
+        return None
+    accepted, rejected = validate_domain_list(items + [value])
+    if rejected:
+        return rejected[0][1]
+    settings["bypass_domains"] = accepted
+    save_settings(settings)
+    return None
+
+
+def remove_bypass_domain(settings: dict, raw: str) -> None:
+    items = _clean_domain_list(settings.get("bypass_domains"))
+    value, _reason = normalize_domain(raw)
+    if value is not None:
+        items = [item for item in items if item != value]
+    settings["bypass_domains"] = items
+    save_settings(settings)
+
+
+def add_bypass_cidr(settings: dict, raw: str) -> str | None:
+    items = _clean_cidr_list(settings.get("bypass_cidrs"))
+    value, reason = normalize_cidr(raw)
+    if value is None:
+        return reason if reason is not None else "bad_cidr"
+    if value in items:
+        return None
+    accepted, rejected = validate_cidr_list(items + [value])
+    if rejected:
+        return rejected[0][1]
+    settings["bypass_cidrs"] = accepted
+    save_settings(settings)
+    return None
+
+
+def remove_bypass_cidr(settings: dict, raw: str) -> None:
+    items = _clean_cidr_list(settings.get("bypass_cidrs"))
+    value, _reason = normalize_cidr(raw)
+    if value is not None:
+        items = [item for item in items if item != value]
+    settings["bypass_cidrs"] = items
+    save_settings(settings)
 
 
 def active_profile(data: dict) -> dict | None:
