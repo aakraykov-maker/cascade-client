@@ -68,11 +68,14 @@ def test_check_avoids_connect_path() -> None:
         expect(marker not in update_src, f"update.py has {marker}")
     expect("api.github.com" in update_src or "list_releases" in update_src, "check talks to GitHub")
     expect("allow_test" in update_src, "test versions are gated")
-    expect("allows_test_update" in ROOT.joinpath("ui.py").read_text(encoding="utf-8"), "ui uses test-update allow list")
+    flow_src = ROOT.joinpath("update_flow.py").read_text(encoding="utf-8")
+    expect("allows_test_update" in flow_src, "update flow uses test-update allow list")
     expect("def check_for_update_status" in update_src, "status helper")
-    expect("check_for_update_status" in ROOT.joinpath("ui.py").read_text(encoding="utf-8"), "ui uses status")
+    expect("check_for_update_status" in flow_src, "update flow uses status")
+    expect("def begin_update_check" in flow_src, "begin_update_check")
+    expect("def begin_update_apply" in flow_src, "begin_update_apply")
+    expect("import tkinter" not in flow_src, "update flow does not import tkinter")
     expect("def check_for_update_status" in update_src, "exported")
-    # callable exists
     expect(callable(check_for_update_status), "status callable")
     expect(callable(check_for_update), "check callable")
 

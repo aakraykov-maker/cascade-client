@@ -13,10 +13,12 @@ from pathlib import Path
 os.environ["CASCADE_SKIP_TUN"] = "1"
 
 import tkinter as tk
-import updater
 
 import app as appmod
 import gui_instance
+import gui_main
+import helper_main
+import updater_main
 
 ROOT = Path(__file__).resolve().parent
 _ERROR_CLASS_ALREADY_EXISTS = 1410
@@ -170,24 +172,31 @@ def test_names_and_untouched_modules() -> None:
     expect(gui_instance.SHOW_MESSAGE == "DarkM.CascadeClient.Show", "show message")
     expect(gui_instance.TRAY_CLASS == "CascadeClientTrayWnd", "tray class")
     expect(gui_instance.AFTER_UPDATE_WAIT_SEC == 10.0, "after-update wait")
+    gui_src = ROOT.joinpath("gui_main.py").read_text(encoding="utf-8")
+    expect(gui_src.count("claim_gui_mutex") == 2, "mutex only on the gui entry")
     app_src = ROOT.joinpath("app.py").read_text(encoding="utf-8")
-    expect(app_src.count("claim_gui_mutex") == 2, "mutex only on the gui entry")
+    expect("claim_gui_mutex" not in app_src, "app does not claim the mutex")
+    expect("def main(" not in app_src, "gui main left app.py")
     for name in ("engine.py", "engine_helper.py", "connection.py", "version.py"):
         text = ROOT.joinpath(name).read_text(encoding="utf-8")
         expect("claim_gui_mutex" not in text, name)
         expect("DarkM.CascadeClient.GUI" not in text, name)
+    for name in ("helper_main.py", "updater_main.py", "cascade_entry.py"):
+        text = ROOT.joinpath(name).read_text(encoding="utf-8")
+        expect("claim_gui_mutex" not in text, name)
+        expect("import tkinter" not in text, name)
 
 
 def test_entries_skip_mutex() -> None:
     saved_argv = sys.argv[:]
-    saved_claim = appmod.claim_gui_mutex
-    saved_tk = appmod.tk.Tk
-    saved_serve = appmod.serve_engine_helper
-    saved_install = appmod.install_helper_elevated
-    saved_teardown = appmod.teardown_vpn_session
-    saved_stop = appmod.stop_helper_process
-    saved_selftest = appmod.run_selftest
-    saved_apply = updater.main
+    saved_claim = gui_main.claim_gui_mutex
+    saved_tk = gui_main.tk.Tk
+    saved_serve = helper_main.serve
+    saved_install = helper_main.install_helper_elevated
+    saved_teardown = helper_main.teardown_vpn_session
+    saved_stop = helper_main.stop_helper_process
+    saved_selftest = gui_main.run_selftest
+    saved_apply = updater_main.apply_main
     hits: list[tuple[str, float]] = []
 
     def claim_bomb(*, after_update: bool) -> int:
@@ -197,46 +206,46 @@ def test_entries_skip_mutex() -> None:
         raise AssertionError("Tk started")
 
     try:
-        appmod.claim_gui_mutex = claim_bomb
-        appmod.tk.Tk = tk_bomb
-        appmod.serve_engine_helper = lambda: 31
-        appmod.install_helper_elevated = lambda: 32
-        appmod.run_selftest = lambda: 33
-        appmod.teardown_vpn_session = lambda timeout=20.0: hits.append(("teardown", timeout))
-        appmod.stop_helper_process = lambda timeout=12.0: hits.append(("stop", timeout))
-        updater.main = lambda argv=None: 34
+        gui_main.claim_gui_mutex = claim_bomb
+        gui_main.tk.Tk = tk_bomb
+        helper_main.serve = lambda: 31
+        helper_main.install_helper_elevated = lambda: 32
+        gui_main.run_selftest = lambda: 33
+        helper_main.teardown_vpn_session = lambda timeout=20.0: hits.append(("teardown", timeout))
+        helper_main.stop_helper_process = lambda timeout=12.0: hits.append(("stop", timeout))
+        updater_main.apply_main = lambda argv=None: 34
 
         sys.argv = ["Cascade.exe", "--engine-helper"]
-        expect(appmod.main() == 31, "engine-helper")
+        expect(helper_main.main() == 31, "engine-helper")
         sys.argv = ["Cascade.exe", "--install-helper"]
-        expect(appmod.main() == 32, "install-helper")
+        expect(helper_main.main() == 32, "install-helper")
         sys.argv = ["Cascade.exe", "--selftest"]
-        expect(appmod.main() == 33, "selftest")
+        expect(gui_main.main() == 33, "selftest")
         sys.argv = ["Cascade.exe", "--stop-helper"]
-        expect(appmod.main() == 0, "stop-helper")
+        expect(helper_main.main() == 0, "stop-helper")
         expect(hits == [("teardown", 20.0), ("stop", 12.0)], "stop-helper stubs")
         sys.argv = ["Cascade.exe", "--apply-payload", "zip"]
-        expect(appmod.main() == 34, "apply-payload")
+        expect(updater_main.main() == 34, "apply-payload")
         sys.argv = ["Cascade.exe", "--apply-extracted", "dir"]
-        expect(appmod.main() == 34, "apply-extracted")
+        expect(updater_main.main() == 34, "apply-extracted")
         sys.argv = ["Cascade.exe", "--apply-other"]
-        expect(appmod.main() == 2, "unknown apply")
+        expect(updater_main.main() == 2, "unknown apply")
     finally:
         sys.argv = saved_argv
-        appmod.claim_gui_mutex = saved_claim
-        appmod.tk.Tk = saved_tk
-        appmod.serve_engine_helper = saved_serve
-        appmod.install_helper_elevated = saved_install
-        appmod.teardown_vpn_session = saved_teardown
-        appmod.stop_helper_process = saved_stop
-        appmod.run_selftest = saved_selftest
-        updater.main = saved_apply
+        gui_main.claim_gui_mutex = saved_claim
+        gui_main.tk.Tk = saved_tk
+        helper_main.serve = saved_serve
+        helper_main.install_helper_elevated = saved_install
+        helper_main.teardown_vpn_session = saved_teardown
+        helper_main.stop_helper_process = saved_stop
+        gui_main.run_selftest = saved_selftest
+        updater_main.apply_main = saved_apply
 
 
 def test_main_second_instance_exits_0() -> None:
     saved_argv = sys.argv[:]
-    saved_claim = appmod.claim_gui_mutex
-    saved_tk = appmod.tk.Tk
+    saved_claim = gui_main.claim_gui_mutex
+    saved_tk = gui_main.tk.Tk
     seen: list[bool] = []
 
     def claim(*, after_update: bool) -> int:
@@ -247,17 +256,17 @@ def test_main_second_instance_exits_0() -> None:
         raise AssertionError("Tk started")
 
     try:
-        appmod.claim_gui_mutex = claim
-        appmod.tk.Tk = tk_bomb
+        gui_main.claim_gui_mutex = claim
+        gui_main.tk.Tk = tk_bomb
         sys.argv = ["Cascade.exe"]
-        expect(appmod.main() == 0, "plain second instance exits 0")
+        expect(gui_main.main() == 0, "plain second instance exits 0")
         sys.argv = ["Cascade.exe", "--after-update"]
-        expect(appmod.main() == 0, "after-update second instance exits 0")
+        expect(gui_main.main() == 0, "after-update second instance exits 0")
         expect(seen == [False, True], f"after-update flag {seen}")
     finally:
         sys.argv = saved_argv
-        appmod.claim_gui_mutex = saved_claim
-        appmod.tk.Tk = saved_tk
+        gui_main.claim_gui_mutex = saved_claim
+        gui_main.tk.Tk = saved_tk
 
 
 def _use_private_names(tag: str) -> tuple[str, str, str, str]:
