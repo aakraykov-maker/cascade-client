@@ -12,7 +12,11 @@ Stable **Latest** for everyone stays **`v0.0.4beta`**. Test builds are GitHub pr
 
 ## Where work stopped (2026-12-16)
 
-Work stopped after test prerelease **v0.0.4betatest.27** (source `0.0.4betatest.27`); the owner was asked to install it, and this chat does not record that they did. Next unused plan step is long-plan stage 7 (client exclusions), only after the owner says to continue.
+Long-plan stage 7 is done. Test prerelease **v0.0.4betatest.28** (source `0.0.4betatest.28`); detail is the .28 subsection below. Do not redo stage 7.
+
+Before stage 7, the owner confirmed installed **0.0.4betatest.27** was tested and fine.
+
+Next long-plan step is stage 8 in `cascade-panel` (Google sign-in). Not started. Do not start it until the owner says to continue.
 
 Latest stays **v0.0.4beta**. Do not promote a test build. Long-plan stages 1–5 and the DNS split are done in `cascade-panel/CONTEXT.md`. Stage 6 is .26 then .27 below. Do not start long-plan stage 9 (foreign-exit stall; it needs collector history). The older client stages 1–9 through .25 are a different numbering and stay done.
 
@@ -22,7 +26,15 @@ Test channel only. Single GUI mutex `Local\DarkM.CascadeClient.GUI`. A second la
 
 ### v0.0.4betatest.27
 
-A short probe blip does not remove the adapter. `path_down` only after a 30s miss streak. Two consecutive `health_api_lost` results are required before that stop. `health_engine_dead` and `health_adapter_gone` still stop immediately. PC full-internet drops of a few seconds were this teardown, not an xray restart. Stage 7 has not been started. Do not fill it with specific Russian media sites; the owner said the felt problem was slow entry, not one site.
+A short probe blip does not remove the adapter. `path_down` only after a 30s miss streak. Two consecutive `health_api_lost` results are required before that stop. `health_engine_dead` and `health_adapter_gone` still stop immediately. PC full-internet drops of a few seconds were this teardown, not an xray restart. On 2026-12-16 the owner confirmed this installed build was tested and fine, before stage 7. Do not fill exclusions with specific Russian media sites; the owner said the felt problem was slow entry, not one site.
+
+### v0.0.4betatest.28
+
+Long-plan stage 7, same day. Tag `v0.0.4betatest.28`, commit `1756b83`, pushed to origin/master. Latest stays **v0.0.4beta**. Do not promote it.
+
+Shipped: `bypass_rules` validator; settings keys `bypass_domains` and `bypass_cidrs`; sing-box user `ip_cidr` and `domain_suffix` direct rules after `lan_direct` and before the IPv6 reject; `dns.reverse_mapping` true; helper protocol 3; Tk exclusions segments Programs / Sites / IP addresses; paste on the entry; `lan_direct` moved from Other into Exclusions. Invalid entries fail closed.
+
+Owner test the same evening: exclusions work. 2ip.ru redirects to 2ip.io, so an exclusion must name the host that actually opens. Adding 2ip.io showed the home address. The owner then removed the test exclusions. Page loads of about 10 seconds happened with and without an exclusion; those are the exit-tunnel stalls, not this feature.
 
 ## Earlier stop (2026-12-15)
 
@@ -87,7 +99,7 @@ On this PC an older install-version reading was **0.0.4betatest.9** (admin test 
 - Installer download: https://github.com/aakraykov-maker/cascade-client/releases/latest/download/CascadeSetup.exe
 - All versions: https://github.com/aakraykov-maker/cascade-client/releases
 - README on the repo home has both links. Public text stays short English and does not say VPN, proxy, VLESS, sing-box, tunnel, or bypass.
-- Current published Latest: **0.0.4beta** (tag `v0.0.4beta`). Current test source is `0.0.4betatest.27` (owner install not confirmed). Do not promote it to Latest. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
+- Current published Latest: **0.0.4beta** (tag `v0.0.4beta`). Current test source is `0.0.4betatest.28` (prerelease; stage 7). Do not promote it to Latest. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
 - Latest release assets: `Cascade-payload.zip`, `Cascade-payload.zip.sig`, and `CascadeSetup.exe`. Older tags through `v0.0.2fix4` had their assets removed after a payload was published with a user profile. Published payloads must stay clean: no settings, no pasted link, no private key. Payloads are Ed25519-signed. Installer and updater verify the signature before unpack and reject zip-slip. Download hosts are pinned to GitHub. No GitHub token on the normal path.
 - Private signing key file: `%LOCALAPPDATA%\CascadeClient\update-signing.key` (also a release-keys copy). Not in git. Drive upload was asked and not confirmed.
 - Install dir default: `%LOCALAPPDATA%\Programs\Cascade`. The installer can pick another folder, writes an HKCU uninstall key so the app shows in Windows Apps, then closes. Checkbox «Открыть клиент, когда установка будет завершена» defaults on and starts the client only if it stays checked. The installer always downloads the newest signed payload from GitHub; the user only runs `CascadeSetup.exe`. Settings, kept across upgrades: `%LOCALAPPDATA%\CascadeClient`. Desktop shortcut: `DarkM cascade-client.lnk`. Start Menu shortcut exists.
