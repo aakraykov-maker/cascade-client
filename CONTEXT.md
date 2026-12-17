@@ -12,13 +12,13 @@ Stable **Latest** for everyone stays **`v0.0.4beta`**. Test builds are GitHub pr
 
 ## Where work stopped (2026-12-17)
 
-R1 is done. The installed test prerelease is **v0.0.4betatest.30**, commit `1332fcda515b7662343ce5edeb191532c1dee293`, tag on origin. `APP_VERSION` is `0.0.4betatest.30`. The owner confirmed this build works: it connects and traffic flows. Latest release remains **v0.0.4beta**. Older installed clients were not changed and do not have to update. Do not promote a test build.
+R2 Qt shell is in the client and in prerelease **v0.0.4betatest.31** (test channel only). Default UI is Qt. `--legacy-ui` uses Tk. If Qt cannot start, the client falls back to Tk. Test-update profile names: `admin`, `mylaptop`, `LapTopRazLom`. Latest stays **v0.0.4beta**. Do not promote a test build.
 
-Next chat does **R2 only** after the owner says the stage starts. R2 was not started. R3–R5 were not started.
+Previous installed test was **v0.0.4betatest.30**, commit `1332fcda515b7662343ce5edeb191532c1dee293`. The owner confirmed that build connects and traffic flows. `LapTopRazLom` applies after .31 is installed, not on the older client. R3–R5 were not started.
 
-## R2 — design stage, not started
+## R2 — Qt shell, this test prerelease
 
-R2 is a design stage. Do not start it until the owner says the stage starts. `--legacy-ui` is R2 and is not implemented.
+Default UI is Qt. `--legacy-ui` uses Tk. Auto fallback to Tk if Qt does not start. Test channel only. `LapTopRazLom` is allowed next to `admin` and `mylaptop`.
 
 The design skills below do not auto-load because they are large. Before any R2 UI edit the agent must Read each of these files in full and follow them. The same Read applies on UI stages R3, R4, and R5. The always-applied rule is `E:\Projects\cascade-client\.cursor\rules\ui-stage-skills.mdc`. Do not paste the skill bodies.
 
@@ -125,7 +125,7 @@ Old stop point (crash on connect, admin every launch, Not responding) was this P
 
 Every VPN user, including the owner, installs with the one installer and then receives builds only through the in-app updater. Full builds are not handed out separately.
 
-A version string that ends in the suffix `test` (example `0.0.3betatest`) is a test version. Words that only contain those letters (`latest`, `contest`) are not. `allows_test_update` is an exact casefold match of the profile name or vless remark, **only** `admin` or `mylaptop`. Any other config skips test versions and stays on the newest version that does not end in `test`. When the owner approves, the `test` suffix is removed (`0.0.3beta`) and that version is offered to everyone.
+A version string that ends in the suffix `test` (example `0.0.3betatest`) is a test version. Words that only contain those letters (`latest`, `contest`) are not. `allows_test_update` is an exact casefold match of the profile name or vless remark: `admin`, `mylaptop`, or `LapTopRazLom`. Any other config skips test versions and stays on the newest version that does not end in `test`. When the owner approves, the `test` suffix is removed (`0.0.3beta`) and that version is offered to everyone.
 
 Old clients in the field still use GitHub `/releases/latest`, which ignores prereleases. A test release must be published as a GitHub prerelease (not as latest) so those clients never select it. Do not rely on replacing the asset after publish.
 
@@ -140,7 +140,7 @@ On this PC an older install-version reading was **0.0.4betatest.9** (admin test 
 - Installer download: https://github.com/aakraykov-maker/cascade-client/releases/latest/download/CascadeSetup.exe
 - All versions: https://github.com/aakraykov-maker/cascade-client/releases
 - README on the repo home has both links. Public text stays short English and does not say VPN, proxy, VLESS, sing-box, tunnel, or bypass.
-- Current published Latest: **0.0.4beta** (tag `v0.0.4beta`). Installed test prerelease is `0.0.4betatest.30` (R1, commit `1332fcda515b7662343ce5edeb191532c1dee293`). Do not promote it to Latest. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
+- Current published Latest: **0.0.4beta** (tag `v0.0.4beta`). Test prerelease for this send is `0.0.4betatest.31` (R2 Qt shell, test channel only). Previous installed test was `0.0.4betatest.30` (R1, commit `1332fcda515b7662343ce5edeb191532c1dee293`). Do not promote a test build to Latest. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
 - Latest release assets: `Cascade-payload.zip`, `Cascade-payload.zip.sig`, and `CascadeSetup.exe`. Older tags through `v0.0.2fix4` had their assets removed after a payload was published with a user profile. Published payloads must stay clean: no settings, no pasted link, no private key. Payloads are Ed25519-signed. Installer and updater verify the signature before unpack and reject zip-slip. Download hosts are pinned to GitHub. No GitHub token on the normal path.
 - Private signing key file: `%LOCALAPPDATA%\CascadeClient\update-signing.key` (also a release-keys copy). Not in git. Drive upload was asked and not confirmed.
 - Install dir default: `%LOCALAPPDATA%\Programs\Cascade`. The installer can pick another folder, writes an HKCU uninstall key so the app shows in Windows Apps, then closes. Checkbox «Открыть клиент, когда установка будет завершена» defaults on and starts the client only if it stays checked. The installer always downloads the newest signed payload from GitHub; the user only runs `CascadeSetup.exe`. Settings, kept across upgrades: `%LOCALAPPDATA%\CascadeClient`. Desktop shortcut: `DarkM cascade-client.lnk`. Start Menu shortcut exists.
@@ -162,7 +162,7 @@ On this PC an older install-version reading was **0.0.4betatest.9** (admin test 
 
 ## PENDING redesign — not started
 
-The live next stage is R2 (section above). Do not start it until the owner says the stage starts. The list below is the older keep-list. The user has **not** said «да» for that list. Do **not** start it. Next chat implements only after an explicit yes.
+R2 Qt shell shipped in the test prerelease above. R3 was not started. The list below is the older keep-list. The user has **not** said «да» for that list. Do **not** start it. Next chat implements only after an explicit yes.
 
 Keep:
 

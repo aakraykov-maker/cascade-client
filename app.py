@@ -250,8 +250,13 @@ class Controller:
         self.root = root
         gui_logger().info("client start %s", version.APP_VERSION)
         self.settings = load_settings()
-        self.ui = CascadeUI(root, self)
-        apply_window_icon(root)
+        ui_cls = getattr(root, "ui_class", None) or CascadeUI
+        self.ui = ui_cls(root, self)
+        apply_icon = getattr(root, "apply_icon", None)
+        if apply_icon:
+            apply_icon()
+        else:
+            apply_window_icon(root)
         if store.LOAD_WARNING:
             self.ui.info(store.LOAD_WARNING)
         self.process = None
@@ -312,10 +317,22 @@ class Controller:
         self._hold_fired = False
         self._tray_flyout = None
         self._tray_flyout_shadow = None
-        root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
-        root.bind("<Unmap>", self._on_root_unmap, add="+")
-        root.bind("<Map>", self._on_root_map, add="+")
-        self.sched = TkScheduler(root)
+        bind_close = getattr(root, "bind_close", None)
+        if bind_close:
+            bind_close(self.hide_to_tray)
+            host_event = type("_HostEvent", (), {"widget": root})()
+            bind_unmap = getattr(root, "bind_unmap", None)
+            if bind_unmap:
+                bind_unmap(lambda event=host_event: self._on_root_unmap(event))
+            bind_map = getattr(root, "bind_map", None)
+            if bind_map:
+                bind_map(lambda event=host_event: self._on_root_map(event))
+        else:
+            root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
+            root.bind("<Unmap>", self._on_root_unmap, add="+")
+            root.bind("<Map>", self._on_root_map, add="+")
+        sched_cls = getattr(root, "scheduler_class", None) or TkScheduler
+        self.sched = sched_cls(root)
         self._ensure_always_tray()
         self.sched.after(int(PROBE_INTERVAL_SEC * 1000), self._tick_probe)
         skip_autoconnect = "--after-update" in sys.argv
@@ -1300,6 +1317,11 @@ class Controller:
         self._dismiss_tray_flyout()
         self._remove_tray()
         self._destroy_tray_hwnd()
+        cancel_all = getattr(self.sched, "cancel_all", None)
+        if cancel_all:
+            cancel_all()
+            self.root.destroy()
+            return
         try:
             pending = self.root.tk.splitlist(self.root.tk.call("after", "info"))
             for item in pending:
@@ -1313,6 +1335,9 @@ class Controller:
 
     def _ensure_always_tray(self) -> None:
         if self._quitting:
+            return
+        if getattr(self.root, "owns_tray", False):
+            self.root.ensure_tray(self)
             return
         self._add_tray()
         self._arm_tray_poll()
@@ -1400,6 +1425,8 @@ class Controller:
             return
 
     def _tray_menu(self) -> None:
+        if getattr(self.root, "owns_tray", False):
+            return
         self._dismiss_tray_flyout()
         spec = self._tray_menu_spec()
         try:
@@ -1686,6 +1713,9 @@ class Controller:
         return True
 
     def _remove_tray(self) -> None:
+        if getattr(self.root, "owns_tray", False):
+            self.root.remove_tray()
+            return
         if not self._tray_added:
             return
         try:

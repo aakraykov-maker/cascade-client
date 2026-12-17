@@ -407,7 +407,7 @@ def active_profile(data: dict) -> dict | None:
 
 
 ADMIN_PROFILE_NAME = "admin"
-TEST_UPDATE_PROFILE_NAMES = frozenset({ADMIN_PROFILE_NAME, "mylaptop"})
+TEST_UPDATE_PROFILE_NAMES = frozenset({ADMIN_PROFILE_NAME, "mylaptop", "LapTopRazLom"})
 
 
 def _exact_config_label(profile: dict | None, allowed: frozenset[str]) -> bool:

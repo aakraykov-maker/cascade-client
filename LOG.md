@@ -1,3 +1,4 @@
+2026-12-17 — Prerelease v0.0.4betatest.31, test channel only. R2 Qt shell is the default; --legacy-ui and auto Tk fallback. Test-update names: admin, mylaptop, LapTopRazLom. Latest stays v0.0.4beta.
 2026-12-17 — R1 done. The .29 no-traffic bug is fixed in v0.0.4betatest.30 by uplink bind. The owner confirmed traffic. Next is R2, not started.
 2026-12-17 — Stage 10 cancelled; stage 9 fq_codel waits on the owner; R1–R5 not started; no second odarkmo reboot.
 2026-12-16 — Stage 7 prerelease v0.0.4betatest.28; owner confirmed site/IP exclusions work; 2ip.ru redirect noted; stalls are separate.

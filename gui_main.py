@@ -8,6 +8,14 @@ import tkinter as tk
 
 from app import Controller, enable_taskbar_icon, run_selftest
 from gui_instance import claim_gui_mutex
+from qt_launch import try_launch_qt
+
+
+def _run_tk() -> int:
+    root = tk.Tk()
+    Controller(root)
+    root.mainloop()
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -21,7 +29,8 @@ def main(argv: list[str] | None = None) -> int:
     if not owned:
         return 0
     enable_taskbar_icon()
-    root = tk.Tk()
-    Controller(root)
-    root.mainloop()
-    return 0
+    if "--legacy-ui" in args:
+        return _run_tk()
+    if try_launch_qt(args):
+        return 0
+    return _run_tk()

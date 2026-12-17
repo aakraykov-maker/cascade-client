@@ -1,6 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 # Do not run this spec on the live PC: COLLECT name Cascade would replace dist/Cascade.
 
+import os
+
+from PyInstaller.building.datastruct import TOC
 from PyInstaller.utils.hooks import collect_all
 
 nacl_datas, nacl_binaries, nacl_hidden = collect_all("nacl")
@@ -14,6 +17,7 @@ a = Analysis(
         ('bin/sing-box.exe', 'bin'),
         ('assets/cascade.ico', 'assets'),
         ('updater.py', '.'),
+        ('licenses/lgpl-3.0.txt', 'licenses'),
         *nacl_datas,
         *cffi_datas,
     ],
@@ -48,15 +52,45 @@ a = Analysis(
         'latency',
         'gui_instance',
         'bypass_rules',
+        'qt_ui',
+        'qt_launch',
+        'qt_scheduler',
+        'qt_host',
+        'qt_home',
+        'qt_servers',
+        'qt_direct',
+        'qt_settings',
+        'qt_tray',
+        'qt_power',
+        'qt_paste',
+        'qt_tokens',
+        'qt_flags',
         *nacl_hidden,
         *cffi_hidden,
     ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        'PySide6.QtQuick',
+        'PySide6.QtQml',
+        'PySide6.QtPdf',
+        'PySide6.QtOpenGL',
+        'PySide6.QtOpenGLWidgets',
+        'PySide6.QtNetwork',
+        'PySide6.QtMultimedia',
+        'PySide6.QtVirtualKeyboard',
+        'PySide6.QtGraphs',
+    ],
     noarchive=False,
     optimize=0,
+)
+a.binaries = TOC(
+    [
+        entry
+        for entry in a.binaries
+        if os.path.basename(str(entry[0])).lower() != "opengl32sw.dll"
+    ]
 )
 pyz = PYZ(a.pure)
 

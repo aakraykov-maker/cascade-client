@@ -1,0 +1,426 @@
+"""Four-tab window. UiPort calls go to the pages that already implement them."""
+
+from __future__ import annotations
+
+import sys
+
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtGui import QShowEvent
+from PySide6.QtWidgets import QCheckBox, QTabWidget, QVBoxLayout, QWidget
+
+import update_flow
+import version
+from connection import format_session_line, format_speed_line
+from i18n import t as i18n_t
+from qt_direct import DirectPage
+from qt_flags import Flag, TextValue
+from qt_home import HomePage
+from qt_servers import ServersPage
+from qt_settings import (
+    SettingsPage,
+    UpdateOverlay,
+    ask_close_choice as ask_close_choice_dialog,
+    ask_exe as ask_exe_dialog,
+    ask_update_offer as ask_update_offer_dialog,
+    ask_yes as ask_yes_dialog,
+    confirm_vpn_off as confirm_vpn_off_dialog,
+    error as show_error,
+    info as show_info,
+    save_report as save_report_dialog,
+)
+from qt_tokens import TOKENS, apply_dark_titlebar, qss
+from store import APP_NAME, get_language
+
+_CONNECT_STATES = frozenset({"off", "on", "connecting", "stopping", "switching"})
+_TAB_KEYS = ("nav_home", "nav_servers", "nav_direct", "nav_settings")
+
+
+def _t(key: str) -> str:
+    return i18n_t(key, get_language())
+
+
+def _version_text() -> str:
+    return f"ver. {version.APP_VERSION}"
+
+
+def _nav_label(key: str) -> str:
+    text = _t(key)
+    if key not in {"nav_home", "nav_settings"}:
+        return text
+    parts = text.split()
+    if len(parts) > 1 and not parts[0].isalnum():
+        return " ".join(parts[1:])
+    return text
+
+
+def _shell_qss() -> str:
+    """Tab strip on the existing flat tokens. Pages keep their own sheets."""
+    ground = TOKENS["ground"]
+    ink = TOKENS["ink"]
+    muted = TOKENS["muted"]
+    line = TOKENS["line"]
+    accent = TOKENS["accent"]
+    return qss() + (
+        "QTabWidget::pane {"
+        " border: none;"
+        f" background: {ground};"
+        "}"
+        "QTabBar::tab {"
+        f" background: {ground};"
+        f" color: {muted};"
+        " border: none;"
+        f" border-bottom: 1px solid {line};"
+        " min-height: 44px;"
+        " padding: 0 12px;"
+        "}"
+        "QTabBar::tab:selected {"
+        f" color: {ink};"
+        f" border-bottom: 2px solid {accent};"
+        "}"
+        "QTabBar::tab:focus {"
+        f" color: {ink};"
+        f" border-bottom: 2px solid {accent};"
+        "}"
+    )
+
+
+def _host_widget(host: QObject) -> QWidget:
+    wrapped = getattr(host, "widget", None)
+    if isinstance(wrapped, QWidget):
+        return wrapped
+    if isinstance(host, QWidget):
+        return host
+    raise TypeError("host must be a QWidget or QtWindowHost")
+
+
+def _write_check(box: QCheckBox, value: bool) -> None:
+    checked = bool(value)
+    if box.isChecked() == checked:
+        return
+    box.blockSignals(True)
+    box.setChecked(checked)
+    box.unblockSignals()
+
+
+class CascadeQtUI(QWidget):
+    """Shell around home, servers, direct, and settings."""
+
+    def __init__(self, host: QObject, controller: object, *, skip_update: bool = False) -> None:
+        window = _host_widget(host)
+        super().__init__(window)
+        self.controller = controller
+        self._window = window
+        self._screen_bound = False
+        self._applying_titlebar = False
+        self._update_checked = False
+        self._connect_state = "off"
+        self._traffic_numbers: tuple[int, int, int, int, int] | None = None
+
+        self.autostart_var = Flag(True)
+        self.autoconnect_var = Flag(True)
+        self.lan_direct_var = Flag(False)
+        self.detail_var = TextValue("")
+
+        self.setObjectName("cascadeShell")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(_shell_qss())
+
+        self.home = HomePage(controller, self)
+        self.servers = ServersPage(controller, self)
+        self.direct = DirectPage(controller, self, lan_flag=self.lan_direct_var)
+        self.settings_page = SettingsPage(
+            controller,
+            self.retranslate,
+            self,
+            on_check_updates=self._on_check_updates,
+            on_save_report=self._on_save_report,
+            license_path="licenses/lgpl-3.0.txt",
+        )
+        self._bind_flags()
+
+        self.tabs = QTabWidget(self)
+        self.tabs.setObjectName("mainTabs")
+        self.tabs.setDocumentMode(True)
+        self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
+        self.tabs.setUsesScrollButtons(True)
+        pages = (self.home, self.servers, self.direct, self.settings_page)
+        for page, key in zip(pages, _TAB_KEYS, strict=True):
+            self.tabs.addTab(page, _nav_label(key))
+        self.tabs.currentChanged.connect(self._sync_tab_order)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.tabs)
+        self._overlay = UpdateOverlay(self)
+
+        outer = window.layout()
+        if outer is None:
+            outer = QVBoxLayout(window)
+            outer.setContentsMargins(0, 0, 0, 0)
+            outer.setSpacing(0)
+        outer.addWidget(self)
+
+        window.setWindowTitle(f"{APP_NAME}  {_version_text()}")
+        window.setAccessibleName(APP_NAME)
+        window.resize(420, 800)
+        window.installEventFilter(self)
+        self._sync_tab_order()
+        if window.isVisible():
+            self._watch_screen()
+            self._apply_titlebar()
+        if not skip_update and "--selftest" not in sys.argv:
+            QTimer.singleShot(2500, self._check_update_on_startup)
+
+    def _bind_flags(self) -> None:
+        self.autostart_var.bind(
+            self.settings_page.autostart.isChecked,
+            lambda value: _write_check(self.settings_page.autostart, value),
+        )
+        self.autoconnect_var.bind(
+            self.settings_page.autoconnect.isChecked,
+            lambda value: _write_check(self.settings_page.autoconnect, value),
+        )
+        lan_box = self.direct.findChild(QCheckBox, "lanDirect")
+        if lan_box is None:
+            raise RuntimeError("DirectPage is missing lanDirect")
+        self.lan_direct_var.bind(lan_box.isChecked, self.direct.set_lan_direct)
+
+    def _sync_tab_order(self, _index: int = 0) -> None:
+        bar = self.tabs.tabBar()
+        first = self._first_control()
+        QWidget.setTabOrder(self.home.power, bar)
+        QWidget.setTabOrder(bar, first)
+
+    def _first_control(self) -> QWidget:
+        page = self.tabs.currentWidget()
+        if page is self.home:
+            return self.home.power
+        if page is self.servers:
+            return self.servers.addProfile
+        if page is self.direct:
+            button = self.direct.findChild(QWidget, "bypassPrograms")
+            if button is not None:
+                return button
+            return self.direct
+        return self.settings_page.autostart
+
+    def retranslate(self) -> None:
+        for index, key in enumerate(_TAB_KEYS):
+            self.tabs.setTabText(index, _nav_label(key))
+        self.home.retranslate()
+        self.servers.retranslate()
+        self.direct.retranslate()
+        self.settings_page.retranslate()
+        numbers = self._traffic_numbers
+        if numbers is not None:
+            self.set_traffic_values(*numbers)
+        self._sync_tab_order()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._watch_screen()
+        self._apply_titlebar()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self._window and event.type() in {
+            QEvent.Type.Show,
+            QEvent.Type.ScreenChangeInternal,
+        }:
+            self._watch_screen()
+            self._apply_titlebar()
+        return False
+
+    def _watch_screen(self) -> None:
+        if self._screen_bound:
+            return
+        handle = self._window.windowHandle()
+        if handle is None:
+            return
+        handle.screenChanged.connect(self._apply_titlebar)
+        self._screen_bound = True
+
+    def _apply_titlebar(self, _screen: object = None) -> None:
+        if self._applying_titlebar:
+            return
+        self._applying_titlebar = True
+        try:
+            apply_dark_titlebar(int(self._window.winId()))
+        finally:
+            self._applying_titlebar = False
+
+    def _post(self, callback) -> None:
+        post = getattr(self.controller, "_post_ui", None)
+        if post is not None:
+            post(callback)
+            return
+        QTimer.singleShot(0, callback)
+
+    def _check_update_on_startup(self) -> None:
+        if self._update_checked:
+            return
+        self._run_update_check(manual=False)
+
+    def _on_check_updates(self) -> None:
+        self._run_update_check(manual=True)
+
+    def _run_update_check(self, manual: bool) -> None:
+        settings = getattr(self.controller, "settings", None)
+        update_flow.begin_update_check(
+            manual=manual,
+            local_version=version.APP_VERSION,
+            allow_test=update_flow.allow_test_for_settings(settings),
+            post=self._post,
+            on_finished=self._finish_update_check,
+        )
+
+    def _finish_update_check(self, offer: object, failed: bool, manual: bool) -> None:
+        if offer is None:
+            if not manual:
+                self._update_checked = True
+                return
+            if failed:
+                self.info(_t("update_check_failed"))
+            else:
+                self.info(_t("update_none"))
+            return
+        try:
+            accepted = ask_update_offer_dialog(self._window)
+        except RuntimeError:
+            if not manual:
+                QTimer.singleShot(800, self._check_update_on_startup)
+            return
+        if not manual:
+            self._update_checked = True
+        if not accepted:
+            return
+        self._begin_update_apply(offer, manual)
+
+    def _begin_update_apply(self, offer: object, manual: bool) -> None:
+        self._show_update_progress("download", 0, 0)
+        settings = getattr(self.controller, "settings", None)
+
+        def on_stage(name: str, done: int, total: int) -> None:
+            self._show_update_progress(name, done, total)
+            if name == "restart":
+                self._update_apply_takeover()
+
+        update_flow.begin_update_apply(
+            offer=offer,
+            install_dir=update_flow.install_dir(),
+            allow_test=update_flow.allow_test_for_settings(settings),
+            post=self._post,
+            on_stage=on_stage,
+            on_failed=lambda: self._update_apply_failed(manual),
+        )
+
+    def _update_apply_failed(self, manual: bool) -> None:
+        self._hide_update_progress()
+        if manual:
+            self.info(_t("update_check_failed"))
+
+    def _update_apply_takeover(self) -> None:
+        self._show_update_progress("restart", 0, 0)
+        request = getattr(self.controller, "_request_stop_and_destroy", None)
+        if request is not None:
+            request()
+
+    def _show_update_progress(self, stage: str, done: int, total: int) -> None:
+        self._overlay.show_stage(stage, done, total)
+
+    def _hide_update_progress(self) -> None:
+        self._overlay.hide()
+
+    def _on_save_report(self) -> None:
+        save_report_dialog(self._window)
+
+    def info(self, text: str) -> None:
+        show_info(text, self._window)
+
+    def error(self, text: str) -> None:
+        show_error(text, self._window)
+
+    def ask_yes(self, text: str) -> bool:
+        return ask_yes_dialog(text, self._window)
+
+    def ask_link(self) -> str | None:
+        return self.servers.ask_link()
+
+    def ask_exe(self) -> str:
+        return ask_exe_dialog(self._window)
+
+    def set_detail(self, text: str, *, kind: str = "") -> None:
+        self.detail_var.set(text)
+        self.home.set_detail(self.detail_var.get(), kind=kind)
+
+    def set_traffic(self, speed: str, session: str) -> None:
+        self.home.set_traffic(speed, session)
+
+    def set_traffic_values(
+        self,
+        down_bps: int,
+        up_bps: int,
+        sess_down: int,
+        sess_up: int,
+        seconds: int,
+    ) -> None:
+        self._traffic_numbers = (
+            int(down_bps),
+            int(up_bps),
+            int(sess_down),
+            int(sess_up),
+            int(seconds),
+        )
+        lang = get_language()
+        self.set_traffic(
+            format_speed_line(down_bps, up_bps, lang),
+            format_session_line(sess_down, sess_up, seconds, lang),
+        )
+
+    def set_reach_lamp(self, ok: bool, connecting: bool | None = None) -> None:
+        self.home.set_reach_lamp(ok, connecting)
+
+    def draw_connect(self, connected: bool | str) -> None:
+        self.home.draw_connect(connected)
+        state = self.home._connect_state
+        if state not in _CONNECT_STATES:
+            state = "off"
+        self._connect_state = state
+
+    def show_stop_in_progress(self, *, clicked: bool) -> None:
+        self.home.show_stop_in_progress(clicked)
+        self._connect_state = self.home._connect_state
+
+    def show_connect_hold_ring(self, progress: float) -> None:
+        self.home.show_connect_hold_ring(progress)
+
+    def hide_connect_hold_ring(self) -> None:
+        self.home.hide_connect_hold_ring()
+
+    def render_profiles(self, profiles: list[dict], active_id: str) -> None:
+        self.servers.render_profiles(profiles, active_id)
+        self.home.set_config_name(self.servers.current_name(profiles, active_id))
+
+    def render_bypass(self, paths: list[str]) -> None:
+        self.direct.render_bypass(paths)
+
+    def render_bypass_domains(self, items: list[str]) -> None:
+        self.direct.render_bypass_domains(items)
+
+    def render_bypass_cidrs(self, items: list[str]) -> None:
+        self.direct.render_bypass_cidrs(items)
+
+    def selected_bypass(self) -> str:
+        return self.direct.selected_bypass()
+
+    def selected_bypass_domain(self) -> str:
+        return self.direct.selected_bypass_domain()
+
+    def selected_bypass_cidr(self) -> str:
+        return self.direct.selected_bypass_cidr()
+
+    def ask_close_choice(self) -> str:
+        return ask_close_choice_dialog(self._window)
+
+    def confirm_vpn_off(self) -> bool:
+        return confirm_vpn_off_dialog(self._window)
