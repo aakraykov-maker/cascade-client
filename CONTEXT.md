@@ -12,15 +12,50 @@ Stable **Latest** for everyone stays **`v0.0.4beta`**. Test builds are GitHub pr
 
 ## Where work stopped (2026-12-17)
 
-Long-plan stages 1–8 are done. Test prerelease **v0.0.4betatest.28** (source `0.0.4betatest.28`); detail is the .28 subsection below. Do not redo stage 7. Stage 6 is .26 then .27 below. Before stage 7, the owner confirmed installed **0.0.4betatest.27** was tested and fine.
+R1 is done. The installed test prerelease is **v0.0.4betatest.30**, commit `1332fcda515b7662343ce5edeb191532c1dee293`, tag on origin. `APP_VERSION` is `0.0.4betatest.30`. The owner confirmed this build works: it connects and traffic flows. Latest release remains **v0.0.4beta**. Older installed clients were not changed and do not have to update. Do not promote a test build.
+
+Next chat does **R2 only** after the owner says the stage starts. R2 was not started. R3–R5 were not started.
+
+## R2 — design stage, not started
+
+R2 is a design stage. Do not start it until the owner says the stage starts. `--legacy-ui` is R2 and is not implemented.
+
+The design skills below do not auto-load because they are large. Before any R2 UI edit the agent must Read each of these files in full and follow them. The same Read applies on UI stages R3, R4, and R5. The always-applied rule is `E:\Projects\cascade-client\.cursor\rules\ui-stage-skills.mdc`. Do not paste the skill bodies.
+
+- `C:\Users\darkm\.agents\skills\impeccable\SKILL.md`
+- `C:\Users\darkm\.agents\skills\design-taste-frontend\SKILL.md`
+- `C:\Users\darkm\.agents\skills\design-taste-frontend\references\app-screens.md`
+- `C:\Users\darkm\.agents\skills\ui-ux-pro-max-skill\SKILL.md`
+- `C:\Users\darkm\.agents\skills\emil-design-eng\SKILL.md`
+- `C:\Users\darkm\.agents\skills\animate\SKILL.md`
+- `C:\Users\darkm\.agents\skills\apple-design\SKILL.md`
+- `C:\Users\darkm\.agents\skills\windows-desktop-e2e\SKILL.md`
+
+## R1 (done) — v0.0.4betatest.30
+
+R1 code: `ui_port.py`, `update_flow.py`, `latency.py` (`tcp_connect_latency_ms` is not wired to the lamp). `ui.py` delegates update check/apply and has `set_traffic_values`. `TkScheduler` owns Controller timers. Entry is `cascade_entry.py`; `helper_main.py` and `updater_main.py` do not import tkinter. `gui_main.py` is the GUI path. Non-frozen helper/install/autostart spawn `cascade_entry.py`. Frozen argv is still `Cascade.exe` plus one flag. Tk UI remains. `--legacy-ui` is not implemented (that is R2). `HELPER_PROTO` is still 3. `engine.py` `build_singbox_config` was not changed in the .30 fix.
+
+.29 bug, fixed in .30: after the update the helper restarted while a virtual adapter (Amnezia, ifType 53) held the IPv4 default route. sing-box `auto_detect_interface` skips virtual adapters and bound the VLESS dial to Ethernet; Windows returned 10013. The UI showed connected with no traffic. The phone through the servers was fine. Fix: `engine_helper.winning_uplink_alias` and `apply_uplink_bind` set `bind_interface` on proxy and direct once at `write_start_config`. Virtual adapters are eligible. Own TUN alias is exactly `D.Mayar's NET` (ASCII apostrophe); legacy `cascade` is skipped. The choice is once per tunnel start, not per website. Server split routing is unchanged.
+
+Servers, Reality, inbounds, and cascade-stats were not changed in R1. Do not install a second measurer.
+
+Skills used on the .30 fix:
+
+- `C:\Users\darkm\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u447616757\files\skills\systematic-debugging\SKILL.md`
+- `C:\Users\darkm\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u447616757\files\skills\verification-before-completion\SKILL.md`
+- `C:\Users\darkm\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u447616757\files\skills\writing-plans\SKILL.md`
+- `C:\Users\darkm\.cursor\plugins\cache\cursor-public\cursor-team-kit\bcb1b6a7e2ff21ce0adcc5810bf5fbfb5879805a\skills\verify-this\SKILL.md`
+- `C:\Users\darkm\.cursor\plugins\cache\cursor-public\cursor-team-kit\bcb1b6a7e2ff21ce0adcc5810bf5fbfb5879805a\skills\deslop\SKILL.md`
+
+### Long-plan, still in force
+
+Long-plan stages 1–8 are done. Stage 7 shipped as **v0.0.4betatest.28** (detail below). Do not redo stage 7. Stage 6 is .26 then .27 below. Before stage 7, the owner confirmed installed **0.0.4betatest.27** was tested and fine.
 
 Panel stage 8 is the PIN unlock; the owner confirmed the dist exe. Google sign-in is cancelled.
 
 Stage 9's repair is already applied: the long VPS exit queue was replaced with fq_codel. Do not redo it. It stays open until the owner says the minute-long foreign stalls are gone.
 
 Stage 10 (maintenance window: Keenetic reboot, VPS reboot, WAN unplug, power-loss writeup) is cancelled. Do not run it. Agents must not reboot the Keenetic or the VPS.
-
-R1–R5 were not started. Do not begin them unless the owner asks in that chat.
 
 On 2026-12-17 odarkmo was rebooted exactly once and came back; that reboot is verified. SSH returned in about 55 seconds. Keenetic was not rebooted. VPS was not rebooted. Do not send a second odarkmo reboot unless the owner asks. Service check is in `cascade-panel/CONTEXT.md`.
 
@@ -105,7 +140,7 @@ On this PC an older install-version reading was **0.0.4betatest.9** (admin test 
 - Installer download: https://github.com/aakraykov-maker/cascade-client/releases/latest/download/CascadeSetup.exe
 - All versions: https://github.com/aakraykov-maker/cascade-client/releases
 - README on the repo home has both links. Public text stays short English and does not say VPN, proxy, VLESS, sing-box, tunnel, or bypass.
-- Current published Latest: **0.0.4beta** (tag `v0.0.4beta`). Current test source is `0.0.4betatest.28` (prerelease; stage 7). Do not promote it to Latest. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
+- Current published Latest: **0.0.4beta** (tag `v0.0.4beta`). Installed test prerelease is `0.0.4betatest.30` (R1, commit `1332fcda515b7662343ce5edeb191532c1dee293`). Do not promote it to Latest. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
 - Latest release assets: `Cascade-payload.zip`, `Cascade-payload.zip.sig`, and `CascadeSetup.exe`. Older tags through `v0.0.2fix4` had their assets removed after a payload was published with a user profile. Published payloads must stay clean: no settings, no pasted link, no private key. Payloads are Ed25519-signed. Installer and updater verify the signature before unpack and reject zip-slip. Download hosts are pinned to GitHub. No GitHub token on the normal path.
 - Private signing key file: `%LOCALAPPDATA%\CascadeClient\update-signing.key` (also a release-keys copy). Not in git. Drive upload was asked and not confirmed.
 - Install dir default: `%LOCALAPPDATA%\Programs\Cascade`. The installer can pick another folder, writes an HKCU uninstall key so the app shows in Windows Apps, then closes. Checkbox «Открыть клиент, когда установка будет завершена» defaults on and starts the client only if it stays checked. The installer always downloads the newest signed payload from GitHub; the user only runs `CascadeSetup.exe`. Settings, kept across upgrades: `%LOCALAPPDATA%\CascadeClient`. Desktop shortcut: `DarkM cascade-client.lnk`. Start Menu shortcut exists.
@@ -127,7 +162,7 @@ On this PC an older install-version reading was **0.0.4betatest.9** (admin test 
 
 ## PENDING redesign — not started
 
-The user has **not** said «да». Do **not** start it. Next chat implements only after an explicit yes.
+The live next stage is R2 (section above). Do not start it until the owner says the stage starts. The list below is the older keep-list. The user has **not** said «да» for that list. Do **not** start it. Next chat implements only after an explicit yes.
 
 Keep:
 

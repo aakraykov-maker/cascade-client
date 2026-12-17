@@ -1,3 +1,4 @@
+2026-12-17 — R1 done. The .29 no-traffic bug is fixed in v0.0.4betatest.30 by uplink bind. The owner confirmed traffic. Next is R2, not started.
 2026-12-17 — Stage 10 cancelled; stage 9 fq_codel waits on the owner; R1–R5 not started; no second odarkmo reboot.
 2026-12-16 — Stage 7 prerelease v0.0.4betatest.28; owner confirmed site/IP exclusions work; 2ip.ru redirect noted; stalls are separate.
 2026-12-16 — Prerelease v0.0.4betatest.27 (source 0.0.4betatest.27), test channel. Short probe blip keeps the adapter; path_down only after a 30s miss; two health_api_lost before stop; health_engine_dead and health_adapter_gone still stop immediately. Owner asked to install .27; install not confirmed. This is long-plan stage 6, not an xray restart. Latest stays v0.0.4beta. Next is stage 7 (client exclusions) only after they say continue.
