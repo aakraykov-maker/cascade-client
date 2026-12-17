@@ -1,15 +1,9 @@
-# DarkM cascade-client
+# DarkM cascade-client 0.1.0release
 
-[Download CascadeSetup.exe](https://github.com/aakraykov-maker/cascade-client/releases/latest/download/CascadeSetup.exe)
+Клиент каскада для Windows.
 
-[All releases](https://github.com/aakraykov-maker/cascade-client/releases)
+[Скачать установщик](https://github.com/aakraykov-maker/cascade-client/releases/download/v0.1.0release/CascadeSetup.exe)
 
-Older and newer versions are on that page.
-
-Windows desktop app named DarkM cascade-client, version 0.0.2fix2.
-
-`CascadeSetup.exe` is the installer. It fetches the signed zip from this release.
-
-The installer downloads the app from GitHub Releases of this repository. Install for the current user; settings stay in the local app data folder.
-
-Release payloads are Ed25519-signed. The installer and updater verify the signature before unpacking.
+1. Скачайте установщик.
+2. Запустите его.
+3. Откройте клиент.
