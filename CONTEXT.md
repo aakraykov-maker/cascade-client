@@ -10,15 +10,27 @@ Laptop checks stay the owner's, by hand. Agents must not SSH to the laptop, inst
 
 Stable **Latest** for everyone stays **`v0.0.4beta`**. Test builds are GitHub prereleases. Do not promote a test build to Latest. Do not install **v0.0.4betatest.4** or **.5** (incomplete).
 
-## Where work stopped (2026-12-17)
+## Where work stopped (2026-12-18)
 
-R2 Qt shell is the default window in prerelease **v0.0.4betatest.32** (test channel only). Four tabs: Главная, Серверы, Напрямую, Настройки. X hides to tray. `--legacy-ui` still opens Tk. A real Qt failure before the first window still falls back to Tk.
+Stages 1 through R4 are done. Do not redo them. Next stage is R5 only. Current test prerelease is **v0.0.4betatest.36** (test channel). Latest stays **v0.0.4beta**. Do not promote a test build.
 
-**v0.0.4betatest.31** did start the Qt path. `Controller` then called Tk `iconbitmap` because `QtWindowHost` had no `apply_icon`. That `AttributeError` happened before `show()`, `try_launch_qt` returned False, and the owner got the old Tk window. The frozen tree already had PySide6 and `qwindows.dll`. The fix is `QtWindowHost.apply_icon`. `LapTopRazLom` is a test-update name only after .32 is installed. R3 visual layer is not in this release. Latest stays **v0.0.4beta**. Do not promote a test build.
+**v0.0.4betatest.36** — the owner rejected the header chip that only said «Нет». The chip and its empty header strip are removed. «Обновлений нет.» stays on the Settings page only. No modal for a no-update result. Commit `18ae245`. The owner had not yet confirmed .36 in chat; they had said the rest of .35 looked fine. Do not bring the header «Нет» chip back.
 
-Previous installed test that connected was **v0.0.4betatest.30**, commit `1332fcda515b7662343ce5edeb191532c1dee293`. The owner confirmed that build connects and traffic flows. R3–R5 were not started.
+**v0.0.4betatest.35** — R4: settings one page; per-server latency while the Servers tab is visible (45 s); 6 s delete undo with inline confirm for the connected server; inline errors with Подробнее and Сохранить отчёт; startup update question stays the modal; tray tooltip is state plus server name when connected; first-run «Вставить из буфера». Sites and IP on Напрямую were already present.
 
-## R2 — Qt shell, this test prerelease
+**v0.0.4betatest.34** — top tabs share the full window width; tray uses the program icon and a live state.
+
+**v0.0.4betatest.33** — R3 Obsidian Cascade visual layer and motion.
+
+R5 is not started. Delete the Tk UI, `--legacy-ui`, the automatic Tk fallback, and the dead `ask_close_choice` / `confirm_vpn_off`. Keep the PySide6 UI. One prerelease. Before starting, the before-stage message still waits for «готово».
+
+Previous stop (2026-12-17): R2 Qt shell is the default window in prerelease **v0.0.4betatest.32** (test channel only). Four tabs: Главная, Серверы, Напрямую, Настройки. X hides to tray. `--legacy-ui` still opens Tk until R5 removes it. A real Qt failure before the first window still falls back to Tk until R5.
+
+**v0.0.4betatest.31** did start the Qt path. `Controller` then called Tk `iconbitmap` because `QtWindowHost` had no `apply_icon`. That `AttributeError` happened before `show()`, `try_launch_qt` returned False, and the owner got the old Tk window. The frozen tree already had PySide6 and `qwindows.dll`. The fix is `QtWindowHost.apply_icon`. `LapTopRazLom` is a test-update name only after .32 is installed. R3 visual layer was not in .32.
+
+Previous installed test that connected was **v0.0.4betatest.30**. The owner confirmed that build connects and traffic flows.
+
+## R2 — Qt shell (shipped in .31–.32; do not redo)
 
 Default UI is Qt. `--legacy-ui` uses Tk. Auto fallback to Tk if Qt does not start. Test channel only. `LapTopRazLom` is allowed next to `admin` and `mylaptop`.
 
@@ -81,7 +93,7 @@ Owner test the same evening: exclusions work. 2ip.ru redirects to 2ip.io, so an 
 
 ## Earlier stop (2026-12-15)
 
-The 2026-12-15 client step (Stage 2 of that day's plan) shipped as GitHub prerelease **v0.0.4betatest.25**, tag commit `60d7e8b`. It is a prerelease. Latest stays **v0.0.4beta** (2026-12-07). Do not promote a test build. Assets: signed payload, signature, installer, signed manifest. Channel test. Stages 1–9 of the older client run are done. Do not redo them. The current stop is the 2026-12-17 section above.
+The 2026-12-15 client step (Stage 2 of that day's plan) shipped as GitHub prerelease **v0.0.4betatest.25**, tag commit `60d7e8b`. It is a prerelease. Latest stays **v0.0.4beta** (2026-12-07). Do not promote a test build. Assets: signed payload, signature, installer, signed manifest. Channel test. Stages 1–9 of the older client run are done. Do not redo them. The current stop is the 2026-12-18 section above.
 
 Proxy outbound in `build_singbox_config` has no network key; `packet_encoding` remains `xudp`. Proof: with `network` `tcp` injected only on a JSON copy, sing-box 1.14.7 stderr contains `UDP is not supported by outbound: proxy`; the real config does not. Script `test_singbox_udp_piece4.py`. No TUN. No new vless line is required for UDP. Do not build a second config per user.
 
@@ -142,7 +154,11 @@ On this PC an older install-version reading was **0.0.4betatest.9** (admin test 
 - Installer download: https://github.com/aakraykov-maker/cascade-client/releases/latest/download/CascadeSetup.exe
 - All versions: https://github.com/aakraykov-maker/cascade-client/releases
 - README on the repo home has both links. Public text stays short English and does not say VPN, proxy, VLESS, sing-box, tunnel, or bypass.
-- Current published Latest: **0.0.4beta** (tag `v0.0.4beta`). Test prerelease for this send is `0.0.4betatest.32` (R2 Qt window, test channel only). `.31` fell back to Tk before the window was shown. Previous installed test that connected was `0.0.4betatest.30` (R1, commit `1332fcda515b7662343ce5edeb191532c1dee293`). Do not promote a test build to Latest. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
+- Current published Latest: **0.0.4beta** (tag `v0.0.4beta`). Current test prerelease is `0.0.4betatest.36` (test channel only). Stages 1 through R4 are done. Next is R5 only. Do not promote a test build to Latest. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
+- Tray icon is `assets/cascade.ico` plus a state dot about 6.5 px at 16 px. Not the chevron. The menu must update while the window is hidden: connected shows «Отключить», not «Подключиться».
+- EqualTabBar: four tabs share the width. At 380–400 px, icons are hidden and the font is about 10 px so the Russian labels are fully visible. Wide windows return to 14 px and icons.
+- Contrast: the owner kept the specified hex. Token rule `#1A1F26` on surface and ground is a hairline and is exempt from the 3:1 UI check. Do not recolor it.
+- Do not bring the header «Нет» chip back. «Обновлений нет.» stays on the Settings page only. No modal for a no-update result.
 - Latest release assets: `Cascade-payload.zip`, `Cascade-payload.zip.sig`, and `CascadeSetup.exe`. Older tags through `v0.0.2fix4` had their assets removed after a payload was published with a user profile. Published payloads must stay clean: no settings, no pasted link, no private key. Payloads are Ed25519-signed. Installer and updater verify the signature before unpack and reject zip-slip. Download hosts are pinned to GitHub. No GitHub token on the normal path.
 - Private signing key file: `%LOCALAPPDATA%\CascadeClient\update-signing.key` (also a release-keys copy). Not in git. Drive upload was asked and not confirmed.
 - Install dir default: `%LOCALAPPDATA%\Programs\Cascade`. The installer can pick another folder, writes an HKCU uninstall key so the app shows in Windows Apps, then closes. Checkbox «Открыть клиент, когда установка будет завершена» defaults on and starts the client only if it stays checked. The installer always downloads the newest signed payload from GitHub; the user only runs `CascadeSetup.exe`. Settings, kept across upgrades: `%LOCALAPPDATA%\CascadeClient`. Desktop shortcut: `DarkM cascade-client.lnk`. Start Menu shortcut exists.
@@ -162,9 +178,11 @@ On this PC an older install-version reading was **0.0.4betatest.9** (admin test 
 - A partial recolor exists (obsidian background, cyan power button) but the layout is still the old one. The user rejected that as the finished design.
 - Mobile mockups only, not the app: `E:\Projects\cascade-client\design\mobile-ui\` (`00` overview through `05` bypass). Not a Figma file.
 
-## PENDING redesign — not started
+## PENDING — R5 not started
 
-R2 Qt shell shipped in the test prerelease above. R3 was not started. The list below is the older keep-list. The user has **not** said «да» for that list. Do **not** start it. Next chat implements only after an explicit yes.
+Stages 1 through R4 are done. Do not redo them. Next chat starts at R5 only: delete the Tk UI, `--legacy-ui`, the automatic Tk fallback, and the dead `ask_close_choice` / `confirm_vpn_off`. Keep the PySide6 UI. One prerelease. Before starting, the before-stage message still waits for «готово». Do not bring the header «Нет» chip back.
+
+The keep-list below already shipped in R2–R4. Do not rebuild it.
 
 Keep:
 
