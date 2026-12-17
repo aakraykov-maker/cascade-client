@@ -13,6 +13,7 @@ import version
 from connection import format_session_line, format_speed_line
 from i18n import t as i18n_t
 from qt_direct import DirectPage
+from qt_icons import icon
 from qt_flags import Flag, TextValue
 from qt_home import HomePage
 from qt_servers import ServersPage
@@ -28,11 +29,16 @@ from qt_settings import (
     info as show_info,
     save_report as save_report_dialog,
 )
-from qt_tokens import TOKENS, apply_dark_titlebar, qss
-from store import APP_NAME, get_language
+from qt_tokens import TOKENS, apply_dark_titlebar, qss, ui_font
+from store import APP_NAME, get_language, save_settings
 
 _CONNECT_STATES = frozenset({"off", "on", "connecting", "stopping", "switching"})
 _TAB_KEYS = ("nav_home", "nav_servers", "nav_direct", "nav_settings")
+_TAB_ICONS = ("home", "server", "arrow-right-left", "settings")
+_WINDOW_W = 400
+_WINDOW_H = 640
+_WINDOW_MIN_W = 380
+_WINDOW_MIN_H = 600
 
 
 def _t(key: str) -> str:
@@ -53,35 +59,20 @@ def _nav_label(key: str) -> str:
     return text
 
 
-def _shell_qss() -> str:
-    """Tab strip on the existing flat tokens. Pages keep their own sheets."""
-    ground = TOKENS["ground"]
-    ink = TOKENS["ink"]
-    muted = TOKENS["muted"]
-    line = TOKENS["line"]
-    accent = TOKENS["accent"]
-    return qss() + (
-        "QTabWidget::pane {"
-        " border: none;"
-        f" background: {ground};"
-        "}"
-        "QTabBar::tab {"
-        f" background: {ground};"
-        f" color: {muted};"
-        " border: none;"
-        f" border-bottom: 1px solid {line};"
-        " min-height: 44px;"
-        " padding: 0 12px;"
-        "}"
-        "QTabBar::tab:selected {"
-        f" color: {ink};"
-        f" border-bottom: 2px solid {accent};"
-        "}"
-        "QTabBar::tab:focus {"
-        f" color: {ink};"
-        f" border-bottom: 2px solid {accent};"
-        "}"
-    )
+def _geometry_pair(raw: object) -> tuple[int, int] | None:
+    """Saved width and height. Missing or undersized values are ignored."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        width = int(raw["w"])
+        height = int(raw["h"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if width < _WINDOW_MIN_W or height < _WINDOW_MIN_H:
+        return None
+    if width > 4000 or height > 4000:
+        return None
+    return width, height
 
 
 def _host_widget(host: QObject) -> QWidget:
@@ -109,11 +100,13 @@ class CascadeQtUI(QWidget):
         window = _host_widget(host)
         super().__init__(window)
         self.controller = controller
+        self._host = host
         self._window = window
         self._screen_bound = False
         self._applying_titlebar = False
         self._update_checked = False
         self._connect_state = "off"
+        self._detail_kind = ""
         self._traffic_numbers: tuple[int, int, int, int, int] | None = None
 
         self.autostart_var = Flag(True)
@@ -123,7 +116,11 @@ class CascadeQtUI(QWidget):
 
         self.setObjectName("cascadeShell")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setStyleSheet(_shell_qss())
+        self.setFont(ui_font(14))
+        self.setStyleSheet(qss())
+        self._geometry_timer = QTimer(self)
+        self._geometry_timer.setSingleShot(True)
+        self._geometry_timer.timeout.connect(self._store_window_size)
 
         self.home = HomePage(controller, self)
         self.servers = ServersPage(controller, self)
@@ -163,7 +160,11 @@ class CascadeQtUI(QWidget):
 
         window.setWindowTitle(f"{APP_NAME}  {_version_text()}")
         window.setAccessibleName(APP_NAME)
-        window.resize(420, 800)
+        window.setMinimumSize(_WINDOW_MIN_W, _WINDOW_MIN_H)
+        settings = getattr(controller, "settings", None)
+        saved = _geometry_pair(settings.get("geometry")) if isinstance(settings, dict) else None
+        width, height = saved if saved is not None else (_WINDOW_W, _WINDOW_H)
+        window.resize(width, height)
         window.installEventFilter(self)
         self._sync_tab_order()
         if window.isVisible():
@@ -191,6 +192,7 @@ class CascadeQtUI(QWidget):
         first = self._first_control()
         QWidget.setTabOrder(self.home.power, bar)
         QWidget.setTabOrder(bar, first)
+        self._paint_tabs()
 
     def _first_control(self) -> QWidget:
         page = self.tabs.currentWidget()
@@ -229,7 +231,41 @@ class CascadeQtUI(QWidget):
         }:
             self._watch_screen()
             self._apply_titlebar()
+        if watched is self._window and event.type() == QEvent.Type.Resize:
+            self._queue_window_size()
+        if watched is self._window and event.type() == QEvent.Type.Hide:
+            self._store_window_size()
         return False
+
+    def _paint_tabs(self) -> None:
+        current = self.tabs.currentIndex()
+        for index, name in enumerate(_TAB_ICONS):
+            color = TOKENS["text"] if index == current else TOKENS["muted"]
+            self.tabs.setTabIcon(index, icon(name, color))
+
+    def _queue_window_size(self) -> None:
+        # Fakes used by unit tests must not write the real settings file.
+        if type(self.controller).__name__ != "Controller":
+            return
+        self._geometry_timer.start(400)
+
+    def _store_window_size(self) -> None:
+        self._geometry_timer.stop()
+        if type(self.controller).__name__ != "Controller":
+            return
+        settings = getattr(self.controller, "settings", None)
+        if not isinstance(settings, dict):
+            return
+        size = self._window.size()
+        width = int(size.width())
+        height = int(size.height())
+        if width < _WINDOW_MIN_W or height < _WINDOW_MIN_H:
+            return
+        current = settings.get("geometry")
+        if isinstance(current, dict) and current.get("w") == width and current.get("h") == height:
+            return
+        settings["geometry"] = {"w": width, "h": height}
+        save_settings(settings)
 
     def _watch_screen(self) -> None:
         if self._screen_bound:
@@ -350,8 +386,30 @@ class CascadeQtUI(QWidget):
         return ask_exe_dialog(self._window)
 
     def set_detail(self, text: str, *, kind: str = "") -> None:
+        self._detail_kind = kind
         self.detail_var.set(text)
         self.home.set_detail(self.detail_var.get(), kind=kind)
+        self._sync_tray()
+
+    def _sync_tray(self) -> None:
+        """Push the current connection onto the tray created at launch."""
+        tray = getattr(self._host, "_qt_tray", None)
+        if tray is None:
+            return
+        setter = getattr(tray, "set_state", None)
+        if not callable(setter):
+            return
+        state = self._connect_state
+        tunnel_up = state == "on"
+        stopping = state == "stopping"
+        busy = state in {"connecting", "switching"}
+        problem = self._detail_kind == "error" and not tunnel_up
+        setter(
+            tunnel_up=tunnel_up,
+            busy=busy,
+            stopping=stopping,
+            problem=problem,
+        )
 
     def set_traffic(self, speed: str, session: str) -> None:
         self.home.set_traffic(speed, session)
@@ -386,10 +444,12 @@ class CascadeQtUI(QWidget):
         if state not in _CONNECT_STATES:
             state = "off"
         self._connect_state = state
+        self._sync_tray()
 
     def show_stop_in_progress(self, *, clicked: bool) -> None:
         self.home.show_stop_in_progress(clicked)
         self._connect_state = self.home._connect_state
+        self._sync_tray()
 
     def show_connect_hold_ring(self, progress: float) -> None:
         self.home.show_connect_hold_ring(progress)

@@ -8,7 +8,33 @@ from pathlib import Path
 
 from qt_tokens import TOKENS, apply_dark_titlebar, qss
 
-ROLES = ("ground", "ink", "muted", "line", "accent", "ok", "bad", "wait")
+ROLES = (
+    "ground",
+    "surface",
+    "raised",
+    "active",
+    "border",
+    "rule",
+    "control",
+    "text",
+    "muted",
+    "faint",
+    "cyan",
+    "on_cyan",
+    "cyan_tint",
+    "blue",
+    "blue_tint",
+    "focus",
+    "positive",
+    "warning",
+    "negative",
+    "ink",
+    "line",
+    "accent",
+    "ok",
+    "bad",
+    "wait",
+)
 _HEX = re.compile(r"#[0-9A-Fa-f]{3,8}")
 
 

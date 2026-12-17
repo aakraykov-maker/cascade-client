@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from PySide6.QtCore import QEvent, QSize, Qt
+from PySide6.QtGui import QResizeEvent, QShowEvent
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QDialog,
@@ -23,7 +24,7 @@ from qt_paste import PasteFilter, first_vless_line
 from qt_tokens import TOKENS, qss
 from store import get_language
 
-_ROW_HEIGHT = 48
+_ROW_HEIGHT = 56
 
 
 def t(key: str) -> str:
@@ -32,26 +33,16 @@ def t(key: str) -> str:
 
 def _sheet() -> str:
     ground = TOKENS["ground"]
-    ink = TOKENS["ink"]
-    line = TOKENS["line"]
-    accent = TOKENS["accent"]
     return qss() + f"""
-QListWidget {{
+QListWidget#profileList {{
     background-color: {ground};
-    color: {ink};
-    border: 1px solid {line};
-    outline: none;
+    border: none;
 }}
-QListWidget:focus {{
-    border: 1px solid {accent};
+QListWidget#profileList::item {{
+    background-color: transparent;
 }}
-QListWidget::item {{
-    background-color: {ground};
-    color: {ink};
-}}
-QListWidget::item:selected {{
-    background-color: {line};
-    color: {ink};
+QListWidget#profileList::item:selected {{
+    background-color: transparent;
 }}
 """
 
@@ -62,6 +53,7 @@ class ProfileRow(QWidget):
     def __init__(self, pid: str, name: str, on_select, on_delete, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("profileRow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAccessibleName(name)
         self.setProperty("profileId", pid)
         self.setMinimumHeight(_ROW_HEIGHT)
@@ -84,7 +76,7 @@ class ProfileRow(QWidget):
         self._delete.clicked.connect(lambda _checked=False, profile_id=pid: on_delete(profile_id))
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 4, 8, 4)
+        layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(8)
         layout.addWidget(self._name, 1)
         layout.addWidget(self._delete, 0)
@@ -92,23 +84,23 @@ class ProfileRow(QWidget):
 
     def set_active(self, active: bool) -> None:
         self.setProperty("active", bool(active))
-        background = TOKENS["line"] if active else TOKENS["ground"]
-        edge = TOKENS["accent"] if active else TOKENS["ground"]
+        background = TOKENS["active"] if active else TOKENS["raised"]
         self.setStyleSheet(
-            f"background-color: {background}; border-left: 3px solid {edge};"
+            f"background-color: {background}; border: none; border-radius: 12px;"
         )
         self._name.setStyleSheet(
-            f"background-color: {background}; color: {TOKENS['ink']}; border: none;"
+            f"background-color: transparent; color: {TOKENS['text']}; border: none;"
         )
         self._delete.setStyleSheet(
             "QPushButton {"
-            f"background-color: {background};"
+            "background-color: transparent;"
             f"color: {TOKENS['muted']};"
-            f"border: 1px solid {TOKENS['line']};"
+            f"border: 1px solid {TOKENS['border']};"
+            "border-radius: 10px;"
             "padding: 6px 12px;"
             "}"
             "QPushButton:focus {"
-            f"border: 1px solid {TOKENS['accent']};"
+            f"border: 1px solid {TOKENS['focus']};"
             "}"
         )
 
@@ -233,7 +225,7 @@ class ServersPage(QWidget):
         self.profileList.setAlternatingRowColors(False)
         self.profileList.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
         self.profileList.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.profileList.setSpacing(4)
+        self.profileList.setSpacing(8)
 
         header = QHBoxLayout()
         header.setSpacing(8)
@@ -247,24 +239,25 @@ class ServersPage(QWidget):
         layout.addWidget(self.emptyLabel)
         layout.addWidget(self.profileList, 1)
         self.setStyleSheet(_sheet())
-        accent = TOKENS["accent"]
-        line = TOKENS["line"]
-        ground = TOKENS["ground"]
-        ink = TOKENS["ink"]
         self.addProfile.setStyleSheet(
             "QPushButton {"
-            f"background-color: {ground};"
-            f"color: {ink};"
-            f"border: 1px solid {accent};"
+            f"background-color: {TOKENS['surface']};"
+            f"color: {TOKENS['text']};"
+            f"border: 1px solid {TOKENS['border']};"
+            "border-radius: 10px;"
             "min-width: 44px;"
             "min-height: 44px;"
             "}"
             "QPushButton:focus {"
-            f"border: 1px solid {accent};"
+            f"border: 1px solid {TOKENS['focus']};"
             "}"
         )
-        self._title.setStyleSheet(f"color: {ink}; background-color: {ground}; border: none;")
-        self.emptyLabel.setStyleSheet(f"color: {TOKENS['muted']}; background-color: {ground}; border: none;")
+        self._title.setStyleSheet(
+            f"color: {TOKENS['text']}; background-color: transparent; border: none; font-size: 16px; font-weight: 600;"
+        )
+        self.emptyLabel.setStyleSheet(
+            f"color: {TOKENS['muted']}; background-color: transparent; border: none;"
+        )
         self.retranslate()
 
     def retranslate(self) -> None:
@@ -309,6 +302,28 @@ class ServersPage(QWidget):
             if active:
                 chosen = entry
         self.profileList.setCurrentItem(chosen)
+        self._fit_rows()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._fit_rows()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._fit_rows()
+
+    def _fit_rows(self) -> None:
+        width = self.profileList.viewport().width()
+        if width <= 0:
+            return
+        for index in range(self.profileList.count()):
+            item = self.profileList.item(index)
+            if item is None:
+                continue
+            item.setSizeHint(QSize(width, _ROW_HEIGHT))
+            widget = self.profileList.itemWidget(item)
+            if widget is not None:
+                widget.setFixedWidth(width)
 
     def ask_link(self) -> str | None:
         dialog = AddLinkDialog(self)

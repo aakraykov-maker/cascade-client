@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from client_log import write_report_zip
 from i18n import t as i18n_t
-from qt_tokens import TOKENS, qss
+from qt_tokens import TOKENS, qss, ui_font
 from store import APP_NAME, get_language, set_language
 from ui import version_text
 
@@ -51,11 +51,13 @@ def _flat_style() -> str:
         "QProgressBar {"
         f" background-color: {ground};"
         f" border: 1px solid {line};"
+        " border-radius: 4px;"
         " min-height: 8px;"
         " max-height: 8px;"
         "}"
         "QProgressBar::chunk {"
         f" background-color: {accent};"
+        " border-radius: 4px;"
         "}"
     )
 
@@ -515,6 +517,7 @@ class SettingsPage(QWidget):
     def _heading(self, object_name: str, text: str) -> QLabel:
         label = QLabel(text, self)
         label.setWordWrap(True)
+        label.setFont(ui_font(16, weight=QFont.Weight.DemiBold))
         _name(label, object_name, text)
         return label
 

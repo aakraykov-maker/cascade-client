@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QFileInfo, QObject, QSize, Qt
 from PySide6.QtGui import QFont, QGuiApplication, QKeyEvent
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QFileIconProvider,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
@@ -33,11 +35,12 @@ def _text(key: str) -> str:
 
 def _direct_qss() -> str:
     """Segment, list, and checkbox rules. Every color is a TOKENS value."""
-    ground = TOKENS["ground"]
-    ink = TOKENS["ink"]
+    surface = TOKENS["surface"]
+    text = TOKENS["text"]
     muted = TOKENS["muted"]
-    line = TOKENS["line"]
-    accent = TOKENS["accent"]
+    active = TOKENS["active"]
+    border = TOKENS["border"]
+    focus = TOKENS["focus"]
     return qss() + f"""
 QPushButton#bypassPrograms,
 QPushButton#bypassSites,
@@ -45,21 +48,23 @@ QPushButton#bypassIps,
 QPushButton#addProgram,
 QPushButton#bypassAdd,
 QPushButton#bypassRemove {{
-    min-height: 44px;
+    min-height: 40px;
     padding: 8px 12px;
+    border-radius: 10px;
 }}
 QPushButton#bypassPrograms,
 QPushButton#bypassSites,
 QPushButton#bypassIps {{
     color: {muted};
-    background-color: {ground};
-    border: 1px solid {line};
+    background-color: {surface};
+    border: 1px solid {border};
 }}
 QPushButton#bypassPrograms:checked,
 QPushButton#bypassSites:checked,
 QPushButton#bypassIps:checked {{
-    color: {ink};
-    border: 1px solid {accent};
+    color: {text};
+    background-color: {active};
+    border: 1px solid {border};
 }}
 QPushButton#bypassPrograms:focus,
 QPushButton#bypassSites:focus,
@@ -68,34 +73,15 @@ QPushButton#addProgram:focus,
 QPushButton#bypassAdd:focus,
 QPushButton#bypassRemove:focus,
 QLineEdit#bypassEntry:focus {{
-    border: 1px solid {accent};
-}}
-QPushButton:pressed {{
-    background-color: {line};
-}}
-QListWidget {{
-    background-color: {ground};
-    color: {ink};
-    border: 1px solid {line};
-    outline: none;
-}}
-QListWidget::item {{
-    padding: 8px;
-}}
-QListWidget::item:selected {{
-    background-color: {line};
-    color: {ink};
-}}
-QListWidget:focus {{
-    border: 1px solid {accent};
+    border: 1px solid {focus};
 }}
 QCheckBox#lanDirect {{
     min-height: 44px;
     spacing: 8px;
-    color: {ink};
+    color: {text};
 }}
 QCheckBox#lanDirect:focus {{
-    color: {accent};
+    color: {focus};
 }}
 """
 
@@ -141,6 +127,7 @@ class DirectPage(QWidget):
         self.controller = controller
         self._lan_flag = lan_flag
         self._segment = "programs"
+        self._file_icons = QFileIconProvider()
         self.setObjectName("directPage")
         self.setStyleSheet(_direct_qss())
 
@@ -211,7 +198,7 @@ class DirectPage(QWidget):
         self._lan_hint.setProperty("role", "muted")
 
         segments = QHBoxLayout()
-        segments.setSpacing(0)
+        segments.setSpacing(4)
         segments.setContentsMargins(0, 0, 0, 0)
         segments.addWidget(self._programs)
         segments.addWidget(self._sites)
@@ -225,7 +212,7 @@ class DirectPage(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(8)
+        root.setSpacing(12)
         root.addWidget(self._title)
         root.addLayout(segments)
         root.addWidget(self._hint)
@@ -362,6 +349,7 @@ class DirectPage(QWidget):
         widget.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
         widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        widget.setIconSize(QSize(20, 20))
         return widget
 
     def _install_paste(self, entry: QLineEdit) -> None:
@@ -412,10 +400,16 @@ class DirectPage(QWidget):
 
     def _fill(self, widget: QListWidget, items: list[str]) -> None:
         widget.clear()
+        programs = widget is self._program_list
         for item in items:
             text = str(item).strip()
-            if text:
-                widget.addItem(text)
+            if not text:
+                continue
+            if programs:
+                row = QListWidgetItem(self._file_icons.icon(QFileInfo(text)), text)
+            else:
+                row = QListWidgetItem(text)
+            widget.addItem(row)
         self._sync_empty()
 
     def _current_text(self, widget: QListWidget) -> str:

@@ -64,6 +64,7 @@ a = Analysis(
         'qt_power',
         'qt_paste',
         'qt_tokens',
+        'qt_icons',
         'qt_flags',
         *nacl_hidden,
         *cffi_hidden,

@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from connection import format_session_line, format_speed_line
 from i18n import t
+from qt_icons import icon_pixmap
 from qt_power import PowerButton, status_key
-from qt_tokens import TOKENS
+from qt_tokens import TOKENS, ui_font
 from store import get_language
 
 _CONNECT_STATES = frozenset({"off", "on", "connecting", "stopping", "switching"})
-_TEXT_WIDTH = 360
 
 
 def reach_role(*, ok: bool, connecting: bool) -> str:
@@ -30,20 +30,19 @@ def _apply_role(widget: QWidget, role: str) -> None:
     style = widget.style()
     style.unpolish(widget)
     style.polish(widget)
+    font = getattr(widget, "_ui_font", None)
+    if isinstance(font, QFont):
+        widget.setFont(font)
     widget.update()
 
 
-def _label(name: str, text: str, *, role: str, bold: bool = False) -> QLabel:
+def _label(name: str, text: str, *, role: str, font: QFont, align: Qt.AlignmentFlag) -> QLabel:
     label = QLabel(text)
     label.setObjectName(name)
     label.setAccessibleName(text)
-    label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+    label.setAlignment(align)
     label.setWordWrap(True)
-    label.setFixedWidth(_TEXT_WIDTH)
-    font = QFont("Segoe UI")
-    font.setPixelSize(16 if bold or role == "" else 14)
-    if bold:
-        font.setWeight(QFont.Weight.DemiBold)
+    label._ui_font = font
     label.setFont(font)
     _apply_role(label, role)
     return label
@@ -81,7 +80,7 @@ class ReachDot(QWidget):
 
 
 class HomePage(QWidget):
-    """Power button, reach dot, and the lines under them. No connect timer."""
+    """Power control, state, route, stats, and the current server. No connect timer."""
 
     def __init__(self, controller: object, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -97,6 +96,25 @@ class HomePage(QWidget):
         self._traffic_numbers: tuple[int, int, int, int, int] | None = (0, 0, 0, 0, 0)
         self._config_name = ""
 
+        self.notice = QFrame(self)
+        self.notice.setObjectName("noticeSlot")
+        self.notice.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        notice_row = QHBoxLayout(self.notice)
+        notice_row.setContentsMargins(12, 8, 12, 8)
+        notice_row.setSpacing(8)
+        self._notice_icon = QLabel(self.notice)
+        self._notice_icon.setFixedSize(16, 16)
+        self._notice_icon.setPixmap(icon_pixmap("circle-alert", TOKENS["muted"], 16))
+        self.detailLabel = _label(
+            "detailLabel",
+            "",
+            role="muted",
+            font=ui_font(14),
+            align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        )
+        notice_row.addWidget(self._notice_icon, 0, Qt.AlignmentFlag.AlignTop)
+        notice_row.addWidget(self.detailLabel, 1)
+
         self._holder = QWidget(self)
         self._holder.setFixedSize(196, 196)
         self.power = PowerButton(
@@ -106,40 +124,100 @@ class HomePage(QWidget):
             on_hover=self._on_hover,
         )
         self.power.setGeometry(0, 0, 196, 196)
-        self.reachDot = ReachDot(self._holder)
-        self.reachDot.move(174, 22)
 
-        lang = self._lang()
-        self.statusLabel = _label("statusLabel", t("status_off", lang), role="", bold=True)
-        self.detailLabel = _label("detailLabel", "", role="muted")
-        self.speedLabel = _label("speedLabel", format_speed_line(0, 0, lang), role="")
+        center = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop
+        self.statusLabel = _label(
+            "statusLabel",
+            t("status_off", self._lang()),
+            role="",
+            font=ui_font(24, weight=QFont.Weight.DemiBold),
+            align=center,
+        )
+        self.sublineLabel = _label(
+            "sublineLabel",
+            t("subtitle", self._lang()),
+            role="muted",
+            font=ui_font(14),
+            align=center,
+        )
+        self.routeLabel = _label(
+            "routeLabel",
+            "",
+            role="muted",
+            font=ui_font(14),
+            align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        )
+        self.speedLabel = _label(
+            "speedLabel",
+            format_speed_line(0, 0, self._lang()),
+            role="",
+            font=ui_font(16, tabular=True),
+            align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        )
         self.sessionLabel = _label(
             "sessionLabel",
-            format_session_line(0, 0, 0, lang),
+            format_session_line(0, 0, 0, self._lang()),
             role="muted",
+            font=ui_font(14, tabular=True),
+            align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
         )
-        self.configNameLabel = _label("configNameLabel", t("no_config", lang), role="muted")
+
+        self.statsStrip = QFrame(self)
+        self.statsStrip.setObjectName("statsStrip")
+        self.statsStrip.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        stats = QVBoxLayout(self.statsStrip)
+        stats.setContentsMargins(16, 12, 16, 12)
+        stats.setSpacing(4)
+        stats.addWidget(self.speedLabel)
+        stats.addWidget(self.sessionLabel)
+
+        self.serverRow = QFrame(self)
+        self.serverRow.setObjectName("serverRow")
+        self.serverRow.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        row = QHBoxLayout(self.serverRow)
+        row.setContentsMargins(12, 12, 12, 12)
+        row.setSpacing(12)
+        self._server_mark = QLabel(self.serverRow)
+        self._server_mark.setFixedSize(16, 16)
+        self._server_mark.setPixmap(icon_pixmap("server", TOKENS["muted"], 16))
+        self.configNameLabel = _label(
+            "configNameLabel",
+            t("no_config", self._lang()),
+            role="",
+            font=ui_font(16, weight=QFont.Weight.DemiBold),
+            align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        )
+        self.reachDot = ReachDot(self.serverRow)
+        row.addWidget(self._server_mark, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.configNameLabel, 1)
+        row.addWidget(self.reachDot, 0, Qt.AlignmentFlag.AlignVCenter)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 10, 24, 16)
+        layout.setContentsMargins(16, 12, 16, 16)
         layout.setSpacing(0)
-        layout.addWidget(self._holder, 0, Qt.AlignmentFlag.AlignHCenter)
-        layout.addSpacing(4)
-        layout.addWidget(self.statusLabel, 0, Qt.AlignmentFlag.AlignHCenter)
-        layout.addSpacing(2)
-        layout.addWidget(self.detailLabel, 0, Qt.AlignmentFlag.AlignHCenter)
-        layout.addSpacing(6)
-        layout.addWidget(self.speedLabel, 0, Qt.AlignmentFlag.AlignHCenter)
-        layout.addSpacing(2)
-        layout.addWidget(self.sessionLabel, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self.notice)
         layout.addSpacing(12)
-        layout.addWidget(self.configNameLabel, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self._holder, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addSpacing(12)
+        layout.addWidget(self.statusLabel)
+        layout.addSpacing(4)
+        layout.addWidget(self.sublineLabel)
+        layout.addSpacing(12)
+        layout.addWidget(self.routeLabel)
+        layout.addSpacing(8)
+        layout.addWidget(self.statsStrip)
+        layout.addSpacing(8)
+        layout.addWidget(self.serverRow)
         layout.addStretch(1)
 
         self._apply_button()
         self._apply_status()
         self._apply_reach()
         self._apply_names()
+        self._apply_subline()
+        self._apply_config()
+        self._notice_slot = self._measure_notice_slot()
+        self._apply_notice()
 
     def _lang(self) -> str:
         return get_language()
@@ -174,7 +252,7 @@ class HomePage(QWidget):
         key = status_key(self._connect_state, stop_noted=self._stop_noted)
         self._set_text(self.statusLabel, t(key, lang))
         if self._connect_state == "on":
-            role = "ok"
+            role = "reach"
         elif self._connect_state in {"connecting", "stopping", "switching"}:
             role = "wait"
         else:
@@ -196,11 +274,45 @@ class HomePage(QWidget):
     def _apply_detail_role(self) -> None:
         if self._detail_kind == "error":
             role = "bad"
+            mark = TOKENS["negative"]
         elif self._detail_kind == "ok":
             role = "ok"
+            mark = TOKENS["positive"]
         else:
             role = "muted"
+            mark = TOKENS["muted"]
         _apply_role(self.detailLabel, role)
+        self._notice_icon.setPixmap(icon_pixmap("circle-alert", mark, 16))
+        kind = self._detail_kind if self._detail_kind in {"error", "ok"} else ""
+        self.notice.setProperty("kind", kind)
+        style = self.notice.style()
+        style.unpolish(self.notice)
+        style.polish(self.notice)
+
+    def _measure_notice_slot(self) -> int:
+        """Height of one notice line, including the row padding."""
+        margins = self.notice.layout().contentsMargins()
+        line = max(self._notice_icon.height(), self.detailLabel.fontMetrics().height())
+        return line + margins.top() + margins.bottom()
+
+    def _apply_notice(self) -> None:
+        """Keep the notice's height when the text is empty so the power button stays put."""
+        filled = bool(self.detailLabel.text().strip())
+        self._notice_icon.setVisible(filled)
+        self.detailLabel.setVisible(filled)
+        self.notice.setVisible(True)
+        if filled:
+            self.notice.setMinimumHeight(self._notice_slot)
+            self.notice.setMaximumHeight(16777215)
+        else:
+            self.notice.setFixedHeight(self._notice_slot)
+        self.notice.setProperty("empty", "false" if filled else "true")
+        style = self.notice.style()
+        style.unpolish(self.notice)
+        style.polish(self.notice)
+
+    def _apply_subline(self) -> None:
+        self._set_text(self.sublineLabel, t("subtitle", self._lang()))
 
     def _show_formatted_traffic(self) -> None:
         numbers = self._traffic_numbers
@@ -214,25 +326,36 @@ class HomePage(QWidget):
             format_session_line(sess_down, sess_up, seconds, lang),
         )
 
-    def _apply_config(self) -> None:
+    def _server_name(self) -> str:
         lang = self._lang()
-        shown = self._config_name.strip() or t("no_config", lang)
-        self._set_text(self.configNameLabel, shown)
+        return self._config_name.strip() or t("no_config", lang)
+
+    def _apply_route(self) -> None:
+        lang = self._lang()
+        text = t("route_line", lang).replace("{name}", self._server_name())
+        self._set_text(self.routeLabel, text)
+
+    def _apply_config(self) -> None:
+        self._set_text(self.configNameLabel, self._server_name())
+        self._apply_route()
 
     def _apply_names(self) -> None:
         self.setAccessibleName(t("nav_home", self._lang()))
 
     def retranslate(self) -> None:
         self._apply_status()
+        self._apply_subline()
         self._apply_detail_role()
         self._show_formatted_traffic()
         self._apply_config()
         self._apply_names()
+        self._apply_notice()
 
     def set_detail(self, text: str, *, kind: str = "") -> None:
         self._detail_kind = kind
         self._set_text(self.detailLabel, text)
         self._apply_detail_role()
+        self._apply_notice()
 
     def set_traffic(self, speed: str, session: str) -> None:
         self._traffic_numbers = None

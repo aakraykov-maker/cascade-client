@@ -9,12 +9,13 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 try:
     from PySide6.QtCore import QBuffer, QIODevice
-    from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QWidget
 except ImportError as exc:
     raise SystemExit(f"PySide6 import failed: {exc}") from exc
 
 from i18n import t
 from qt_tray import TrayIcon, tray_entries
+from qt_ui import CascadeQtUI
 
 ROOT = Path(__file__).resolve().parent
 
@@ -43,6 +44,60 @@ def row_keys(icon: TrayIcon) -> list[str]:
     menu.aboutToShow.emit()
     rows = [str(action.data()) for action in menu.actions() if not action.isSeparator()]
     return rows
+
+
+class _Shell:
+    """Not a Controller. No helper and no network."""
+
+    def __init__(self) -> None:
+        self.settings: dict = {}
+
+    def _post_ui(self, callback) -> None:
+        callback()
+
+    def on_connect_press(self) -> None:
+        return None
+
+    def on_connect_release(self) -> None:
+        return None
+
+
+def shell_updates_icon(app: QApplication) -> None:
+    """The live shell must repaint the tray when the connection changes."""
+    del app
+    host = QWidget()
+    tray = TrayIcon(
+        lambda: None,
+        lambda: None,
+        lambda: None,
+        language=lambda: "ru",
+    )
+    host._qt_tray = tray
+    ui = CascadeQtUI(host, _Shell(), skip_update=True)
+    off_png = png_bytes(tray)
+    ui.draw_connect("on")
+    expect(tray._tunnel_up is True and tray._busy is False and tray._stopping is False, "shell did not call set_state")
+    expect(tray._problem is False, "up tunnel is not a problem")
+    on_png = png_bytes(tray)
+    expect(on_png != off_png, "shell left the tray icon unchanged")
+    ui.set_detail("detail", kind="error")
+    expect(tray._problem is False, "problem while the tunnel is up")
+    expect(png_bytes(tray) == on_png, "up tunnel keeps the ok dot when the detail is an error")
+    ui.draw_connect("off")
+    expect(tray._tunnel_up is False and tray._problem is True, "error while down")
+    problem_png = png_bytes(tray)
+    expect(problem_png != off_png, "problem dot did not change the icon")
+    ui.draw_connect("connecting")
+    expect(tray._busy is True and tray._stopping is False and tray._tunnel_up is False, "connecting flags")
+    expect(png_bytes(tray) != problem_png, "connecting icon did not change")
+    ui.draw_connect("switching")
+    expect(tray._busy is True and tray._tunnel_up is False and tray._stopping is False, "switching uses the busy branch")
+    ui.show_stop_in_progress(clicked=True)
+    expect(tray._stopping is True and tray._tunnel_up is False, "stopping flags")
+    expect(row_keys(tray) == keys(False, False, True), "shell menu follows stopping")
+    ui.set_detail("", kind="")
+    ui.draw_connect(False)
+    expect(tray._problem is False and png_bytes(tray) == off_png, "cleared detail returns the off icon")
 
 
 def main() -> int:
@@ -131,6 +186,8 @@ def main() -> int:
     expect(row_keys(icon) == on, "menu rebuilds to on")
     icon.set_state(tunnel_up=False, busy=False, stopping=True)
     expect(row_keys(icon) == stopping, "menu rebuilds to stopping")
+
+    shell_updates_icon(app)
 
     print("off", off)
     print("connecting", connecting)

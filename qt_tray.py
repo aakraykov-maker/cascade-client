@@ -9,7 +9,7 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 from i18n import DEFAULT_LANG, t
-from qt_tokens import TOKENS
+from qt_tokens import TOKENS, floating_shadow
 
 _ACTION_OPEN = "open"
 _ACTION_TOGGLE = "toggle"
@@ -40,13 +40,16 @@ def tray_entries(*, tunnel_up: bool, busy: bool, stopping: bool) -> list[tuple[s
     ]
 
 
-def _dot_color(*, tunnel_up: bool, busy: bool, stopping: bool) -> QColor:
+def _dot_color(*, tunnel_up: bool, busy: bool, stopping: bool, problem: bool) -> QColor:
+    """Off is faint, connecting is blue, on is cyan, a problem is negative."""
     if tunnel_up:
-        name = "ok"
+        name = "cyan"
     elif busy or stopping:
-        name = "wait"
+        name = "blue"
+    elif problem:
+        name = "negative"
     else:
-        name = "muted"
+        name = "faint"
     return QColor(TOKENS[name])
 
 
@@ -81,9 +84,20 @@ def _paint_mark(size: int, ink: QColor, dot: QColor) -> QPixmap:
     return pixmap
 
 
-def build_tray_icon(*, tunnel_up: bool, busy: bool, stopping: bool) -> QIcon:
-    ink = QColor(TOKENS["ink"])
-    dot = _dot_color(tunnel_up=tunnel_up, busy=busy, stopping=stopping)
+def build_tray_icon(
+    *,
+    tunnel_up: bool,
+    busy: bool,
+    stopping: bool,
+    problem: bool = False,
+) -> QIcon:
+    ink = QColor(TOKENS["text"])
+    dot = _dot_color(
+        tunnel_up=tunnel_up,
+        busy=busy,
+        stopping=stopping,
+        problem=problem,
+    )
     icon = QIcon()
     for size in (16, 20, 24, 32):
         icon.addPixmap(_paint_mark(size, ink, dot))
@@ -91,35 +105,39 @@ def build_tray_icon(*, tunnel_up: bool, busy: bool, stopping: bool) -> QIcon:
 
 
 def _menu_qss() -> str:
-    ground = TOKENS["ground"]
-    ink = TOKENS["ink"]
-    muted = TOKENS["muted"]
-    line = TOKENS["line"]
+    raised = TOKENS["raised"]
+    text = TOKENS["text"]
+    faint = TOKENS["faint"]
+    border = TOKENS["border"]
+    active = TOKENS["active"]
+    rule = TOKENS["rule"]
     return f"""
 QMenu {{
-    background-color: {ground};
-    color: {ink};
-    border: 1px solid {line};
-    font-family: "Segoe UI";
+    background-color: {raised};
+    color: {text};
+    border: 1px solid {border};
+    border-radius: 12px;
+    font-family: "Segoe UI Variable", "Segoe UI";
     font-size: 14px;
-    padding: 4px 0;
+    padding: 4px;
 }}
 QMenu::item {{
-    padding: 6px 18px;
+    padding: 8px 16px;
+    border-radius: 8px;
     background-color: transparent;
-    color: {ink};
+    color: {text};
 }}
 QMenu::item:selected {{
-    background-color: {line};
-    color: {ink};
+    background-color: {active};
+    color: {text};
 }}
 QMenu::item:disabled {{
-    color: {muted};
+    color: {faint};
     background-color: transparent;
 }}
 QMenu::separator {{
     height: 1px;
-    background-color: {line};
+    background-color: {rule};
     margin: 4px 8px;
 }}
 """
@@ -149,22 +167,33 @@ class TrayIcon(QSystemTrayIcon):
         self._tunnel_up = False
         self._busy = False
         self._stopping = False
+        self._problem = False
         self._menu = QMenu()
         self._menu.setStyleSheet(_menu_qss())
+        floating_shadow(self._menu)
         self._menu.aboutToShow.connect(self._fill_menu)
         self.setContextMenu(self._menu)
         self.activated.connect(self._on_activated)
         self.set_state(tunnel_up=False, busy=False, stopping=False)
 
-    def set_state(self, *, tunnel_up: bool, busy: bool, stopping: bool) -> None:
+    def set_state(
+        self,
+        *,
+        tunnel_up: bool,
+        busy: bool,
+        stopping: bool,
+        problem: bool = False,
+    ) -> None:
         self._tunnel_up = bool(tunnel_up)
         self._busy = bool(busy)
         self._stopping = bool(stopping)
+        self._problem = bool(problem)
         self.setIcon(
             build_tray_icon(
                 tunnel_up=self._tunnel_up,
                 busy=self._busy,
                 stopping=self._stopping,
+                problem=self._problem,
             )
         )
         header = tray_entries(
