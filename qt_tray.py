@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
+from pathlib import Path
 
-from PySide6.QtCore import QObject, QPointF, Qt
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QObject, QPointF, QSize, Qt
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 from i18n import DEFAULT_LANG, t
@@ -53,31 +55,73 @@ def _dot_color(*, tunnel_up: bool, busy: bool, stopping: bool, problem: bool) ->
     return QColor(TOKENS[name])
 
 
-def _chevron(painter: QPainter, unit: float, ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> None:
-    painter.drawLine(QPointF(ax * unit, ay * unit), QPointF(bx * unit, by * unit))
-    painter.drawLine(QPointF(bx * unit, by * unit), QPointF(cx * unit, cy * unit))
+def _install_root() -> Path:
+    """Same roots as the window icon: bundled tree, else the exe, else this folder."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled = Path(meipass)
+            if (bundled / "bin" / "sing-box.exe").is_file():
+                return bundled
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
 
 
-def _paint_mark(size: int, ink: QColor, dot: QColor) -> QPixmap:
-    """Two chevrons in ink, plus a state dot. Drawn to stay readable at 16px."""
-    unit = size / 16.0
+def _program_icon() -> QIcon | None:
+    """The title-bar / exe icon. No drawn substitute."""
+    path = _install_root() / "assets" / "cascade.ico"
+    if not path.is_file():
+        return None
+    icon = QIcon(str(path))
+    if icon.isNull():
+        return None
+    return icon
+
+
+def _base_pixmap(icon: QIcon, size: int) -> QPixmap:
+    """One native frame at this pixel size. 16 and 32 come from the ico itself."""
+    frames = [edge.width() for edge in icon.availableSizes() if edge.width() == edge.height() and edge.width() > 0]
+    if size in frames:
+        pixmap = icon.pixmap(QSize(size, size), 1.0)
+        pixmap.setDevicePixelRatio(1.0)
+        if pixmap.width() == size and pixmap.height() == size:
+            return pixmap
+    larger = [edge for edge in frames if edge > size]
+    source = min(larger) if larger else (max(frames) if frames else size)
+    pixmap = icon.pixmap(QSize(source, source), 1.0)
+    pixmap.setDevicePixelRatio(1.0)
+    if pixmap.width() == size and pixmap.height() == size:
+        return pixmap
+    scaled = QPixmap(size, size)
+    scaled.setDevicePixelRatio(1.0)
+    scaled.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(scaled)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.drawPixmap(0, 0, size, size, pixmap)
+    finally:
+        painter.end()
+    return scaled
+
+
+def _paint_mark(size: int, dot: QColor) -> QPixmap:
+    """Program icon plus a state dot in the empty corner. Native pixels, no upscale."""
     pixmap = QPixmap(size, size)
+    pixmap.setDevicePixelRatio(1.0)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     try:
+        program = _program_icon()
+        if program is not None:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+            painter.drawPixmap(0, 0, _base_pixmap(program, size))
+        unit = size / 16.0
+        radius = max(3.0, 3.225 * unit)
+        margin = 0.75 * unit
+        center = size - margin - radius
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(ink)
-        pen.setWidthF(max(1.75, 1.65 * unit))
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        _chevron(painter, unit, 2, 4, 7, 8, 2, 12)
-        _chevron(painter, unit, 6, 4, 11, 8, 6, 12)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(dot)
-        radius = max(2.0, 2.15 * unit)
-        center = 13.15 * unit
         painter.drawEllipse(QPointF(center, center), radius, radius)
     finally:
         painter.end()
@@ -91,7 +135,6 @@ def build_tray_icon(
     stopping: bool,
     problem: bool = False,
 ) -> QIcon:
-    ink = QColor(TOKENS["text"])
     dot = _dot_color(
         tunnel_up=tunnel_up,
         busy=busy,
@@ -100,7 +143,7 @@ def build_tray_icon(
     )
     icon = QIcon()
     for size in (16, 20, 24, 32):
-        icon.addPixmap(_paint_mark(size, ink, dot))
+        icon.addPixmap(_paint_mark(size, dot))
     return icon
 
 
@@ -148,7 +191,7 @@ def _default_language() -> str:
 
 
 class TrayIcon(QSystemTrayIcon):
-    """Monochrome mark plus a state dot. The menu is rebuilt each time it opens."""
+    """Program icon plus a state dot. The menu is rewritten whenever the state changes."""
 
     def __init__(
         self,
@@ -202,6 +245,7 @@ class TrayIcon(QSystemTrayIcon):
             stopping=self._stopping,
         )[0][0]
         self.setToolTip(t(header, self._language()))
+        self._fill_menu()
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (

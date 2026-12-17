@@ -4,9 +4,17 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
-from PySide6.QtGui import QShowEvent
-from PySide6.QtWidgets import QCheckBox, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer
+from PySide6.QtGui import QResizeEvent, QShowEvent
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QStyle,
+    QStyleOptionTab,
+    QTabBar,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 import update_flow
 import version
@@ -39,6 +47,9 @@ _WINDOW_W = 400
 _WINDOW_H = 640
 _WINDOW_MIN_W = 380
 _WINDOW_MIN_H = 600
+_TAB_FONT_FULL = 14
+_TAB_FONT_STEPS = (14, 12, 11, 10)
+_TAB_ICON_PX = 16
 
 
 def _t(key: str) -> str:
@@ -93,6 +104,109 @@ def _write_check(box: QCheckBox, value: bool) -> None:
     box.unblockSignals()
 
 
+class EqualTabBar(QTabBar):
+    """Four equal tabs. A narrow share drops the icon and padding, then the type size."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("mainTabBar")
+        self.setDocumentMode(True)
+        self.setExpanding(True)
+        self.setUsesScrollButtons(False)
+        self.setElideMode(Qt.TextElideMode.ElideRight)
+        self.setDrawBase(False)
+        self.setFont(ui_font(_TAB_FONT_FULL))
+        self._fit_key: tuple[int, tuple[str, ...]] | None = None
+        self._applying = False
+
+    def tabSizeHint(self, index: int) -> QSize:
+        hint = QTabBar.tabSizeHint(self, index)
+        count = self.count()
+        if count <= 0 or self.width() <= 0:
+            return hint
+        base = self.width() // count
+        extra = self.width() % count
+        hint.setWidth(base + (1 if index < extra else 0))
+        return hint
+
+    def minimumTabSizeHint(self, index: int) -> QSize:
+        hint = QTabBar.minimumTabSizeHint(self, index)
+        hint.setWidth(1)
+        return hint
+
+    def tabInserted(self, index: int) -> None:
+        super().tabInserted(index)
+        self._fit_key = None
+        self._apply_fit()
+
+    def tabRemoved(self, index: int) -> None:
+        super().tabRemoved(index)
+        self._fit_key = None
+        self._apply_fit()
+
+    def refresh_fit(self) -> None:
+        """Remeasure labels after a language change."""
+        self._fit_key = None
+        self._apply_fit()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._apply_fit()
+
+    def _apply_fit(self) -> None:
+        count = self.count()
+        if self._applying or count <= 0 or self.width() <= 0:
+            return
+        labels = tuple(self.tabText(index) for index in range(count))
+        key = (self.width(), labels)
+        if key == self._fit_key:
+            return
+        self._applying = True
+        try:
+            self._install(_TAB_FONT_FULL, compact=False)
+            if self._labels_fit():
+                self._fit_key = key
+                return
+            for px in _TAB_FONT_STEPS:
+                self._install(px, compact=True)
+                if self._labels_fit():
+                    self._fit_key = key
+                    return
+            self._install(_TAB_FONT_STEPS[-1], compact=True)
+            self._fit_key = key
+        finally:
+            self._applying = False
+
+    def _install(self, px: int, *, compact: bool) -> None:
+        if compact:
+            sheet = (
+                f"QTabBar {{ font-size: {px}px; }}"
+                f"QTabBar::tab {{ padding: 0 0px; font-size: {px}px; }}"
+            )
+            icon = QSize(0, 0)
+        else:
+            sheet = ""
+            icon = QSize(_TAB_ICON_PX, _TAB_ICON_PX)
+        if self.styleSheet() != sheet:
+            self.setStyleSheet(sheet)
+        if self.iconSize() != icon:
+            self.setIconSize(icon)
+        if self.font().pixelSize() != px:
+            self.setFont(ui_font(px))
+
+    def _labels_fit(self) -> bool:
+        metrics = self.fontMetrics()
+        for index in range(self.count()):
+            option = QStyleOptionTab()
+            self.initStyleOption(option, index)
+            rect = self.style().subElementRect(QStyle.SubElement.SE_TabBarTabText, option, self)
+            text = self.tabText(index)
+            shown = metrics.elidedText(text, Qt.TextElideMode.ElideRight, max(0, rect.width()))
+            if shown != text:
+                return False
+        return True
+
+
 class CascadeQtUI(QWidget):
     """Shell around home, servers, direct, and settings."""
 
@@ -137,9 +251,10 @@ class CascadeQtUI(QWidget):
 
         self.tabs = QTabWidget(self)
         self.tabs.setObjectName("mainTabs")
+        self.tabs.setTabBar(EqualTabBar(self.tabs))
         self.tabs.setDocumentMode(True)
-        self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
-        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.TextElideMode.ElideRight)
+        self.tabs.setUsesScrollButtons(False)
         pages = (self.home, self.servers, self.direct, self.settings_page)
         for page, key in zip(pages, _TAB_KEYS, strict=True):
             self.tabs.addTab(page, _nav_label(key))
@@ -214,6 +329,9 @@ class CascadeQtUI(QWidget):
         self.servers.retranslate()
         self.direct.retranslate()
         self.settings_page.retranslate()
+        bar = self.tabs.tabBar()
+        if isinstance(bar, EqualTabBar):
+            bar.refresh_fit()
         numbers = self._traffic_numbers
         if numbers is not None:
             self.set_traffic_values(*numbers)

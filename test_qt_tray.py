@@ -42,8 +42,21 @@ def row_keys(icon: TrayIcon) -> list[str]:
     menu = icon.contextMenu()
     expect(menu is not None, "context menu")
     menu.aboutToShow.emit()
-    rows = [str(action.data()) for action in menu.actions() if not action.isSeparator()]
-    return rows
+    return _action_keys(icon)
+
+
+def _action_keys(icon: TrayIcon) -> list[str]:
+    menu = icon.contextMenu()
+    expect(menu is not None, "context menu")
+    return [str(action.data()) for action in menu.actions() if not action.isSeparator()]
+
+
+def _toggle_text(icon: TrayIcon) -> str:
+    menu = icon.contextMenu()
+    expect(menu is not None, "context menu")
+    rows = [action for action in menu.actions() if not action.isSeparator()]
+    expect(len(rows) >= 3, "toggle row")
+    return rows[2].text()
 
 
 class _Shell:
@@ -63,9 +76,10 @@ class _Shell:
 
 
 def shell_updates_icon(app: QApplication) -> None:
-    """The live shell must repaint the tray when the connection changes."""
+    """A hidden shell told the tunnel is up must leave the off action."""
     del app
     host = QWidget()
+    host.resize(400, 640)
     tray = TrayIcon(
         lambda: None,
         lambda: None,
@@ -74,9 +88,18 @@ def shell_updates_icon(app: QApplication) -> None:
     )
     host._qt_tray = tray
     ui = CascadeQtUI(host, _Shell(), skip_update=True)
+    host.show()
+    host.hide()
+    expect(not host.isVisible(), "shell is hidden")
+    expect(tray._tunnel_up is False and _action_keys(tray)[2] == "tray_connect", "hidden shell starts on connect")
+    expect(_toggle_text(tray) == t("tray_connect", "ru"), "disconnected label")
     off_png = png_bytes(tray)
     ui.draw_connect("on")
     expect(tray._tunnel_up is True and tray._busy is False and tray._stopping is False, "shell did not call set_state")
+    expect(_action_keys(tray)[2] == "tray_disconnect", "connected menu still says connect")
+    expect("tray_connect" not in _action_keys(tray), "connected menu kept the connect action")
+    expect(_toggle_text(tray) == t("tray_disconnect", "ru"), "connected label")
+    expect(tray.toolTip() == t("status_on", "ru"), "connected tooltip")
     expect(tray._problem is False, "up tunnel is not a problem")
     on_png = png_bytes(tray)
     expect(on_png != off_png, "shell left the tray icon unchanged")
@@ -97,6 +120,10 @@ def shell_updates_icon(app: QApplication) -> None:
     expect(row_keys(tray) == keys(False, False, True), "shell menu follows stopping")
     ui.set_detail("", kind="")
     ui.draw_connect(False)
+    expect(tray._tunnel_up is False and tray._busy is False and tray._stopping is False, "cleared shell left the tunnel up")
+    expect(_action_keys(tray)[2] == "tray_connect", "disconnected menu does not say connect")
+    expect(_toggle_text(tray) == t("tray_connect", "ru"), "disconnected label after the tunnel drops")
+    expect(tray.toolTip() == t("status_off", "ru"), "disconnected tooltip")
     expect(tray._problem is False and png_bytes(tray) == off_png, "cleared detail returns the off icon")
 
 
@@ -125,6 +152,8 @@ def main() -> int:
     src = ROOT.joinpath("qt_tray.py").read_text(encoding="utf-8")
     expect("SetWindowLongPtrW" not in src, "no SetWindowLongPtrW")
     expect("setContextMenu" in src and "aboutToShow" in src, "menu rebuilds on open")
+    expect("_fill_menu()" in src.split("def set_state", 1)[1].split("def _on_activated", 1)[0], "state writes the menu")
+    expect("cascade.ico" in src and "_chevron" not in src, "tray uses the program icon")
     expect('TOKENS["bad"]' not in src, "quit is not a red row")
     for banned in ("import app", "from app ", "import engine", "from engine", "engine_helper"):
         expect(banned not in src, banned)
