@@ -15,8 +15,7 @@ from PySide6.QtGui import QEnterEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication
 
 import qt_power
-from qt_power import PowerButton, spin_angle, status_key
-from ui import hide_connect_spinner
+from qt_power import PowerButton, hide_connect_spinner, spin_angle, status_key
 
 _ROOT = Path(__file__).resolve().parent
 
@@ -95,7 +94,7 @@ def main() -> int:
     _assert("engine" not in imported, "qt_power imports engine")
     _assert("engine_helper" not in imported, "qt_power imports engine_helper")
     _assert("PySide6" in imported, "qt_power does not import PySide6")
-    _assert("ui" in imported, "qt_power does not import ui")
+    _assert("ui" not in imported, "qt_power does not import ui")
     _assert("qt_tokens" in imported, "qt_power does not import qt_tokens")
     _assert(_inline_imports(source) == [], "import is not at module top")
     text = source.read_text(encoding="utf-8")

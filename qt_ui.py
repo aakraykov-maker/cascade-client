@@ -31,11 +31,9 @@ from qt_servers import ServersPage
 from qt_settings import (
     SettingsPage,
     UpdateOverlay,
-    ask_close_choice as ask_close_choice_dialog,
     ask_exe as ask_exe_dialog,
     ask_update_offer as ask_update_offer_dialog,
     ask_yes as ask_yes_dialog,
-    confirm_vpn_off as confirm_vpn_off_dialog,
     info as show_info,
     save_report as save_report_dialog,
 )
@@ -747,9 +745,3 @@ class CascadeQtUI(QWidget):
 
     def selected_bypass_cidr(self) -> str:
         return self.direct.selected_bypass_cidr()
-
-    def ask_close_choice(self) -> str:
-        return ask_close_choice_dialog(self._window)
-
-    def confirm_vpn_off(self) -> bool:
-        return confirm_vpn_off_dialog(self._window)

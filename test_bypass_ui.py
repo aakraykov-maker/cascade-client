@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import sys
-from tempfile import TemporaryDirectory
 from pathlib import Path
-
-import tkinter as tk
+from tempfile import TemporaryDirectory
 
 import app as appmod
 import i18n
 import store
-from ui import CONTROL_MASK, Switch, VK_V, read_clipboard
 
 REASON_CODES = (
     "bad_label",
@@ -32,133 +28,6 @@ REASON_CODES = (
 def expect(cond: bool, msg: str) -> None:
     if not cond:
         raise SystemExit(f"fail: {msg}")
-
-
-class _Event:
-    def __init__(self, keycode: int = 0, state: int = 0) -> None:
-        self.keycode = keycode
-        self.state = state
-        self.x_root = 0
-        self.y_root = 0
-
-
-class _FakeController:
-    def __init__(self) -> None:
-        self.batches: list[tuple[str, str]] = []
-
-    def connect_lock_active(self) -> bool:
-        return False
-
-    def on_connect_press(self, _event=None) -> None:
-        return None
-
-    def on_connect_release(self, _event=None) -> None:
-        return None
-
-    def import_link(self) -> None:
-        return None
-
-    def add_bypass(self) -> None:
-        return None
-
-    def remove_bypass(self) -> None:
-        return None
-
-    def on_lan_direct(self) -> None:
-        return None
-
-    def on_autostart(self) -> None:
-        return None
-
-    def on_autoconnect(self) -> None:
-        return None
-
-    def refresh_list(self) -> None:
-        return None
-
-    def refresh_bypass(self) -> None:
-        return None
-
-    def repaint_connection(self) -> None:
-        return None
-
-    def add_bypass_batch(self, kind: str, text: str) -> bool:
-        self.batches.append((kind, text))
-        return True
-
-    def remove_bypass_domain(self) -> None:
-        return None
-
-    def remove_bypass_cidr(self) -> None:
-        return None
-
-
-def _walk(widget: tk.Misc):
-    yield widget
-    for child in widget.winfo_children():
-        yield from _walk(child)
-
-
-def _flush(root: tk.Tk) -> None:
-    root.update_idletasks()
-
-
-def test_screen(root: tk.Tk) -> None:
-    saved_argv = sys.argv[:]
-    sys.argv = [*saved_argv, "--selftest"]
-    try:
-        ui = appmod.CascadeUI(root, _FakeController())
-    finally:
-        sys.argv = saved_argv
-    ui._show_settings_section("exceptions")
-    expect(ui._settings_section == "exceptions", "exceptions section id")
-    expect(ui.add_program_btn.cget("text"), "add program button")
-    expect(ui.bypass_seg_programs.cget("text") == i18n.t("bypass_programs", store.get_language()), "programs segment")
-    expect(ui.bypass_seg_sites.cget("text") == i18n.t("bypass_sites", store.get_language()), "sites segment")
-    expect(ui.bypass_seg_ips.cget("text") == i18n.t("bypass_ips", store.get_language()), "ip segment")
-    lan_switches = [item for item in _walk(ui.settings_exceptions) if isinstance(item, Switch)]
-    other_switches = [item for item in _walk(ui.settings_other) if isinstance(item, Switch)]
-    expect(len(lan_switches) == 1, "one switch on exceptions")
-    expect(lan_switches[0].variable is ui.lan_direct_var, "lan var on exceptions")
-    expect(lan_switches[0].command == ui.controller.on_lan_direct, "lan command")
-    expect(all(item.variable is not ui.lan_direct_var for item in other_switches), "lan left other")
-    expect(root.bind("<KeyPress>") == "", "paste not on toplevel key")
-    expect(root.bind("<Control-v>") == "", "paste not on toplevel control-v")
-    expect(root.bind("<Control-V>") == "", "paste not on toplevel control-V")
-    expect(root.bind("<Shift-Insert>") == "", "paste not on toplevel shift-insert")
-    expect(bool(ui.bypass_entry.bind("<KeyPress>")), "paste bound on entry")
-    expect(bool(ui.bypass_entry.bind("<Shift-Insert>")), "shift-insert bound on entry")
-    expect(
-        ui.bypass_entry._bypass_paste_menu.entrycget(0, "label") == i18n.t("paste", store.get_language()),
-        "paste menu label",
-    )
-    ui.lan_direct_var.set(True)
-    ui._show_bypass_segment("sites")
-    ui.rebuild()
-    expect(bool(ui.lan_direct_var.get()), "rebuild keeps lan")
-    expect(ui._bypass_segment == "sites", "rebuild keeps segment")
-    typed = "typed.example"
-    ui.bypass_entry.insert(0, typed)
-    ui.bypass_entry._bypass_on_key(_Event(VK_V, 0))
-    _flush(root)
-    expect(ui.controller.batches == [], "keycode without control does not add")
-    expect(ui.bypass_entry.get() == typed, "rejected key leaves the entry")
-    ui.bypass_entry._bypass_on_key(_Event(VK_V, CONTROL_MASK))
-    ui.bypass_entry._bypass_on_shift_insert(_Event())
-    _flush(root)
-    expect(len(ui.controller.batches) == 1, "one add for the paste burst")
-    expect(ui.controller.batches[0][0] == "sites", "paste uses the sites segment")
-    expect(ui.bypass_entry.get() == typed, "paste does not replace typed text")
-    ui.bypass_entry._bypass_on_shift_insert(_Event())
-    _flush(root)
-    expect(len(ui.controller.batches) == 2, "shift-insert adds once")
-    ui.bypass_entry._bypass_paste_menu.invoke(0)
-    _flush(root)
-    expect(len(ui.controller.batches) == 3, "menu paste adds once")
-    ui._show_bypass_segment("ips")
-    ui.bypass_add_btn.invoke()
-    expect(ui.controller.batches[-1] == ("ips", typed), "add button sends the entry text")
-    expect(ui.bypass_entry.get() == "", "accepted entry text is cleared")
 
 
 class _FakeUI:
@@ -254,24 +123,6 @@ def main() -> int:
     expect(i18n.t("bypass_not_added", "ru") == "Эти строки не добавлены.", "ru reject")
     expect(i18n.t("bypass_not_added", "en") == "Those lines were not added.", "en reject")
     expect(i18n.t("paste", "ru") == "Вставить", "ru paste")
-    root = tk.Tk()
-    root.withdraw()
-    previous = ""
-    try:
-        previous = read_clipboard(root)
-        root.clipboard_clear()
-        root.clipboard_append("example.com, news.example")
-        root.update_idletasks()
-        test_screen(root)
-    finally:
-        try:
-            root.clipboard_clear()
-            if previous:
-                root.clipboard_append(previous)
-                root.update_idletasks()
-        except tk.TclError:
-            pass
-        root.destroy()
     with TemporaryDirectory(prefix="cascade-bypass-ui-") as raw:
         test_batch(Path(raw))
     print("bypass ui tests ok")

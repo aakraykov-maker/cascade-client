@@ -34,7 +34,7 @@ def main() -> int:
             not store.is_admin_vpn_config({"id": "b", "name": "phone", "body": "vless://u@h:1#phone"}),
             "phone config is not admin",
         )
-    src = Path(__file__).with_name("ui.py").read_text(encoding="utf-8")
+    src = Path(__file__).with_name("qt_servers.py").read_text(encoding="utf-8")
     expect("delete_config" in src, "home list has delete control")
     app = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
     expect("def delete_profile" in app, "controller delete")

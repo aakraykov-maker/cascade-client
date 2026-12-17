@@ -25,11 +25,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import version
 from client_log import write_report_zip
 from i18n import t as i18n_t
 from qt_tokens import TOKENS, qss, ui_font
 from store import APP_NAME, get_language, set_language
-from ui import version_text
 
 _UPDATE_MARK = "cascade-update-full-window"
 _STAGES = ("download", "verify", "install", "restart")
@@ -37,6 +37,10 @@ _STAGES = ("download", "verify", "install", "restart")
 
 def t(key: str) -> str:
     return i18n_t(key, get_language())
+
+
+def version_text() -> str:
+    return f"ver. {version.APP_VERSION}"
 
 
 def _flat_style() -> str:
@@ -275,82 +279,6 @@ def ask_exe(parent: QWidget | None = None) -> str:
         f"{t('exe_filter')} (*.exe)",
     )
     return path or ""
-
-
-def close_choice_dialog(parent: QWidget | None = None) -> QDialog:
-    dialog = QDialog(_host(parent))
-    dialog._choice = ""
-    _name(dialog, "closeChoiceDialog", t("close_choice"))
-    dialog.setWindowTitle(APP_NAME)
-    _prepare(dialog)
-    layout = QVBoxLayout(dialog)
-    layout.setContentsMargins(16, 16, 16, 16)
-    layout.setSpacing(16)
-    layout.addWidget(_body_label(dialog, t("close_choice"), "closeChoiceBody"))
-    row = QHBoxLayout()
-    row.addStretch(1)
-    tray_button = _push(dialog, t("close_tray"), "closeChoiceTray")
-    quit_button = _push(dialog, t("close_quit"), "closeChoiceQuit")
-    quit_button.setDefault(True)
-
-    def choose(value: str) -> None:
-        dialog._choice = value
-        dialog.accept()
-
-    def dismiss() -> None:
-        dialog._choice = ""
-
-    tray_button.clicked.connect(lambda: choose("tray"))
-    quit_button.clicked.connect(lambda: choose("quit"))
-    dialog.rejected.connect(dismiss)
-    row.addWidget(tray_button)
-    row.addWidget(quit_button)
-    layout.addLayout(row)
-    return dialog
-
-
-def ask_close_choice(parent: QWidget | None = None) -> str:
-    dialog = close_choice_dialog(parent)
-    dialog.exec()
-    return str(getattr(dialog, "_choice", "") or "")
-
-
-def confirm_vpn_off_dialog(parent: QWidget | None = None) -> QDialog:
-    dialog = QDialog(_host(parent))
-    dialog._yes = False
-    _name(dialog, "vpnOffDialog", t("vpn_off_confirm"))
-    dialog.setWindowTitle(APP_NAME)
-    _prepare(dialog)
-    layout = QVBoxLayout(dialog)
-    layout.setContentsMargins(16, 16, 16, 16)
-    layout.setSpacing(16)
-    layout.addWidget(_body_label(dialog, t("vpn_off_confirm"), "vpnOffBody"))
-    row = QHBoxLayout()
-    row.addStretch(1)
-    cancel_button = _push(dialog, t("cancel"), "vpnOffCancel")
-    quit_button = _push(dialog, t("close_quit"), "vpnOffQuit")
-    quit_button.setDefault(True)
-
-    def accept() -> None:
-        dialog._yes = True
-        dialog.accept()
-
-    def dismiss() -> None:
-        dialog._yes = False
-
-    cancel_button.clicked.connect(dialog.reject)
-    quit_button.clicked.connect(accept)
-    dialog.rejected.connect(dismiss)
-    row.addWidget(cancel_button)
-    row.addWidget(quit_button)
-    layout.addLayout(row)
-    return dialog
-
-
-def confirm_vpn_off(parent: QWidget | None = None) -> bool:
-    dialog = confirm_vpn_off_dialog(parent)
-    dialog.exec()
-    return bool(getattr(dialog, "_yes", False))
 
 
 def about_dialog(parent: QWidget | None = None, path: str | Path | None = None) -> QDialog:

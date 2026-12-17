@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
-import tkinter as tk
 from pathlib import Path
 
 os.environ["CASCADE_SKIP_TUN"] = "1"
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+if "--selftest" not in sys.argv:
+    sys.argv.append("--selftest")
 
+from PySide6.QtWidgets import QApplication
+
+import app as appmod
+import qt_ui
+import store
 from app import (  # noqa: E402
     CONNECT_CANCEL_LOCK_SEC,
     CONNECT_HOLD_FILL_SEC,
@@ -16,7 +24,10 @@ from app import (  # noqa: E402
     CONNECT_HOLD_TOTAL_SEC,
     Controller,
 )
-from ui import hide_connect_spinner  # noqa: E402
+from qt_host import QtWindowHost
+from qt_power import hide_connect_spinner
+from qt_scheduler import QtScheduler
+from qt_ui import CascadeQtUI
 
 ROOT = Path(__file__).resolve().parent
 
@@ -43,16 +54,16 @@ def main() -> int:
         not hide_connect_spinner(lock_active=False, hovering=True),
         "hover without lock keeps spinner",
     )
-    paint_src = ROOT.joinpath("ui.py").read_text(encoding="utf-8")
+    paint_src = ROOT.joinpath("qt_power.py").read_text(encoding="utf-8")
     expect("hide_connect_spinner" in paint_src, "paint uses hover helper")
-    expect("if lock_on:" in paint_src, "lock stays for the rest of lock time")
-    expect("if not hide_connect_spinner" in paint_src, "spinner skipped only on lock hover")
+    expect("if self._lock_on:" in paint_src, "lock stays for the rest of lock time")
+    expect("not self._spinner_hidden()" in paint_src, "spinner skipped only on lock hover")
     app_src = ROOT.joinpath("app.py").read_text(encoding="utf-8")
     expect("--after-update" in app_src, "relaunch skips autoconnect")
-    ui_src = ROOT.joinpath("ui.py").read_text(encoding="utf-8")
-    expect("<ButtonPress-1>" in ui_src, "press starts hold")
-    expect("<ButtonRelease-1>" in ui_src, "release can cancel hold")
-    expect("show_connect_hold_ring" in ui_src, "cursor ring")
+    home_src = ROOT.joinpath("qt_home.py").read_text(encoding="utf-8")
+    expect("on_connect_press" in home_src, "press starts hold")
+    expect("on_connect_release" in home_src, "release can cancel hold")
+    expect("show_connect_hold_ring" in home_src, "cursor ring")
     updater_src = ROOT.joinpath("updater.py").read_text(encoding="utf-8")
     expect("def spawn_detached_self" in updater_src, "payload restarter detaches")
     expect("CREATE_BREAKAWAY_FROM_JOB" in updater_src, "breakaway from old UI job")
@@ -63,8 +74,13 @@ def main() -> int:
     helper_src = ROOT.joinpath("engine_helper.py").read_text(encoding="utf-8")
     expect("stop_engine_images" in helper_src, "close still clears leftover sing-box")
 
-    root = tk.Tk()
-    root.withdraw()
+    store.save_settings = lambda _settings: None  # type: ignore[assignment]
+    qt_ui.save_settings = store.save_settings  # type: ignore[assignment]
+    appmod.save_settings = store.save_settings  # type: ignore[assignment]
+    QApplication.instance() or QApplication([])
+    root = QtWindowHost()
+    root.ui_class = CascadeQtUI
+    root.scheduler_class = QtScheduler
     app = Controller(root)
     cancelled: list[int] = []
 
@@ -113,6 +129,7 @@ def main() -> int:
     app._hold_t0 = time.monotonic() - 3.0
     expect(app._hold_fill() == 1.0, "full at 3s")
 
+    app.sched.cancel_all()
     root.destroy()
     print("connect lock tests ok")
     return 0

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 import ctypes
 import json
 import subprocess
@@ -30,7 +34,7 @@ from engine import (
     write_runtime_config,
 )
 from i18n import t
-from ui import version_text
+from qt_settings import version_text
 from version import APP_VERSION, is_newer
 
 
@@ -200,11 +204,16 @@ def main() -> int:
     )
     expect("10.0.0.0/8" in lan_direct_cidrs("example.invalid"), "hostname server still gets LAN cidrs")
     expect(not probe_server("127.0.0.1", 1, timeout=0.2), "closed port is red")
-    ui_src = Path(__file__).with_name("ui.py").read_text(encoding="utf-8")
-    expect('t("nav_home")' in ui_src and "show(\"home\")" in ui_src, "settings can return home")
-    expect("dns_note" not in ui_src, "dns sentence removed from ui")
-    expect("add_program_btn" in ui_src, "exe add control")
-    expect("set_reach_lamp" in ui_src, "signal lamp")
+    home_src = Path(__file__).with_name("qt_home.py").read_text(encoding="utf-8")
+    direct_src = Path(__file__).with_name("qt_direct.py").read_text(encoding="utf-8")
+    qt_ui_src = Path(__file__).with_name("qt_ui.py").read_text(encoding="utf-8")
+    expect("nav_home" in qt_ui_src, "settings can return home")
+    expect(
+        "dns_note" not in home_src and "dns_note" not in direct_src and "dns_note" not in qt_ui_src,
+        "dns sentence removed from ui",
+    )
+    expect("add_program" in direct_src, "exe add control")
+    expect("set_reach_lamp" in home_src, "signal lamp")
     expect(t("subtitle", "ru") == "VPN подключение", "home subtitle")
     expect(t("ready_process_exited", "ru") == "Движок завершился до готовности.", "ru engine exit")
     expect(t("ready_version_failed", "ru") == "Движок не подтвердил готовность.", "ru version")
@@ -219,13 +228,13 @@ def main() -> int:
     fail_src = app_src[app_src.find("def _failure_text") : app_src.find("def _connect_start")]
     expect("strip_terminal_color" in fail_src, "gui strips engine color")
     expect("probe_server" in app_src and "_tick_probe" in app_src, "idle probe")
-    expect('protocol("WM_DELETE_WINDOW", self.hide_to_tray)' in app_src, "X hides to tray")
+    expect("bind_close(self.hide_to_tray)" in app_src, "X hides to tray")
     unmap_src = app_src[app_src.find("def _on_root_unmap") : app_src.find("def _on_root_map")]
     expect("_go_to_tray" not in unmap_src, "minimize does not tray")
     expect("SetWindowLongPtrW" not in app_src, "no Tk HWND subclass")
-    expect('t("tray_open"' in app_src, "tray open item")
-    expect("def _tray_menu_spec" in app_src, "tray menu spec")
-    expect("place_tray_menu" in app_src, "tray menu above taskbar")
+    tray_src = Path(__file__).with_name("qt_tray.py").read_text(encoding="utf-8")
+    expect('"tray_open"' in tray_src, "tray open item")
+    expect("def tray_entries" in tray_src, "tray menu spec")
     expect(t("tray_open", "ru") == "Открыть", "ru tray open")
     show_src = app_src[app_src.find("def _show_from_tray") : app_src.find("def _tray_toggle_connection")]
     expect("_remove_tray" not in show_src, "restore keeps tray icon")

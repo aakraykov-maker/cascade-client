@@ -3,16 +3,28 @@
 from __future__ import annotations
 
 import os
-import tkinter as tk
+import sys
+import time
 from pathlib import Path
 
 os.environ["CASCADE_SKIP_TUN"] = "1"
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+if "--selftest" not in sys.argv:
+    sys.argv.append("--selftest")
 
-import app as appmod  # noqa: E402
-from app import Controller  # noqa: E402
-from connection import Phase, RetryDecision  # noqa: E402
-from i18n import t  # noqa: E402
-from store import get_language  # noqa: E402
+from PySide6.QtWidgets import QApplication
+
+import app as appmod
+import qt_ui
+import store
+from app import Controller
+from connection import Phase, RetryDecision
+from i18n import t
+from qt_host import QtWindowHost
+from qt_scheduler import QtScheduler
+from qt_tray import tray_tooltip
+from qt_ui import CascadeQtUI
+from store import get_language
 
 _WM_POWERBROADCAST = 0x0218
 _PBT_APMRESUMEAUTOMATIC = 0x0012
@@ -23,19 +35,58 @@ def expect(cond: bool, msg: str) -> None:
         raise SystemExit(f"fail: {msg}")
 
 
-def _close(root: tk.Tk) -> None:
+def _prepare() -> None:
+    store.save_settings = lambda _settings: None  # type: ignore[assignment]
+    qt_ui.save_settings = store.save_settings  # type: ignore[assignment]
+    appmod.save_settings = store.save_settings  # type: ignore[assignment]
+    QApplication.instance() or QApplication([])
+
+
+def _controller(*, tray: bool = False) -> tuple[QtWindowHost, Controller]:
+    host = QtWindowHost()
+    host.ui_class = CascadeQtUI
+    host.scheduler_class = QtScheduler
+    if tray:
+        host.owns_tray = True
+        host.ensure_tray = lambda _controller: None
+        host.remove_tray = lambda: None
+    return host, Controller(host)
+
+
+def _alive(host: QtWindowHost) -> bool:
+    if getattr(host, "_accept_close", False):
+        return False
     try:
-        if not root.winfo_exists():
+        host.widget.objectName()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _close(host: QtWindowHost, application: Controller) -> None:
+    try:
+        application._destroy_tray_hwnd()
+    except OSError:
+        pass
+    try:
+        application.sched.cancel_all()
+    except (RuntimeError, ValueError):
+        pass
+    try:
+        host.destroy()
+    except RuntimeError:
+        pass
+
+
+def _pump(ready, timeout_ms: int = 3000) -> None:
+    application = QApplication.instance()
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while time.monotonic() < deadline:
+        if application is not None:
+            application.processEvents()
+        if ready():
             return
-        pending = root.tk.splitlist(root.tk.call("after", "info"))
-        for item in pending:
-            try:
-                root.after_cancel(item)
-            except tk.TclError:
-                pass
-        root.destroy()
-    except tk.TclError:
-        return
+        time.sleep(0.03)
 
 
 def _patch_stop() -> None:
@@ -43,12 +94,6 @@ def _patch_stop() -> None:
     appmod.teardown_vpn_session = lambda timeout=20.0: {"ok": True}  # type: ignore[assignment]
     appmod.stop_helper_process = lambda timeout=12.0: {"ok": True}  # type: ignore[assignment]
     appmod.runtime_config_path = lambda: absent  # type: ignore[assignment]
-
-
-def _controller() -> tuple[tk.Tk, Controller]:
-    root = tk.Tk()
-    root.withdraw()
-    return root, Controller(root)
 
 
 def _silence_modals(application: Controller, seen: list[str]) -> None:
@@ -63,7 +108,7 @@ def _assert_strings() -> None:
 
 
 def _assert_autoconnect_and_connect() -> None:
-    root, application = _controller()
+    host, application = _controller()
     saved_skip = appmod.skip_live_tun
     try:
         application.settings["profiles"] = [{"id": "a", "name": "A", "body": "x"}]
@@ -78,12 +123,12 @@ def _assert_autoconnect_and_connect() -> None:
         expect(calls == ["autoconnect", "connect"], "user connect calls request_connect")
     finally:
         appmod.skip_live_tun = saved_skip  # type: ignore[assignment]
-        _close(root)
+        _close(host, application)
 
 
 def _assert_disconnect() -> None:
     _patch_stop()
-    root, application = _controller()
+    host, application = _controller()
     try:
         calls: list[str] = []
         real = application.link.request_disconnect
@@ -101,12 +146,12 @@ def _assert_disconnect() -> None:
         application.disconnect()
         expect(calls == ["disconnect"], "disconnect calls request_disconnect")
     finally:
-        _close(root)
+        _close(host, application)
 
 
 def _assert_quit() -> None:
     _patch_stop()
-    root, application = _controller()
+    host, application = _controller()
     calls: list[str] = []
     real_quit = application.link.request_quit
     real_cancel = application.link.cancel_attempt
@@ -123,48 +168,43 @@ def _assert_quit() -> None:
     application.link.cancel_attempt = wrapped_cancel  # type: ignore[method-assign]
     application._quit_from_tray()
     expect(calls == ["quit"], "quit calls request_quit and not cancel_attempt")
-
-    def ready() -> bool:
-        try:
-            return not root.winfo_exists()
-        except tk.TclError:
-            return True
-
-    state = {"left": 3000}
-
-    def tick() -> None:
-        if ready():
-            root.quit()
-            return
-        state["left"] -= 30
-        if state["left"] <= 0:
-            root.quit()
-            return
-        root.after(30, tick)
-
-    root.after(30, tick)
-    root.mainloop()
-    expect(ready(), "quit closes the window")
+    _pump(lambda: not _alive(host))
+    expect(not _alive(host), "quit closes the window")
 
 
 def _assert_wait_is_detail() -> None:
-    root, application = _controller()
+    host, application = _controller()
     modals: list[str] = []
+    seen: list[dict] = []
+
+    class _Tray:
+        def set_state(self, **kwargs: object) -> None:
+            seen.append(kwargs)
+
     try:
         _silence_modals(application, modals)
+        host._qt_tray = _Tray()
         application.link.poll_retry = lambda **_kwargs: RetryDecision("wait", "reconnect_wait", 7)  # type: ignore[method-assign]
         application._poll_tray_cmd()
         expected = t("reconnect_wait", get_language()).replace("N", "7")
         expect(application.ui.detail_var.get() == expected, "wait sets the detail line")
-        expect(application._tray_tip_text == expected, "wait sets the tray tooltip")
+        expect(seen, "wait syncs the Qt tray")
+        tip = tray_tooltip(
+            tunnel_up=bool(seen[-1]["tunnel_up"]),
+            busy=bool(seen[-1]["busy"]),
+            stopping=bool(seen[-1]["stopping"]),
+            server_name=str(seen[-1].get("server_name") or ""),
+            language=get_language(),
+        )
+        expect(tip != expected, "tray tooltip is the state word, not the wait sentence")
         expect(modals == [], "wait does not open a modal")
         expect(application._busy is False, "wait does not start a connect")
     finally:
-        _close(root)
+        _close(host, application)
 
 
 def _assert_hidden_probe_gate() -> None:
-    root, application = _controller()
+    host, application = _controller()
     try:
         application.link.want_connected = True
         application.process = None
@@ -177,16 +217,11 @@ def _assert_hidden_probe_gate() -> None:
         application.link.want_connected = False
         expect(not application._idle_probe_allowed(), "hidden idle probe stays off")
     finally:
-        _close(root)
+        _close(host, application)
 
 
 def _assert_power_flag() -> None:
-    root, application = _controller()
-    saved = {
-        "after": root.after,
-        "update": root.update,
-        "update_idletasks": root.update_idletasks,
-    }
+    host, application = _controller(tray=True)
     try:
         expect(application._tray_wndproc_ref is not None, "tray wndproc")
         application._tray_cmd = ""
@@ -195,9 +230,10 @@ def _assert_power_flag() -> None:
         def tk_bomb(*_args, **_kwargs):
             raise AssertionError("Tk called from wndproc")
 
-        root.after = tk_bomb  # type: ignore[method-assign]
-        root.update = tk_bomb  # type: ignore[method-assign]
-        root.update_idletasks = tk_bomb  # type: ignore[method-assign]
+        saved_idle = host.update_idletasks
+        host.after = tk_bomb  # type: ignore[attr-defined]
+        host.update = tk_bomb  # type: ignore[attr-defined]
+        host.update_idletasks = tk_bomb  # type: ignore[method-assign]
         result = application._tray_wndproc_ref(
             application._tray_hwnd,
             _WM_POWERBROADCAST,
@@ -212,22 +248,13 @@ def _assert_power_flag() -> None:
         expect(show == 0, "show returns 0")
         expect(application._tray_cmd == "show", "show still only queues show")
         expect(application._power_resume is True, "show leaves the power flag")
-        root.after = saved["after"]  # type: ignore[method-assign]
-        root.update = saved["update"]  # type: ignore[method-assign]
-        root.update_idletasks = saved["update_idletasks"]  # type: ignore[method-assign]
+        del host.update
+        host.update_idletasks = saved_idle  # type: ignore[method-assign]
         application._poll_tray_cmd()
         expect(application._power_resume is False, "poll drains the power flag")
         expect(application.link._resume_grace_until is not None, "poll calls note_resumed")
     finally:
-        root.after = saved["after"]  # type: ignore[method-assign]
-        root.update = saved["update"]  # type: ignore[method-assign]
-        root.update_idletasks = saved["update_idletasks"]  # type: ignore[method-assign]
-        try:
-            application._remove_tray()
-            application._destroy_tray_hwnd()
-        except tk.TclError:
-            pass
-        _close(root)
+        _close(host, application)
 
 
 def _prime_tunnel(application: Controller) -> None:
@@ -243,7 +270,7 @@ def _prime_tunnel(application: Controller) -> None:
 
 
 def _assert_api_lost_needs_two() -> None:
-    root, application = _controller()
+    host, application = _controller()
     stops: list[str] = []
     application._stop_after_loss = lambda key: stops.append(key)  # type: ignore[method-assign]
     lost = {"ok": True, "healthy": False, "reason": "health_api_lost"}
@@ -280,10 +307,11 @@ def _assert_api_lost_needs_two() -> None:
         )
         expect(stops == ["health_adapter_gone"], "a missing adapter stops at once")
     finally:
-        _close(root)
+        _close(host, application)
 
 
 def main() -> int:
+    _prepare()
     _assert_strings()
     _assert_autoconnect_and_connect()
     _assert_disconnect()

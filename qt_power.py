@@ -18,7 +18,6 @@ from PySide6.QtWidgets import QSizePolicy, QWidget
 import qt_motion
 from qt_icons import paint_icon
 from qt_tokens import TOKENS
-from ui import hide_connect_spinner
 
 _BOX = 196
 _CIRCLE = 168
@@ -37,6 +36,11 @@ _LOOK: dict[str, tuple[str, str, bool]] = {
 }
 
 _COLOR = {name: QColor(value) for name, value in TOKENS.items()}
+
+
+def hide_connect_spinner(*, lock_active: bool, hovering: bool) -> bool:
+    """During the connect lock, hover shows only the lock; leave restores the spinner."""
+    return bool(lock_active) and bool(hovering)
 
 
 def status_key(state: str, *, stop_noted: bool) -> str:

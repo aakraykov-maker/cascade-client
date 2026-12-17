@@ -151,8 +151,8 @@ def test_dialog_strings() -> None:
     expect(i18n.t("update_body", "en") == EN_UPDATE, "en update_body")
     expect("{version}" not in i18n.t("update_body", "ru"), "ru has no version slot")
     expect("{version}" not in i18n.t("update_body", "en"), "en has no version slot")
-    ui_src = Path(__file__).resolve().parent.joinpath("ui.py").read_text(encoding="utf-8")
-    expect('i18n_t("update_body", lang)' in ui_src, "ui uses update_body")
+    ui_src = Path(__file__).resolve().parent.joinpath("qt_settings.py").read_text(encoding="utf-8")
+    expect('t("update_body")' in ui_src, "ui uses update_body")
     expect(".format(version=" not in ui_src, "ui must not inject version into the dialog")
 
 

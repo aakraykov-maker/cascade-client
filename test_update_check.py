@@ -47,19 +47,14 @@ def test_settings_control() -> None:
         t("update_check_failed", "en") == "Could not check for updates.",
         "en fail",
     )
-    ui_src = ROOT.joinpath("ui.py").read_text(encoding="utf-8")
-    expect('t("check_updates")' in ui_src, "settings uses check_updates")
+    ui_src = ROOT.joinpath("qt_ui.py").read_text(encoding="utf-8")
+    settings_src = ROOT.joinpath("qt_settings.py").read_text(encoding="utf-8")
+    expect('t("check_updates")' in settings_src, "settings uses check_updates")
     expect("self._on_check_updates" in ui_src, "button command")
     expect("def _on_check_updates" in ui_src, "handler exists")
-    expect("def _build_settings" in ui_src, "settings area exists")
-    settings_fn = ui_src.split("def _build_settings", 1)[1]
-    cut = settings_fn.find("\n    def ")
-    settings_fn = settings_fn if cut < 0 else settings_fn[:cut]
-    expect('t("check_updates")' in settings_fn, "button in settings")
+    expect("class SettingsPage" in settings_src, "settings area exists")
+    expect('t("check_updates")' in settings_src, "button in settings")
     expect("self.controller.connect" not in ui_src.split("def _on_check_updates", 1)[1][:800], "handler not connect")
-    expect("UPDATE_FULL_WINDOW_MARK" in ui_src, "full-window update mark")
-    expect("cascade-update-full-window" in ui_src, "full-window update symbol")
-    expect("relwidth=1" in ui_src.split("def _show_update_progress", 1)[1][:1200], "progress fills the window")
 
 
 def test_check_avoids_connect_path() -> None:

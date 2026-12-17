@@ -1,8 +1,18 @@
-"""Start the Qt shell. False means the caller may fall back to Tk."""
+"""Start the Qt shell. False means it failed before the first window was shown."""
 
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
+
+from app import Controller
 from client_log import gui_logger
+from qt_host import QtWindowHost
+from qt_scheduler import QtScheduler
+from qt_tokens import apply_dark_titlebar
+from qt_tray import TrayIcon
+from qt_ui import CascadeQtUI
+from store import get_language
 
 
 def try_launch_qt(argv: list[str]) -> bool:
@@ -10,18 +20,6 @@ def try_launch_qt(argv: list[str]) -> bool:
     application = None
     shown = False
     try:
-        # PySide6 stays in this function: a module-top import would load Qt before Tk fallback.
-        from PySide6.QtCore import Qt
-        from PySide6.QtWidgets import QApplication
-
-        from app import Controller
-        from qt_host import QtWindowHost
-        from qt_scheduler import QtScheduler
-        from qt_tokens import apply_dark_titlebar
-        from qt_tray import TrayIcon
-        from qt_ui import CascadeQtUI
-        from store import get_language
-
         QApplication.setHighDpiScaleFactorRoundingPolicy(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
         )

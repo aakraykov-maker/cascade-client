@@ -23,7 +23,6 @@ a = Analysis(
     ],
     hiddenimports=[
         'app',
-        'ui',
         'store',
         'engine',
         'i18n',
@@ -46,7 +45,6 @@ a = Analysis(
         'gui_main',
         'helper_main',
         'updater_main',
-        'tk_scheduler',
         'ui_port',
         'update_flow',
         'latency',

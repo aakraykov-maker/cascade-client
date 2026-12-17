@@ -122,28 +122,17 @@ def _policy_before_application(func: ast.FunctionDef) -> bool:
     return policy_line is not None and constructed_line is not None and policy_line < constructed_line
 
 
-def _comment_on_pyside_import(text: str) -> bool:
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if "PySide6" not in line or "import" not in line:
-            continue
-        previous = lines[index - 1] if index else ""
-        return previous.lstrip().startswith("#") or "#" in line
-    return False
-
-
 def main() -> None:
     text = _LAUNCH.read_text(encoding="utf-8")
     tree = ast.parse(text)
     launch = _function(tree, "try_launch_qt")
-    _assert(not _module_imports_pyside(tree), "PySide6 is imported at module top")
-    _assert(_function_imports_pyside(launch), "PySide6 is not imported inside try_launch_qt")
-    _assert(_comment_on_pyside_import(text), "PySide6 import has no reason comment")
+    _assert(_module_imports_pyside(tree), "PySide6 is not imported at module top")
+    _assert(not _function_imports_pyside(launch), "PySide6 is imported inside try_launch_qt")
     _assert(
         _has_quit_on_last_window_closed_false(launch),
         "setQuitOnLastWindowClosed(False) is missing",
     )
-    _assert(_false_return_guarded(launch), "shown flag does not guard return False")
+    _assert(_false_return_guarded(launch), "return False is not limited to before show()")
     _assert(_shown_after_show(launch), "shown is not set after show()")
     _assert(_policy_before_application(launch), "PassThrough policy is not set before QApplication")
     for name in _FORBIDDEN:

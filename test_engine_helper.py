@@ -471,8 +471,8 @@ def main() -> int:
     expect("--stop-helper" in helper_main_src, "CLI helper stop for uninstall")
     stub_src = ROOT.joinpath("uninstall_stub.py").read_text(encoding="utf-8")
     expect("--stop-helper" in stub_src, "uninstall stub passes stop-helper")
-    ui_src = ROOT.joinpath("ui.py").read_text(encoding="utf-8")
-    expect("_tick_connect" in ui_src, "connect button animation")
+    power_src = ROOT.joinpath("qt_power.py").read_text(encoding="utf-8")
+    expect("def spin_angle" in power_src, "connect button animation")
     print("engine helper tests ok")
     return 0
 

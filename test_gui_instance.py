@@ -11,14 +11,20 @@ from ctypes import wintypes
 from pathlib import Path
 
 os.environ["CASCADE_SKIP_TUN"] = "1"
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-import tkinter as tk
+from PySide6.QtWidgets import QApplication
 
 import app as appmod
 import gui_instance
 import gui_main
 import helper_main
+import qt_ui
+import store
 import updater_main
+from qt_host import QtWindowHost
+from qt_scheduler import QtScheduler
+from qt_ui import CascadeQtUI
 
 ROOT = Path(__file__).resolve().parent
 _ERROR_CLASS_ALREADY_EXISTS = 1410
@@ -190,27 +196,25 @@ def test_names_and_untouched_modules() -> None:
 def test_entries_skip_mutex() -> None:
     saved_argv = sys.argv[:]
     saved_claim = gui_main.claim_gui_mutex
-    saved_tk = gui_main.tk.Tk
+    saved_launch = gui_main.try_launch_qt
     saved_serve = helper_main.serve
     saved_install = helper_main.install_helper_elevated
     saved_teardown = helper_main.teardown_vpn_session
     saved_stop = helper_main.stop_helper_process
-    saved_selftest = gui_main.run_selftest
     saved_apply = updater_main.apply_main
     hits: list[tuple[str, float]] = []
 
     def claim_bomb(*, after_update: bool) -> int:
         raise AssertionError(f"mutex taken after_update={after_update}")
 
-    def tk_bomb(*_args, **_kwargs):
-        raise AssertionError("Tk started")
+    def launch_bomb(_argv: list[str]) -> bool:
+        raise AssertionError("Qt started")
 
     try:
         gui_main.claim_gui_mutex = claim_bomb
-        gui_main.tk.Tk = tk_bomb
+        gui_main.try_launch_qt = launch_bomb
         helper_main.serve = lambda: 31
         helper_main.install_helper_elevated = lambda: 32
-        gui_main.run_selftest = lambda: 33
         helper_main.teardown_vpn_session = lambda timeout=20.0: hits.append(("teardown", timeout))
         helper_main.stop_helper_process = lambda timeout=12.0: hits.append(("stop", timeout))
         updater_main.apply_main = lambda argv=None: 34
@@ -219,8 +223,6 @@ def test_entries_skip_mutex() -> None:
         expect(helper_main.main() == 31, "engine-helper")
         sys.argv = ["Cascade.exe", "--install-helper"]
         expect(helper_main.main() == 32, "install-helper")
-        sys.argv = ["Cascade.exe", "--selftest"]
-        expect(gui_main.main() == 33, "selftest")
         sys.argv = ["Cascade.exe", "--stop-helper"]
         expect(helper_main.main() == 0, "stop-helper")
         expect(hits == [("teardown", 20.0), ("stop", 12.0)], "stop-helper stubs")
@@ -233,31 +235,30 @@ def test_entries_skip_mutex() -> None:
     finally:
         sys.argv = saved_argv
         gui_main.claim_gui_mutex = saved_claim
-        gui_main.tk.Tk = saved_tk
+        gui_main.try_launch_qt = saved_launch
         helper_main.serve = saved_serve
         helper_main.install_helper_elevated = saved_install
         helper_main.teardown_vpn_session = saved_teardown
         helper_main.stop_helper_process = saved_stop
-        gui_main.run_selftest = saved_selftest
         updater_main.apply_main = saved_apply
 
 
 def test_main_second_instance_exits_0() -> None:
     saved_argv = sys.argv[:]
     saved_claim = gui_main.claim_gui_mutex
-    saved_tk = gui_main.tk.Tk
+    saved_launch = gui_main.try_launch_qt
     seen: list[bool] = []
 
     def claim(*, after_update: bool) -> int:
         seen.append(after_update)
         return 0
 
-    def tk_bomb(*_args, **_kwargs):
-        raise AssertionError("Tk started")
+    def launch_bomb(_argv: list[str]) -> bool:
+        raise AssertionError("Qt started")
 
     try:
         gui_main.claim_gui_mutex = claim
-        gui_main.tk.Tk = tk_bomb
+        gui_main.try_launch_qt = launch_bomb
         sys.argv = ["Cascade.exe"]
         expect(gui_main.main() == 0, "plain second instance exits 0")
         sys.argv = ["Cascade.exe", "--after-update"]
@@ -266,7 +267,7 @@ def test_main_second_instance_exits_0() -> None:
     finally:
         sys.argv = saved_argv
         gui_main.claim_gui_mutex = saved_claim
-        gui_main.tk.Tk = saved_tk
+        gui_main.try_launch_qt = saved_launch
 
 
 def _use_private_names(tag: str) -> tuple[str, str, str, str]:
@@ -334,23 +335,22 @@ def test_after_update_retries() -> None:
         gui_instance.TRAY_CLASS = saved_class
 
 
-def _cancel_after(root: tk.Tk) -> None:
-    try:
-        pending = root.tk.splitlist(root.tk.call("after", "info"))
-    except tk.TclError:
-        return
-    for item in pending:
-        try:
-            root.after_cancel(item)
-        except tk.TclError:
-            pass
+def _controller_with_show_window():
+    store.save_settings = lambda _settings: None  # type: ignore[assignment]
+    qt_ui.save_settings = store.save_settings  # type: ignore[assignment]
+    appmod.save_settings = store.save_settings  # type: ignore[assignment]
+    QApplication.instance() or QApplication([])
+    host = QtWindowHost()
+    host.ui_class = CascadeQtUI
+    host.scheduler_class = QtScheduler
+    host.owns_tray = True
+    host.ensure_tray = lambda _controller: None
+    host.remove_tray = lambda: None
+    return host, appmod.Controller(host)
 
 
 def test_wndproc_sets_show_only() -> None:
-    root = tk.Tk()
-    root.withdraw()
-    application = appmod.Controller(root)
-    _cancel_after(root)
+    host, application = _controller_with_show_window()
     try:
         expect(bool(application._tray_hwnd), "tray hwnd")
         expect(application._show_msg == gui_instance.register_show_message(), "registered show id")
@@ -359,25 +359,18 @@ def test_wndproc_sets_show_only() -> None:
         def tk_bomb(*_args, **_kwargs):
             raise AssertionError("Tk called from wndproc")
 
-        root.after = tk_bomb  # type: ignore[method-assign]
-        root.update = tk_bomb  # type: ignore[method-assign]
-        root.update_idletasks = tk_bomb  # type: ignore[method-assign]
+        host.after = tk_bomb  # type: ignore[attr-defined]
+        host.update = tk_bomb  # type: ignore[method-assign]
+        host.update_idletasks = tk_bomb  # type: ignore[method-assign]
         result = application._tray_wndproc_ref(
             application._tray_hwnd, application._show_msg, 0, 0
         )
         expect(result == 0, "show returns 0")
         expect(application._tray_cmd == "show", "wndproc only queues show")
     finally:
-        try:
-            application._remove_tray()
-            application._destroy_tray_hwnd()
-        except tk.TclError:
-            pass
-        _cancel_after(root)
-        try:
-            root.destroy()
-        except tk.TclError:
-            pass
+        application._destroy_tray_hwnd()
+        application.sched.cancel_all()
+        host.destroy()
 
 
 def main() -> int:

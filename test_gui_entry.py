@@ -15,16 +15,16 @@ def expect(cond: bool, msg: str) -> None:
 def main() -> int:
     source = (ROOT / "gui_main.py").read_text(encoding="utf-8")
     expect("import PySide6" not in source, "import PySide6 must be absent")
+    expect("import tkinter" not in source, "tkinter import")
+    expect("--legacy-ui" not in source, "--legacy-ui")
+    expect("_run_tk" not in source, "_run_tk")
     body = source[source.find("def main(") :]
     expect(body.startswith("def main("), "main missing")
-    selftest_at = body.find('"--selftest"')
-    legacy_at = body.find('"--legacy-ui"')
+    mutex_at = body.find("claim_gui_mutex(")
     launch_at = body.find("try_launch_qt(")
-    expect(selftest_at >= 0, "--selftest marker missing")
-    expect(legacy_at >= 0, "--legacy-ui marker missing")
+    expect(mutex_at >= 0, "claim_gui_mutex call missing")
     expect(launch_at >= 0, "try_launch_qt call missing")
-    expect(selftest_at < launch_at, "--selftest must be handled before try_launch_qt")
-    expect("return" in body[legacy_at:launch_at], "--legacy-ui must skip the Qt call")
+    expect(mutex_at < launch_at, "mutex must run before try_launch_qt")
     return 0
 
 
