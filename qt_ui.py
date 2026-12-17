@@ -88,19 +88,6 @@ def _geometry_pair(raw: object) -> tuple[int, int] | None:
     return width, height
 
 
-def _chip_style() -> str:
-    return (
-        "QLabel {"
-        f"background-color: {TOKENS['raised']};"
-        f"color: {TOKENS['muted']};"
-        "border: none;"
-        "border-radius: 999px;"
-        "padding: 2px 10px;"
-        "font-size: 12px;"
-        "}"
-    )
-
-
 def _inline_style() -> str:
     return (
         "QWidget#inlineError { background: transparent; }"
@@ -388,28 +375,11 @@ class CascadeQtUI(QWidget):
             self.tabs.addTab(page, _nav_label(key))
         self.tabs.currentChanged.connect(self._sync_tab_order)
 
-        self._header = QWidget(self)
-        self._header.setObjectName("shellHeader")
-        header_row = QHBoxLayout(self._header)
-        header_row.setContentsMargins(16, 8, 16, 4)
-        header_row.setSpacing(0)
-        header_row.addStretch(1)
-        self.update_chip = QLabel(self._header)
-        self.update_chip.setObjectName("updateChip")
-        self.update_chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.update_chip.setFont(ui_font(12))
-        self.update_chip.setStyleSheet(_chip_style())
-        self.update_chip.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        header_row.addWidget(self.update_chip, 0, Qt.AlignmentFlag.AlignVCenter)
-        self._paint_update_chip()
-        self.update_chip.hide()
-        self._header.hide()
         self._inline = InlineError(self)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(self._header)
         layout.addWidget(self._inline)
         layout.addWidget(self.tabs)
         self._overlay = UpdateOverlay(self)
@@ -482,7 +452,6 @@ class CascadeQtUI(QWidget):
         self.servers.retranslate()
         self.direct.retranslate()
         self.settings_page.retranslate()
-        self._paint_update_chip()
         self._inline.retranslate()
         self._sync_tray()
         bar = self.tabs.tabBar()
@@ -579,19 +548,7 @@ class CascadeQtUI(QWidget):
         if callable(note):
             note(state)
 
-    def _paint_update_chip(self) -> None:
-        text = _t("update_chip")
-        self.update_chip.setText(text)
-        self.update_chip.setAccessibleName(text)
-        self.update_chip.setToolTip(_t("update_none"))
-
-    def _set_update_chip(self, visible: bool) -> None:
-        self._paint_update_chip()
-        self.update_chip.setVisible(visible)
-        self._header.setVisible(visible)
-
     def _run_update_check(self, manual: bool) -> None:
-        self._set_update_chip(False)
         self._note_settings_update("checking")
         settings = getattr(self.controller, "settings", None)
         update_flow.begin_update_check(
@@ -605,13 +562,10 @@ class CascadeQtUI(QWidget):
     def _finish_update_check(self, offer: object, failed: bool, manual: bool) -> None:
         if failed:
             self._note_settings_update("failed")
-            self._set_update_chip(False)
         elif offer is None:
             self._note_settings_update("none")
-            self._set_update_chip(True)
         else:
             self._note_settings_update("available")
-            self._set_update_chip(False)
         if offer is None:
             if not manual:
                 self._update_checked = True

@@ -99,8 +99,9 @@ def _run() -> int:
     _assert(empty.isVisible(), "empty profiles not shown")
 
     chip = ui.findChild(QLabel, "updateChip")
-    _assert(chip is not None, "update chip missing")
-    _assert(chip.isHidden(), "chip before check")
+    header = ui.findChild(QWidget, "shellHeader")
+    _assert(chip is None, "header chip still present")
+    _assert(header is None, "header shell still present")
     host.show()
     app.processEvents()
 
@@ -111,8 +112,7 @@ def _run() -> int:
     qt_ui.show_error = _refuse_dialog
     ui._finish_update_check(None, False, True)
     app.processEvents()
-    _assert(chip.isVisible(), "chip after none")
-    _assert(chip.text() == "Нет", f"chip text {chip.text()!r}")
+    _assert(ui.findChild(QLabel, "updateChip") is None, "chip after none")
     _assert(
         ui.settings_page.update_status.text() == t("update_none", "ru"),
         "settings none line",
@@ -153,7 +153,7 @@ def _run() -> int:
 
     ui._finish_update_check(None, True, True)
     app.processEvents()
-    _assert(chip.isHidden(), "chip after failed check")
+    _assert(ui.findChild(QLabel, "updateChip") is None, "chip after failed check")
     _assert(
         ui.settings_page.update_status.text() == t("update_check_failed", "ru"),
         "settings failed line",
