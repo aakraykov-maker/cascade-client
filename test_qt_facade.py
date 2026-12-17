@@ -8,8 +8,9 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QMainWindow, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMainWindow, QPushButton, QWidget
 
+import qt_ui
 import store
 import version
 from i18n import t
@@ -96,6 +97,68 @@ def _run() -> int:
     _assert(empty.text() == t("empty_profiles", get_language()), f"empty text {empty.text()!r}")
     _assert(not empty.isHidden(), "empty profiles hidden")
     _assert(empty.isVisible(), "empty profiles not shown")
+
+    chip = ui.findChild(QLabel, "updateChip")
+    _assert(chip is not None, "update chip missing")
+    _assert(chip.isHidden(), "chip before check")
+    host.show()
+    app.processEvents()
+
+    def _refuse_dialog(*_args, **_kwargs):
+        raise SystemExit("update result opened a dialog")
+
+    qt_ui.show_info = _refuse_dialog
+    qt_ui.show_error = _refuse_dialog
+    ui._finish_update_check(None, False, True)
+    app.processEvents()
+    _assert(chip.isVisible(), "chip after none")
+    _assert(chip.text() == "Нет", f"chip text {chip.text()!r}")
+    _assert(
+        ui.settings_page.update_status.text() == t("update_none", "ru"),
+        "settings none line",
+    )
+    _assert(QApplication.activeModalWidget() is None, "none opened a modal")
+    _assert(
+        t("update_body", "ru") == "Вам доступно обновление клиента. Хотите обновиться сейчас?",
+        "startup sentence changed",
+    )
+
+    problem = "Сервер не отвечает. Проверьте интернет или попробуйте позже."
+    ui.detail_var.set("полный текст детали")
+    ui._detail_kind = "error"
+    saved: list[str] = []
+    ui._on_save_report = lambda: saved.append("save")
+    ui.error(problem)
+    app.processEvents()
+    _assert(QApplication.activeModalWidget() is None, "error opened a modal")
+    visible_dialogs = [
+        widget.objectName()
+        for widget in app.topLevelWidgets()
+        if isinstance(widget, QDialog) and widget.isVisible()
+    ]
+    _assert(visible_dialogs == [], f"visible dialogs {visible_dialogs}")
+    block = ui.findChild(QWidget, "inlineError")
+    _assert(block is not None and block.isVisible(), "inline error hidden")
+    more = block.findChild(QPushButton, "inlineErrorMore")
+    save = block.findChild(QPushButton, "inlineErrorSave")
+    _assert(more is not None and more.text() == "Подробнее", "more button")
+    _assert(save is not None and save.text() == "Сохранить отчёт", "save button")
+    detail = block.findChild(QLabel, "inlineErrorDetail")
+    _assert(detail is not None and detail.isHidden(), "detail starts open")
+    more.click()
+    _assert(detail.isVisible(), "detail stayed hidden")
+    _assert(detail.text() == "полный текст детали", f"detail {detail.text()!r}")
+    save.click()
+    _assert(saved == ["save"], "save report action")
+
+    ui._finish_update_check(None, True, True)
+    app.processEvents()
+    _assert(chip.isHidden(), "chip after failed check")
+    _assert(
+        ui.settings_page.update_status.text() == t("update_check_failed", "ru"),
+        "settings failed line",
+    )
+    _assert(QApplication.activeModalWidget() is None, "failed check opened a modal")
 
     source = (_ROOT / "qt_ui.py").read_text(encoding="utf-8")
     for needle in ("begin_update_check", "begin_update_apply", "2500"):

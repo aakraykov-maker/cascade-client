@@ -8,6 +8,9 @@ from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer
 from PySide6.QtGui import QResizeEvent, QShowEvent
 from PySide6.QtWidgets import (
     QCheckBox,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
     QStyle,
     QStyleOptionTab,
     QTabBar,
@@ -33,7 +36,6 @@ from qt_settings import (
     ask_update_offer as ask_update_offer_dialog,
     ask_yes as ask_yes_dialog,
     confirm_vpn_off as confirm_vpn_off_dialog,
-    error as show_error,
     info as show_info,
     save_report as save_report_dialog,
 )
@@ -84,6 +86,132 @@ def _geometry_pair(raw: object) -> tuple[int, int] | None:
     if width > 4000 or height > 4000:
         return None
     return width, height
+
+
+def _chip_style() -> str:
+    return (
+        "QLabel {"
+        f"background-color: {TOKENS['raised']};"
+        f"color: {TOKENS['muted']};"
+        "border: none;"
+        "border-radius: 999px;"
+        "padding: 2px 10px;"
+        "font-size: 12px;"
+        "}"
+    )
+
+
+def _inline_style() -> str:
+    return (
+        "QWidget#inlineError { background: transparent; }"
+        "QLabel#inlineErrorText {"
+        f"color: {TOKENS['negative']};"
+        "background: transparent;"
+        "font-size: 14px;"
+        "}"
+        "QLabel#inlineErrorDetail {"
+        f"color: {TOKENS['muted']};"
+        "background: transparent;"
+        "font-size: 14px;"
+        "}"
+        "QPushButton {"
+        "background: transparent;"
+        f"color: {TOKENS['text']};"
+        "border: none;"
+        "border-radius: 10px;"
+        "padding: 4px 8px;"
+        "min-height: 28px;"
+        "font-size: 14px;"
+        "}"
+        "QPushButton:focus {"
+        f"border: 1px solid {TOKENS['focus']};"
+        "}"
+        "QPushButton:pressed {"
+        f"background: {TOKENS['active']};"
+        "}"
+    )
+
+
+class InlineError(QWidget):
+    """The former error dialog, as a disclosure on the current screen."""
+
+    def __init__(self, owner: QWidget) -> None:
+        super().__init__(owner)
+        self._owner = owner
+        self.setObjectName("inlineError")
+        self.setStyleSheet(_inline_style())
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 8, 16, 8)
+        layout.setSpacing(4)
+        self.summary = QLabel(self)
+        self.summary.setObjectName("inlineErrorText")
+        self.summary.setWordWrap(True)
+        self.summary.setFont(ui_font(14))
+        self.detail = QLabel(self)
+        self.detail.setObjectName("inlineErrorDetail")
+        self.detail.setWordWrap(True)
+        self.detail.setFont(ui_font(14))
+        self.detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.detail.hide()
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        self.more = QPushButton(self)
+        self.more.setObjectName("inlineErrorMore")
+        self.save = QPushButton(self)
+        self.save.setObjectName("inlineErrorSave")
+        for button in (self.more, self.save):
+            button.setAutoDefault(False)
+            button.setDefault(False)
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            button.setFont(ui_font(14))
+        self.more.clicked.connect(self._toggle)
+        self.save.clicked.connect(self._save)
+        row.addWidget(self.more, 0, Qt.AlignmentFlag.AlignLeft)
+        row.addWidget(self.save, 0, Qt.AlignmentFlag.AlignLeft)
+        row.addStretch(1)
+        layout.addWidget(self.summary)
+        layout.addLayout(row)
+        layout.addWidget(self.detail)
+        self.retranslate()
+        self.hide()
+
+    def show_problem(self, summary: str, detail: str) -> None:
+        shown = detail.strip() or summary
+        self.summary.setText(summary)
+        self.summary.setAccessibleName(summary)
+        self.summary.show()
+        self.detail.setText(shown)
+        self.detail.setAccessibleName(shown)
+        self.detail.hide()
+        self.retranslate()
+        self.show()
+
+    def clear(self) -> None:
+        self.summary.clear()
+        self.detail.clear()
+        self.detail.hide()
+        self.summary.show()
+        self.hide()
+
+    def retranslate(self) -> None:
+        more = _t("error_more")
+        save = _t("save_report")
+        self.more.setText(more)
+        self.more.setAccessibleName(more)
+        self.save.setText(save)
+        self.save.setAccessibleName(save)
+
+    def _toggle(self) -> None:
+        opening = self.detail.isHidden()
+        self.detail.setVisible(opening)
+        if self.summary.text() == self.detail.text():
+            self.summary.setVisible(not opening)
+
+    def _save(self) -> None:
+        save = getattr(self._owner, "_on_save_report", None)
+        if callable(save):
+            save()
 
 
 def _host_widget(host: QObject) -> QWidget:
@@ -260,9 +388,29 @@ class CascadeQtUI(QWidget):
             self.tabs.addTab(page, _nav_label(key))
         self.tabs.currentChanged.connect(self._sync_tab_order)
 
+        self._header = QWidget(self)
+        self._header.setObjectName("shellHeader")
+        header_row = QHBoxLayout(self._header)
+        header_row.setContentsMargins(16, 8, 16, 4)
+        header_row.setSpacing(0)
+        header_row.addStretch(1)
+        self.update_chip = QLabel(self._header)
+        self.update_chip.setObjectName("updateChip")
+        self.update_chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.update_chip.setFont(ui_font(12))
+        self.update_chip.setStyleSheet(_chip_style())
+        self.update_chip.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        header_row.addWidget(self.update_chip, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._paint_update_chip()
+        self.update_chip.hide()
+        self._header.hide()
+        self._inline = InlineError(self)
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+        layout.addWidget(self._header)
+        layout.addWidget(self._inline)
         layout.addWidget(self.tabs)
         self._overlay = UpdateOverlay(self)
 
@@ -305,7 +453,12 @@ class CascadeQtUI(QWidget):
     def _sync_tab_order(self, _index: int = 0) -> None:
         bar = self.tabs.tabBar()
         first = self._first_control()
-        QWidget.setTabOrder(self.home.power, bar)
+        if self._inline.isVisible():
+            QWidget.setTabOrder(self.home.power, self._inline.more)
+            QWidget.setTabOrder(self._inline.more, self._inline.save)
+            QWidget.setTabOrder(self._inline.save, bar)
+        else:
+            QWidget.setTabOrder(self.home.power, bar)
         QWidget.setTabOrder(bar, first)
         self._paint_tabs()
 
@@ -329,6 +482,9 @@ class CascadeQtUI(QWidget):
         self.servers.retranslate()
         self.direct.retranslate()
         self.settings_page.retranslate()
+        self._paint_update_chip()
+        self._inline.retranslate()
+        self._sync_tray()
         bar = self.tabs.tabBar()
         if isinstance(bar, EqualTabBar):
             bar.refresh_fit()
@@ -418,7 +574,25 @@ class CascadeQtUI(QWidget):
     def _on_check_updates(self) -> None:
         self._run_update_check(manual=True)
 
+    def _note_settings_update(self, state: str) -> None:
+        note = getattr(self.settings_page, "note_update", None)
+        if callable(note):
+            note(state)
+
+    def _paint_update_chip(self) -> None:
+        text = _t("update_chip")
+        self.update_chip.setText(text)
+        self.update_chip.setAccessibleName(text)
+        self.update_chip.setToolTip(_t("update_none"))
+
+    def _set_update_chip(self, visible: bool) -> None:
+        self._paint_update_chip()
+        self.update_chip.setVisible(visible)
+        self._header.setVisible(visible)
+
     def _run_update_check(self, manual: bool) -> None:
+        self._set_update_chip(False)
+        self._note_settings_update("checking")
         settings = getattr(self.controller, "settings", None)
         update_flow.begin_update_check(
             manual=manual,
@@ -429,14 +603,18 @@ class CascadeQtUI(QWidget):
         )
 
     def _finish_update_check(self, offer: object, failed: bool, manual: bool) -> None:
+        if failed:
+            self._note_settings_update("failed")
+            self._set_update_chip(False)
+        elif offer is None:
+            self._note_settings_update("none")
+            self._set_update_chip(True)
+        else:
+            self._note_settings_update("available")
+            self._set_update_chip(False)
         if offer is None:
             if not manual:
                 self._update_checked = True
-                return
-            if failed:
-                self.info(_t("update_check_failed"))
-            else:
-                self.info(_t("update_none"))
             return
         try:
             accepted = ask_update_offer_dialog(self._window)
@@ -471,7 +649,7 @@ class CascadeQtUI(QWidget):
     def _update_apply_failed(self, manual: bool) -> None:
         self._hide_update_progress()
         if manual:
-            self.info(_t("update_check_failed"))
+            self.error(_t("update_check_failed"))
 
     def _update_apply_takeover(self) -> None:
         self._show_update_progress("restart", 0, 0)
@@ -492,7 +670,12 @@ class CascadeQtUI(QWidget):
         show_info(text, self._window)
 
     def error(self, text: str) -> None:
-        show_error(text, self._window)
+        detail = text
+        current = self.detail_var.get().strip()
+        if self._detail_kind == "error" and current and current != text.strip():
+            detail = current
+        self._inline.show_problem(text, detail)
+        self._sync_tab_order()
 
     def ask_yes(self, text: str) -> bool:
         return ask_yes_dialog(text, self._window)
@@ -507,6 +690,9 @@ class CascadeQtUI(QWidget):
         self._detail_kind = kind
         self.detail_var.set(text)
         self.home.set_detail(self.detail_var.get(), kind=kind)
+        if not str(text).strip():
+            self._inline.clear()
+            self._sync_tab_order()
         self._sync_tray()
 
     def _sync_tray(self) -> None:
@@ -527,6 +713,7 @@ class CascadeQtUI(QWidget):
             busy=busy,
             stopping=stopping,
             problem=problem,
+            server_name=self._tray_server_name(),
         )
 
     def set_traffic(self, speed: str, session: str) -> None:
@@ -575,9 +762,19 @@ class CascadeQtUI(QWidget):
     def hide_connect_hold_ring(self) -> None:
         self.home.hide_connect_hold_ring()
 
+    def _tray_server_name(self) -> str:
+        reader = getattr(self.servers, "active_server_name", None)
+        if not callable(reader):
+            return ""
+        name = reader()
+        if not isinstance(name, str):
+            return ""
+        return name.strip()
+
     def render_profiles(self, profiles: list[dict], active_id: str) -> None:
         self.servers.render_profiles(profiles, active_id)
         self.home.set_config_name(self.servers.current_name(profiles, active_id))
+        self._sync_tray()
 
     def render_bypass(self, paths: list[str]) -> None:
         self.direct.render_bypass(paths)

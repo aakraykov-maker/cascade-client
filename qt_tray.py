@@ -186,6 +186,23 @@ QMenu::separator {{
 """
 
 
+def tray_tooltip(
+    *,
+    tunnel_up: bool,
+    busy: bool,
+    stopping: bool,
+    server_name: str,
+    language: str,
+) -> str:
+    """State word, plus the active server only while the tunnel is up."""
+    header = tray_entries(tunnel_up=tunnel_up, busy=busy, stopping=stopping)[0][0]
+    state = t(header, language)
+    name = str(server_name or "").strip()
+    if tunnel_up and name:
+        return f"{state} · {name}"
+    return state
+
+
 def _default_language() -> str:
     return DEFAULT_LANG
 
@@ -211,6 +228,7 @@ class TrayIcon(QSystemTrayIcon):
         self._busy = False
         self._stopping = False
         self._problem = False
+        self._server_name = ""
         self._menu = QMenu()
         self._menu.setStyleSheet(_menu_qss())
         floating_shadow(self._menu)
@@ -226,11 +244,14 @@ class TrayIcon(QSystemTrayIcon):
         busy: bool,
         stopping: bool,
         problem: bool = False,
+        server_name: str | None = None,
     ) -> None:
         self._tunnel_up = bool(tunnel_up)
         self._busy = bool(busy)
         self._stopping = bool(stopping)
         self._problem = bool(problem)
+        if server_name is not None:
+            self._server_name = str(server_name).strip()
         self.setIcon(
             build_tray_icon(
                 tunnel_up=self._tunnel_up,
@@ -239,12 +260,15 @@ class TrayIcon(QSystemTrayIcon):
                 problem=self._problem,
             )
         )
-        header = tray_entries(
-            tunnel_up=self._tunnel_up,
-            busy=self._busy,
-            stopping=self._stopping,
-        )[0][0]
-        self.setToolTip(t(header, self._language()))
+        self.setToolTip(
+            tray_tooltip(
+                tunnel_up=self._tunnel_up,
+                busy=self._busy,
+                stopping=self._stopping,
+                server_name=self._server_name,
+                language=self._language(),
+            )
+        )
         self._fill_menu()
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:

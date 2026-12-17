@@ -1,4 +1,4 @@
-"""Settings tab, modal dialogs, and the four-stage update overlay."""
+"""Settings page, modal dialogs, and the four-stage update overlay."""
 
 from __future__ import annotations
 
@@ -9,14 +9,18 @@ from PySide6.QtCore import QEvent, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -42,6 +46,7 @@ def _flat_style() -> str:
     accent = TOKENS["accent"]
     return qss() + (
         "QCheckBox {"
+        " background-color: transparent;"
         f" color: {ink};"
         " spacing: 8px;"
         "}"
@@ -58,6 +63,42 @@ def _flat_style() -> str:
         "QProgressBar::chunk {"
         f" background-color: {accent};"
         " border-radius: 4px;"
+        "}"
+        "QScrollArea#settingsScroll {"
+        " background: transparent;"
+        " border: none;"
+        "}"
+        "QWidget#settingsBody {"
+        " background: transparent;"
+        "}"
+        "QFrame[role=\"section\"] {"
+        f" background-color: {TOKENS['surface']};"
+        f" border: 1px solid {TOKENS['rule']};"
+        " border-radius: 16px;"
+        "}"
+        "QWidget#languageSegment {"
+        f" background-color: {TOKENS['surface']};"
+        f" border: 1px solid {TOKENS['border']};"
+        " border-radius: 10px;"
+        "}"
+        "QPushButton#languageRu, QPushButton#languageEn {"
+        " background-color: transparent;"
+        f" color: {TOKENS['muted']};"
+        " border: 1px solid transparent;"
+        " border-radius: 8px;"
+        " min-height: 32px;"
+        " padding: 6px 12px;"
+        "}"
+        "QPushButton#languageRu:checked, QPushButton#languageEn:checked {"
+        f" background-color: {TOKENS['active']};"
+        f" color: {TOKENS['text']};"
+        "}"
+        "QPushButton#languageRu:focus, QPushButton#languageEn:focus {"
+        f" border: 1px solid {TOKENS['focus']};"
+        "}"
+        "QCheckBox#autostartCheck, QCheckBox#autoconnectCheck {"
+        " min-height: 36px;"
+        " spacing: 8px;"
         "}"
     )
 
@@ -449,8 +490,67 @@ class UpdateOverlay(QWidget):
         super().hide()
 
 
+_UPDATE_STATES = {
+    "idle": "update_status_idle",
+    "checking": "update_status_checking",
+    "none": "update_none",
+    "failed": "update_check_failed",
+    "available": "update_status_available",
+}
+
+_SECTION_TITLES = (
+    ("settingsLaunch", "settings_launch"),
+    ("settingsLanguage", "language_label"),
+    ("settingsUpdates", "settings_updates"),
+    ("settingsHelp", "settings_help"),
+    ("settingsAbout", "settings_about"),
+    ("settingsQuit", "settings_quit"),
+)
+
+
+class LanguageSegment(QWidget):
+    """One ru/en track. The two labels stay the language's own name."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("languageSegment")
+        self.setAccessibleName(t("language_label"))
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.ru = QPushButton(t("language_ru"), self)
+        self.en = QPushButton(t("language_en"), self)
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(4, 4, 4, 4)
+        row.setSpacing(4)
+        for button, object_name in ((self.ru, "languageRu"), (self.en, "languageEn")):
+            _name(button, object_name, button.text())
+            button.setCheckable(True)
+            button.setAutoDefault(False)
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._group.addButton(button)
+            row.addWidget(button)
+
+    def code(self) -> str:
+        if self.en.isChecked():
+            return "en"
+        return "ru"
+
+    def select(self, code: str) -> None:
+        button = self.en if code == "en" else self.ru
+        button.setChecked(True)
+
+    def retranslate(self) -> None:
+        self.setAccessibleName(t("language_label"))
+        for button, key in ((self.ru, "language_ru"), (self.en, "language_en")):
+            text = t(key)
+            button.setText(text)
+            button.setAccessibleName(text)
+
+
 class SettingsPage(QWidget):
-    """Autostart, autoconnect, language, updates, report, and about."""
+    """One scrollable settings page. Dialogs stay on the existing helpers."""
 
     def __init__(
         self,
@@ -461,6 +561,7 @@ class SettingsPage(QWidget):
         on_check_updates=None,
         on_save_report=None,
         license_path: str | Path | None = None,
+        on_quit=None,
     ) -> None:
         super().__init__(parent)
         self._controller = controller
@@ -472,15 +573,25 @@ class SettingsPage(QWidget):
         if self._on_save_report is None:
             self._on_save_report = getattr(controller, "on_save_report", None)
         self._license_path = license_path
+        self._on_quit = on_quit
+        self._update_state = "idle"
+        self._titles: dict[str, QLabel] = {}
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(_flat_style())
-        nav = _settings_name()
-        _name(self, "settingsPage", nav)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 20, 16, 20)
-        root.setSpacing(8)
-        self._application_heading = self._heading("settingsApplication", t("settings_application"))
-        root.addWidget(self._application_heading)
+        _name(self, "settingsPage", _settings_name())
+
+        scroll = QScrollArea(self)
+        scroll.setObjectName("settingsScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._body = QWidget()
+        self._body.setObjectName("settingsBody")
+        body = QVBoxLayout(self._body)
+        body.setContentsMargins(16, 20, 16, 20)
+        body.setSpacing(16)
+
+        launch, launch_layout = self._section("settingsLaunch", "settings_launch")
         self.autostart = self._check("autostartCheck", "autostart", "autostart_hint")
         self.autoconnect = self._check("autoconnectCheck", "autoconnect", "autoconnect_hint")
         settings = getattr(controller, "settings", None)
@@ -491,68 +602,142 @@ class SettingsPage(QWidget):
             autoconnect_on = bool(settings.get("autoconnect", True))
         self.autostart.setChecked(autostart_on)
         self.autoconnect.setChecked(autoconnect_on)
-        self._autostart_hint = self._add_check(root, self.autostart, "autostartHint", "autostart_hint")
-        self._autoconnect_hint = self._add_check(root, self.autoconnect, "autoconnectHint", "autoconnect_hint")
-        root.addSpacing(12)
-        self._other_heading = self._heading("settingsOther", t("settings_other"))
-        root.addWidget(self._other_heading)
-        self.language = self._check("languageCheck", "language_label", "language_hint")
-        self.language.setChecked(get_language() == "en")
-        self._language_hint = self._add_check(root, self.language, "languageHint", "language_hint")
-        root.addSpacing(8)
+        self._autostart_hint = self._add_check(launch_layout, self.autostart, "autostartHint", "autostart_hint")
+        self._autoconnect_hint = self._add_check(
+            launch_layout, self.autoconnect, "autoconnectHint", "autoconnect_hint"
+        )
+
+        language, language_layout = self._section("settingsLanguage", "language_label")
+        self.language = LanguageSegment(self._body)
+        self.language.select("en" if get_language() == "en" else "ru")
+        language_layout.addWidget(self.language)
+
+        updates, updates_layout = self._section("settingsUpdates", "settings_updates")
         self.check_updates = self._action("checkUpdates", t("check_updates"))
+        self.update_status = QLabel(t(_UPDATE_STATES["idle"]), self._body)
+        self.update_status.setWordWrap(True)
+        self.update_status.setProperty("role", "muted")
+        _name(self.update_status, "updateStatus", self.update_status.text())
+        updates_layout.addWidget(self.update_status)
+        updates_layout.addWidget(self.check_updates)
+
+        help_section, help_layout = self._section("settingsHelp", "settings_help")
+        self._help_hint = self._hint(help_layout, "helpHint", "help_hint")
         self.save_report_button = self._action("saveReport", t("save_report"))
+        help_layout.addWidget(self.save_report_button)
+
+        about, about_layout = self._section("settingsAbout", "settings_about")
+        self.about_version = QLabel(version_text(), self._body)
+        _name(self.about_version, "aboutVersion", version_text())
+        about_layout.addWidget(self.about_version)
+        self.about_notice = QLabel(t("about_qt"), self._body)
+        self.about_notice.setWordWrap(True)
+        self.about_notice.setProperty("role", "muted")
+        _name(self.about_notice, "aboutNotice", t("about_qt"))
+        about_layout.addWidget(self.about_notice)
         self.about_button = self._action("aboutButton", about_button_text())
-        root.addWidget(self.check_updates)
-        root.addWidget(self.save_report_button)
-        root.addWidget(self.about_button)
-        root.addStretch(1)
+        about_layout.addWidget(self.about_button)
+
+        quit_section, quit_layout = self._section("settingsQuit", "settings_quit")
+        self._quit_hint = self._hint(quit_layout, "quitHint", "quit_hint")
+        self.quit_button = self._action("quitProgram", t("quit_program"))
+        quit_layout.addWidget(self.quit_button)
+
+        for section in (launch, language, updates, help_section, about, quit_section):
+            body.addWidget(section)
+        body.addStretch(1)
+        scroll.setWidget(self._body)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(scroll)
+
         self.autostart.toggled.connect(self._autostart_toggled)
         self.autoconnect.toggled.connect(self._autoconnect_toggled)
-        self.language.toggled.connect(self._language_toggled)
+        self.language.ru.clicked.connect(lambda: self._choose_language("ru"))
+        self.language.en.clicked.connect(lambda: self._choose_language("en"))
         self.check_updates.clicked.connect(self._check_updates_clicked)
         self.save_report_button.clicked.connect(self._save_report_clicked)
         self.about_button.clicked.connect(self._about_clicked)
+        self.quit_button.clicked.connect(self._quit_clicked)
+
+    def _section(self, object_name: str, title_key: str) -> tuple[QFrame, QVBoxLayout]:
+        frame = QFrame(self._body)
+        frame.setObjectName(object_name)
+        frame.setProperty("role", "section")
+        frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(8)
+        title = self._heading(f"{object_name}Title", t(title_key))
+        self._titles[object_name] = title
+        layout.addWidget(title)
+        return frame, layout
 
     def _heading(self, object_name: str, text: str) -> QLabel:
-        label = QLabel(text, self)
+        label = QLabel(text, self._body)
         label.setWordWrap(True)
         label.setFont(ui_font(16, weight=QFont.Weight.DemiBold))
         _name(label, object_name, text)
         return label
 
+    def _hint(self, layout: QVBoxLayout, object_name: str, key: str) -> QLabel:
+        label = QLabel(t(key), self._body)
+        label.setWordWrap(True)
+        label.setProperty("role", "muted")
+        _name(label, object_name, t(key))
+        layout.addWidget(label)
+        return label
+
     def _check(self, object_name: str, label_key: str, hint_key: str) -> QCheckBox:
-        box = QCheckBox(t(label_key), self)
+        box = QCheckBox(t(label_key), self._body)
         _name(box, object_name, t(label_key))
         box.setAccessibleDescription(t(hint_key))
         box.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         return box
 
-    def _add_check(self, root: QVBoxLayout, box: QCheckBox, hint_name: str, hint_key: str) -> QLabel:
-        root.addWidget(box)
-        hint = QLabel(t(hint_key), self)
+    def _add_check(self, layout: QVBoxLayout, box: QCheckBox, hint_name: str, hint_key: str) -> QLabel:
+        layout.addWidget(box)
+        hint = QLabel(t(hint_key), self._body)
         hint.setWordWrap(True)
         hint.setProperty("role", "muted")
         _name(hint, hint_name, t(hint_key))
         row = QHBoxLayout()
-        row.setContentsMargins(28, 0, 0, 8)
+        row.setContentsMargins(28, 0, 0, 0)
         row.addWidget(hint)
-        root.addLayout(row)
+        layout.addLayout(row)
         return hint
+
+    def note_update(self, state: str) -> None:
+        """Remember what the last check found and show that line on this page."""
+        if state not in _UPDATE_STATES:
+            return
+        self._update_state = state
+        self._paint_update_status()
+
+    def _paint_update_status(self) -> None:
+        text = t(_UPDATE_STATES[self._update_state])
+        self.update_status.setText(text)
+        self.update_status.setAccessibleName(text)
 
     def retranslate(self) -> None:
         self.setAccessibleName(_settings_name())
-        self._apply_label(self._application_heading, t("settings_application"))
+        for object_name, title_key in _SECTION_TITLES:
+            self._apply_label(self._titles[object_name], t(title_key))
         self._apply_check(self.autostart, "autostart", "autostart_hint")
         self._apply_label(self._autostart_hint, t("autostart_hint"))
         self._apply_check(self.autoconnect, "autoconnect", "autoconnect_hint")
         self._apply_label(self._autoconnect_hint, t("autoconnect_hint"))
-        self._apply_label(self._other_heading, t("settings_other"))
-        self._apply_check(self.language, "language_label", "language_hint")
-        self._apply_label(self._language_hint, t("language_hint"))
+        self.language.retranslate()
+        self._paint_update_status()
         self._apply_label(self.check_updates, t("check_updates"))
+        self._apply_label(self._help_hint, t("help_hint"))
         self._apply_label(self.save_report_button, t("save_report"))
+        self._apply_label(self.about_version, version_text())
+        self._apply_label(self.about_notice, t("about_qt"))
         self._apply_label(self.about_button, about_button_text())
+        self._apply_label(self._quit_hint, t("quit_hint"))
+        self._apply_label(self.quit_button, t("quit_program"))
 
     def _apply_label(self, widget: QLabel | QPushButton, text: str) -> None:
         widget.setText(text)
@@ -565,8 +750,9 @@ class SettingsPage(QWidget):
         box.setAccessibleDescription(t(hint_key))
 
     def _action(self, object_name: str, text: str) -> QPushButton:
-        button = _push(self, text, object_name)
+        button = _push(self._body, text, object_name)
         button.setAutoDefault(False)
+        button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         return button
 
     def _autostart_toggled(self, _checked: bool) -> None:
@@ -575,8 +761,11 @@ class SettingsPage(QWidget):
     def _autoconnect_toggled(self, _checked: bool) -> None:
         self._controller.on_autoconnect()
 
-    def _language_toggled(self, checked: bool) -> None:
-        set_language("en" if checked else "ru")
+    def _choose_language(self, code: str) -> None:
+        self.language.select(code)
+        if get_language() == code:
+            return
+        set_language(code)
         if self._on_language is not None:
             self._on_language()
 
@@ -590,6 +779,13 @@ class SettingsPage(QWidget):
 
     def _about_clicked(self) -> None:
         show_about(self, self._license_path)
+
+    def _quit_clicked(self) -> None:
+        callback = self._on_quit
+        if callback is None:
+            callback = getattr(self._controller, "_quit_from_tray", None)
+        if callable(callback):
+            callback()
 
 
 def _settings_name() -> str:

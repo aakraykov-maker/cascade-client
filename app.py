@@ -510,12 +510,19 @@ class Controller:
         raw = self.ui.ask_link()
         if not raw:
             return
+        self.import_raw_link(raw)
+
+    def import_raw_link(self, raw: str) -> None:
+        """Same parse and add path as the Add dialog. The link is not shown."""
+        text = str(raw or "").strip()
+        if not text:
+            return
         try:
-            profile = parse_profile_text(raw)
+            profile = parse_profile_text(text)
         except ProfileError as exc:
             self.ui.error(str(exc))
             return
-        add_profile(self.settings, profile.remark, raw.strip())
+        add_profile(self.settings, profile.remark, text)
         self.settings = load_settings()
         self.refresh_list()
 

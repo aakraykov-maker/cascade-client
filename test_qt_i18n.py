@@ -9,6 +9,7 @@ PAIRS: dict[str, tuple[str, str]] = {
     "nav_servers": ("Серверы", "Servers"),
     "nav_direct": ("Напрямую", "Direct"),
     "tray_cancel": ("Отменить подключение", "Cancel connection"),
+    "paste_clipboard": ("Вставить из буфера", "Paste from clipboard"),
     "about_qt": (
         "Интерфейс использует Qt / PySide6 по лицензии LGPL; в разделе «О программе» можно открыть файл лицензии.",
         "The interface uses Qt / PySide6 under the LGPL; About can open the license file.",

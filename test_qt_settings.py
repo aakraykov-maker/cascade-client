@@ -10,7 +10,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QTabWidget, QWidget
 
 import client_log
 import qt_settings
@@ -78,9 +78,18 @@ def main() -> int:
     _assert(qt_settings.write_report_zip is client_log.write_report_zip, "zip writer")
     _assert(callable(client_log.write_report_zip), "write_report_zip missing")
 
-    qt_settings.get_language = lambda: "ru"
+    language_now = {"code": "ru"}
     language_calls: list[str] = []
-    qt_settings.set_language = lambda code: language_calls.append(code)
+
+    def _read_language() -> str:
+        return language_now["code"]
+
+    def _write_language(code: str) -> None:
+        language_calls.append(code)
+        language_now["code"] = code
+
+    qt_settings.get_language = _read_language
+    qt_settings.set_language = _write_language
 
     app = QApplication.instance() or QApplication([])
 
@@ -127,35 +136,100 @@ def main() -> int:
     updates: list[str] = []
     reports: list[str] = []
     languages: list[str] = []
+    quits: list[str] = []
     page = qt_settings.SettingsPage(
         controller,
         lambda: languages.append("go"),
         on_check_updates=lambda: updates.append("check"),
         on_save_report=lambda: reports.append("save"),
+        on_quit=lambda: quits.append("quit"),
+        license_path=_ROOT / "licenses" / "lgpl-3.0.txt",
     )
     _assert(page.objectName() == "settingsPage", "page name")
+    _assert(page.findChildren(QTabWidget) == [], "settings tabs")
     _assert(language_calls == [], "language write on init")
     _assert(page.autostart.isChecked() is False, "autostart initial")
     _assert(page.autoconnect.isChecked() is True, "autoconnect initial")
-    _assert(page.language.isChecked() is False, "language initial")
+    _assert(page.language.code() == "ru", "language initial")
+    section_names = []
+    body_layout = page._body.layout()
+    for index in range(body_layout.count()):
+        widget = body_layout.itemAt(index).widget()
+        if widget is not None:
+            section_names.append(widget.objectName())
+    _assert(
+        section_names
+        == [
+            "settingsLaunch",
+            "settingsLanguage",
+            "settingsUpdates",
+            "settingsHelp",
+            "settingsAbout",
+            "settingsQuit",
+        ],
+        f"section order {section_names}",
+    )
+    page.resize(400, 640)
+    page.show()
+    app.processEvents()
+    for name in section_names:
+        section = page.findChild(QWidget, name)
+        _assert(section is not None and not section.isHidden(), f"hidden {name}")
+    _assert(page.update_status.text() == i18n_t("update_status_idle", "ru"), "idle status")
+    _assert(i18n_t("about_qt", "ru") in page.about_notice.text(), "lgpl on page")
+    _assert(page.about_notice.text() == i18n_t("about_qt", "ru"), "about notice")
     page.autostart.setChecked(True)
     page.autoconnect.setChecked(False)
     _assert(controller.autostart_calls == 1, "on_autostart")
     _assert(controller.autoconnect_calls == 1, "on_autoconnect")
-    page.language.setChecked(True)
+    page.language.en.click()
     _assert(language_calls == ["en"], "set_language")
     _assert(languages == ["go"], "on_language")
+    _assert(page.language.code() == "en", "language en")
+    page.language.ru.click()
+    _assert(language_calls == ["en", "ru"], "set_language ru")
+    page.language.en.click()
+    _assert(languages == ["go", "go", "go"], "language callback twice")
+    page.language.ru.click()
+    _assert(language_now["code"] == "ru", "language restored")
     page.check_updates.click()
     page.save_report_button.click()
+    page.quit_button.click()
     _assert(updates == ["check"] and reports == ["save"], "buttons")
+    _assert(quits == ["quit"], "quit")
+    _assert(controller.autostart_calls == 1, "quit is not autostart")
+    page.note_update("checking")
+    _assert(page.update_status.text() == i18n_t("update_status_checking", "ru"), "checking")
+    page.note_update("none")
+    _assert(page.update_status.text() == i18n_t("update_none", "ru"), "none")
+    page.note_update("failed")
+    _assert(page.update_status.text() == i18n_t("update_check_failed", "ru"), "failed")
+    page.note_update("available")
+    _assert(page.update_status.text() == i18n_t("update_status_available", "ru"), "available")
+    page.note_update("nope")
+    _assert(page.update_status.text() == i18n_t("update_status_available", "ru"), "unknown status")
+    language_now["code"] = "en"
+    page.retranslate()
+    _assert(page.quit_button.text() == i18n_t("quit_program", "en"), "quit en")
+    _assert(page.update_status.text() == i18n_t("update_status_available", "en"), "status en")
+    _assert(page.about_notice.text() == i18n_t("about_qt", "en"), "about en")
+    launch_title = page.findChild(QLabel, "settingsLaunchTitle")
+    _assert(launch_title is not None and launch_title.text() == i18n_t("settings_launch", "en"), "launch en")
+    language_now["code"] = "ru"
+    page.retranslate()
     for widget in (
         page,
         page.autostart,
         page.autoconnect,
         page.language,
+        page.language.ru,
+        page.language.en,
         page.check_updates,
+        page.update_status,
         page.save_report_button,
+        page.about_notice,
         page.about_button,
+        page.quit_button,
     ):
         _assert(bool(widget.objectName()), f"object {widget}")
         _assert(bool(widget.accessibleName()), f"access {widget.objectName()}")

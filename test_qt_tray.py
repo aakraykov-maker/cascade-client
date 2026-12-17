@@ -14,7 +14,7 @@ except ImportError as exc:
     raise SystemExit(f"PySide6 import failed: {exc}") from exc
 
 from i18n import t
-from qt_tray import TrayIcon, tray_entries
+from qt_tray import TrayIcon, tray_entries, tray_tooltip
 from qt_ui import CascadeQtUI
 
 ROOT = Path(__file__).resolve().parent
@@ -125,6 +125,14 @@ def shell_updates_icon(app: QApplication) -> None:
     expect(_toggle_text(tray) == t("tray_connect", "ru"), "disconnected label after the tunnel drops")
     expect(tray.toolTip() == t("status_off", "ru"), "disconnected tooltip")
     expect(tray._problem is False and png_bytes(tray) == off_png, "cleared detail returns the off icon")
+    ui.render_profiles([{"id": "s1", "name": "North"}], "s1")
+    ui.draw_connect("on")
+    named = f"{t('status_on', 'ru')} · North"
+    expect(tray.toolTip() == named, "connected tooltip names the server")
+    expect("vless://" not in tray.toolTip(), "tooltip shows a link")
+    ui.draw_connect("off")
+    expect(tray.toolTip() == t("status_off", "ru"), "off tooltip after a named server")
+    expect("North" not in tray.toolTip(), "off tooltip names a server")
 
 
 def main() -> int:
@@ -215,6 +223,20 @@ def main() -> int:
     expect(row_keys(icon) == on, "menu rebuilds to on")
     icon.set_state(tunnel_up=False, busy=False, stopping=True)
     expect(row_keys(icon) == stopping, "menu rebuilds to stopping")
+
+    icon.set_state(tunnel_up=False, busy=False, stopping=False, server_name="North")
+    expect(icon.toolTip() == t("status_off", "ru"), "off tooltip drops the server")
+    expect(icon.toolTip() == tray_tooltip(
+        tunnel_up=False, busy=False, stopping=False, server_name="North", language="ru",
+    ), "off helper")
+    icon.set_state(tunnel_up=True, busy=False, stopping=False, server_name="North")
+    expect(icon.toolTip() == f"{t('status_on', 'ru')} · North", "on tooltip names the server")
+    expect("vless://" not in icon.toolTip(), "tooltip shows a link")
+    icon.set_state(tunnel_up=False, busy=True, stopping=False, server_name="North")
+    expect(icon.toolTip() == t("status_connecting", "ru"), "connecting tooltip is only the state")
+    icon.set_state(tunnel_up=False, busy=False, stopping=True, server_name="North")
+    expect(icon.toolTip() == t("status_stopping", "ru"), "stopping tooltip is only the state")
+    icon.set_state(tunnel_up=False, busy=False, stopping=False, server_name="")
 
     shell_updates_icon(app)
 
