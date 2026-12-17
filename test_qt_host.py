@@ -15,6 +15,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
+from engine import icon_path
 from qt_host import QtWindowHost
 
 
@@ -49,6 +50,12 @@ def main() -> int:
     app = QApplication([])
     host = QtWindowHost()
     _assert_runtime_flags(host)
+    host.apply_icon()
+    icon_file = icon_path()
+    if icon_file is not None and host.widget.windowIcon().isNull():
+        raise AssertionError("apply_icon left a null window icon")
+    if not callable(getattr(host, "apply_icon", None)):
+        raise AssertionError("apply_icon is missing; Controller would call Tk iconbitmap")
     if host.owns_tray is not False or host.ui_class is not None or host.scheduler_class is not None:
         raise AssertionError("launcher attributes do not start empty")
 

@@ -12,9 +12,11 @@ Stable **Latest** for everyone stays **`v0.0.4beta`**. Test builds are GitHub pr
 
 ## Where work stopped (2026-12-17)
 
-R2 Qt shell is in the client and in prerelease **v0.0.4betatest.31** (test channel only). Default UI is Qt. `--legacy-ui` uses Tk. If Qt cannot start, the client falls back to Tk. Test-update profile names: `admin`, `mylaptop`, `LapTopRazLom`. Latest stays **v0.0.4beta**. Do not promote a test build.
+R2 Qt shell is the default window in prerelease **v0.0.4betatest.32** (test channel only). Four tabs: Главная, Серверы, Напрямую, Настройки. X hides to tray. `--legacy-ui` still opens Tk. A real Qt failure before the first window still falls back to Tk.
 
-Previous installed test was **v0.0.4betatest.30**, commit `1332fcda515b7662343ce5edeb191532c1dee293`. The owner confirmed that build connects and traffic flows. `LapTopRazLom` applies after .31 is installed, not on the older client. R3–R5 were not started.
+**v0.0.4betatest.31** did start the Qt path. `Controller` then called Tk `iconbitmap` because `QtWindowHost` had no `apply_icon`. That `AttributeError` happened before `show()`, `try_launch_qt` returned False, and the owner got the old Tk window. The frozen tree already had PySide6 and `qwindows.dll`. The fix is `QtWindowHost.apply_icon`. `LapTopRazLom` is a test-update name only after .32 is installed. R3 visual layer is not in this release. Latest stays **v0.0.4beta**. Do not promote a test build.
+
+Previous installed test that connected was **v0.0.4betatest.30**, commit `1332fcda515b7662343ce5edeb191532c1dee293`. The owner confirmed that build connects and traffic flows. R3–R5 were not started.
 
 ## R2 — Qt shell, this test prerelease
 
@@ -140,7 +142,7 @@ On this PC an older install-version reading was **0.0.4betatest.9** (admin test 
 - Installer download: https://github.com/aakraykov-maker/cascade-client/releases/latest/download/CascadeSetup.exe
 - All versions: https://github.com/aakraykov-maker/cascade-client/releases
 - README on the repo home has both links. Public text stays short English and does not say VPN, proxy, VLESS, sing-box, tunnel, or bypass.
-- Current published Latest: **0.0.4beta** (tag `v0.0.4beta`). Test prerelease for this send is `0.0.4betatest.31` (R2 Qt shell, test channel only). Previous installed test was `0.0.4betatest.30` (R1, commit `1332fcda515b7662343ce5edeb191532c1dee293`). Do not promote a test build to Latest. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
+- Current published Latest: **0.0.4beta** (tag `v0.0.4beta`). Test prerelease for this send is `0.0.4betatest.32` (R2 Qt window, test channel only). `.31` fell back to Tk before the window was shown. Previous installed test that connected was `0.0.4betatest.30` (R1, commit `1332fcda515b7662343ce5edeb191532c1dee293`). Do not promote a test build to Latest. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
 - Latest release assets: `Cascade-payload.zip`, `Cascade-payload.zip.sig`, and `CascadeSetup.exe`. Older tags through `v0.0.2fix4` had their assets removed after a payload was published with a user profile. Published payloads must stay clean: no settings, no pasted link, no private key. Payloads are Ed25519-signed. Installer and updater verify the signature before unpack and reject zip-slip. Download hosts are pinned to GitHub. No GitHub token on the normal path.
 - Private signing key file: `%LOCALAPPDATA%\CascadeClient\update-signing.key` (also a release-keys copy). Not in git. Drive upload was asked and not confirmed.
 - Install dir default: `%LOCALAPPDATA%\Programs\Cascade`. The installer can pick another folder, writes an HKCU uninstall key so the app shows in Windows Apps, then closes. Checkbox «Открыть клиент, когда установка будет завершена» defaults on and starts the client only if it stays checked. The installer always downloads the newest signed payload from GitHub; the user only runs `CascadeSetup.exe`. Settings, kept across upgrades: `%LOCALAPPDATA%\CascadeClient`. Desktop shortcut: `DarkM cascade-client.lnk`. Start Menu shortcut exists.

@@ -9,7 +9,10 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QWidget
+
+from engine import icon_path
 
 Callback = Callable[[], None]
 
@@ -48,6 +51,13 @@ class QtWindowHost(QObject):
     def winfo_id(self) -> int:
         # Offscreen has no native HWND; Windows platform returns the real id.
         return int(self.widget.winId())
+
+    def apply_icon(self) -> None:
+        """Set the Qt window icon. Controller uses this instead of Tk iconbitmap."""
+        path = icon_path()
+        if path is None:
+            return
+        self.widget.setWindowIcon(QIcon(str(path)))
 
     def iconify(self) -> None:
         was = self._state
