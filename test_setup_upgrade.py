@@ -221,8 +221,90 @@ def test_decide_actions() -> None:
     expect("github_only=True" in src, "gui github_only")
 
 
+def test_stable_latest_not_baked_version() -> None:
+    setup = load_setup()
+    os.environ.pop("CASCADE_SETUP_VERSION", None)
+    release = {"tag_name": "v0.0.4beta", "draft": False, "prerelease": False}
+    incoming = setup.incoming_setup_version(release)
+    expect(incoming == "0.0.4beta", "latest stable tag is the incoming version")
+    expect("return APP_VERSION" not in Path(setup.__file__).read_text(encoding="utf-8"), "no baked fallback")
+    expect(
+        setup.decide_install_action(True, "0.0.3beta", incoming) == "replace",
+        "0.0.3beta must update to 0.0.4beta",
+    )
+    expect(
+        setup.decide_install_action(True, "0.0.4beta", incoming) == "repair",
+        "same version is not an update",
+    )
+    expect(
+        setup.decide_install_action(True, "0.0.4betatest.1", incoming) == "abort_newer",
+        "newer installed build is refused",
+    )
+    expect(
+        setup.decide_install_action(True, "0.0.5", incoming) == "abort_newer",
+        "higher installed build is refused",
+    )
+    try:
+        setup.incoming_setup_version(None)
+    except setup.VersionCheckError as exc:
+        text = str(exc)
+        expect("новая" not in text, "missing release is not newer-installed")
+        expect("newer" not in text.lower(), "missing release is not newer-installed en")
+    else:
+        raise SystemExit("fail: missing release must not fall back to the baked version")
+    try:
+        setup.incoming_setup_version(
+            {"tag_name": "v0.0.4betatest.37", "draft": False, "prerelease": True}
+        )
+    except setup.VersionCheckError as exc:
+        text = str(exc)
+        expect("новая" not in text and "newer" not in text.lower(), "prerelease is not newer-installed")
+    else:
+        raise SystemExit("fail: a test prerelease is not the normal latest")
+    try:
+        setup.incoming_setup_version(
+            {"tag_name": "v0.0.4betatest.37", "draft": False, "prerelease": False}
+        )
+    except setup.VersionCheckError as exc:
+        text = str(exc)
+        expect("новая" not in text and "newer" not in text.lower(), "test tag is not newer-installed")
+    else:
+        raise SystemExit("fail: a test-channel tag is not the normal latest")
+
+
+def test_github_unreachable_is_not_newer() -> None:
+    setup = load_setup()
+    os.environ.pop("CASCADE_SETUP_VERSION", None)
+    os.environ["CASCADE_SETUP_TEST"] = "1"
+
+    def offline(_url: str) -> dict:
+        raise OSError("offline")
+
+    setup.api_json = offline
+    with TemporaryDirectory(prefix="cascade-setup-test-") as raw:
+        program = Path(raw) / "Cascade"
+        program.mkdir()
+        not_real_dirs(program)
+        (program / "Cascade.exe").write_bytes(b"old-exe")
+        write_program_version(program, "0.0.3beta")
+        try:
+            setup.run_install(github_only=True, dest=program)
+        except setup.NewerInstalledError:
+            raise SystemExit("fail: offline check reported a newer install")
+        except setup.VersionCheckError as exc:
+            text = str(exc)
+            expect("новая" not in text, "offline is not newer-installed")
+            expect("newer" not in text.lower(), "offline is not newer-installed en")
+        else:
+            raise SystemExit("fail: offline check must stop")
+        expect((program / "Cascade.exe").read_bytes() == b"old-exe", "offline left the install in place")
+        expect(read_program_version(program) == "0.0.3beta", "offline left the version in place")
+
+
 def main() -> int:
     expect(bool(APP_VERSION), "APP_VERSION")
+    test_stable_latest_not_baked_version()
+    test_github_unreachable_is_not_newer()
     test_decide_actions()
     test_older_002_replaced()
     test_newer_003_left_in_place()

@@ -19,9 +19,9 @@ if not getattr(sys, "frozen", False):
 
 from uninstall_stub import write_uninstall_cmd
 from version import (
-    APP_VERSION,
     VERSION_FILENAME,
     compare,
+    is_test_version,
     read_program_version,
     strip_release_tag,
     write_program_version,
@@ -69,6 +69,7 @@ MSG = {
         "bad_sig": "Подпись файла не подтвердилась. Установка остановлена.",
         "import_fail": "Не удалось запустить установщик: {error}",
         "already_newer": "Уже установлена более новая версия.",
+        "check_failed": "Не удалось проверить последнюю версию.",
         "close_running": "Программа запущена. Закрыть её и продолжить установку?",
         "running_cli": "Программа запущена. Закройте её и повторите установку.",
         "launch_after": "Открыть клиент, когда установка будет завершена",
@@ -85,6 +86,7 @@ MSG = {
         "bad_sig": "The file signature could not be verified. Setup stopped.",
         "import_fail": "Setup could not start: {error}",
         "already_newer": "A newer version is already installed.",
+        "check_failed": "Could not check the latest version.",
         "close_running": "The program is running. Close it and continue setup?",
         "running_cli": "The program is running. Close it and run setup again.",
         "launch_after": "Open the client when setup finishes",
@@ -129,6 +131,10 @@ class NewerInstalledError(RuntimeError):
     """Installed program is newer than the payload being installed."""
 
 
+class VersionCheckError(RuntimeError):
+    """Latest stable release could not be read. Not a newer-installed result."""
+
+
 class InstallAborted(RuntimeError):
     """Setup stopped without changing the program directory."""
 
@@ -150,15 +156,30 @@ def _is_inside(path: Path, root: Path) -> bool:
         return False
 
 
+def _require_stable_release(release: dict | None) -> str:
+    """Return the stable tag version. A missing or test release is a failed check."""
+    if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+        raise VersionCheckError(tr("check_failed"))
+    tag = str(release.get("tag_name") or "").strip()
+    version = strip_release_tag(tag)
+    if not version or is_test_version(version):
+        raise VersionCheckError(tr("check_failed"))
+    return version
+
+
 def incoming_setup_version(release: dict | None = None) -> str:
+    """Version the setup will install.
+
+    A GitHub release, when given, wins. The copy frozen into this exe is not a
+    stand-in for the latest stable release. With no release, only an explicit
+    CASCADE_SETUP_VERSION (local payload tests) is accepted.
+    """
+    if release is not None:
+        return _require_stable_release(release)
     env = os.environ.get("CASCADE_SETUP_VERSION", "").strip()
     if env:
         return strip_release_tag(env)
-    if release is not None:
-        tag = str(release.get("tag_name") or "").strip()
-        if tag:
-            return strip_release_tag(tag)
-    return APP_VERSION
+    raise VersionCheckError(tr("check_failed"))
 
 
 def decide_install_action(exe_exists: bool, installed_version: str | None, incoming: str) -> str:
@@ -371,9 +392,13 @@ def shortcuts_enabled() -> bool:
 
 
 def fetch_latest_release() -> dict:
-    data = api_json(API_LATEST)
+    try:
+        data = api_json(API_LATEST)
+    except Exception as exc:
+        raise VersionCheckError(tr("check_failed")) from exc
     if not isinstance(data, dict):
-        raise RuntimeError("GitHub latest release was not an object")
+        raise VersionCheckError(tr("check_failed"))
+    _require_stable_release(data)
     return data
 
 
@@ -705,6 +730,10 @@ def run_gui() -> int:
                 text = str(exc)[:240] or tr("already_newer")
                 root.after(0, lambda message=text: show_error(message))
                 return
+            except VersionCheckError as exc:
+                text = str(exc)[:240] or tr("check_failed")
+                root.after(0, lambda message=text: show_error(message))
+                return
             except InstallAborted as exc:
                 text = str(exc)[:240] or tr("running_cli")
                 root.after(0, lambda message=text: show_error(message))
@@ -747,6 +776,9 @@ def main() -> int:
             installed = run_install()
         except NewerInstalledError as exc:
             print(str(exc) or tr("already_newer"), file=sys.stderr)
+            return 1
+        except VersionCheckError as exc:
+            print(str(exc) or tr("check_failed"), file=sys.stderr)
             return 1
         except InstallAborted as exc:
             print(str(exc) or tr("running_cli"), file=sys.stderr)

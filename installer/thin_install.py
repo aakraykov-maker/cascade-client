@@ -16,12 +16,11 @@ else:
 import tkinter as tk
 from tkinter import messagebox
 
+import thin_setup
 from github_release import (
-    PINNED_TAG,
     RELEASE_ASSET,
     download_asset,
     find_asset,
-    release_by_tag,
 )
 from payload_security import SIG_NAME, PayloadError, sibling_sig_path, verify_files
 from updater import copy_files, extract_zip, payload_root
@@ -37,6 +36,8 @@ _SETUP = {
         "install_now": "Скачать и установить",
         "install_done": "Установка завершена. Программу можно открыть позже.",
         "install_fail": "Не удалось установить: {error}",
+        "already_newer": "Уже установлена более новая версия.",
+        "check_failed": "Не удалось проверить последнюю версию.",
         "lang_ru": "Русский",
         "lang_en": "English",
     },
@@ -46,6 +47,8 @@ _SETUP = {
         "install_now": "Download and install",
         "install_done": "Install finished. You can open the app later.",
         "install_fail": "Install failed: {error}",
+        "already_newer": "A newer version is already installed.",
+        "check_failed": "Could not check the latest version.",
         "lang_ru": "Русский",
         "lang_en": "English",
     },
@@ -163,11 +166,18 @@ def write_uninstall_stub(install_dir: Path) -> None:
 
 
 def install_from_github(dest: Path, shortcuts: bool, progress=None) -> None:
-    release = release_by_tag(PINNED_TAG)
+    try:
+        release = thin_setup.fetch_latest_release()
+        incoming = thin_setup.incoming_setup_version(release)
+        thin_setup.planned_install_action(dest, incoming)
+    except thin_setup.VersionCheckError:
+        raise RuntimeError(t("check_failed")) from None
+    except thin_setup.NewerInstalledError:
+        raise RuntimeError(t("already_newer")) from None
     asset = find_asset(release, RELEASE_ASSET)
     sig_asset = find_asset(release, SIG_NAME)
     if asset is None or sig_asset is None:
-        raise RuntimeError(f"release {PINNED_TAG} has no {RELEASE_ASSET} and {SIG_NAME}")
+        raise RuntimeError(f"latest release has no {RELEASE_ASSET} and {SIG_NAME}")
     with tempfile.TemporaryDirectory(prefix="cascade-setup-") as tmp:
         zip_path = Path(tmp) / RELEASE_ASSET
         sig_path = sibling_sig_path(zip_path)
