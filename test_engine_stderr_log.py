@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from engine import EngineSupervisor
+from engine_helper import _detail
 
 
 def expect(cond: bool, msg: str) -> None:
@@ -38,6 +40,31 @@ def _close_helper() -> None:
         handler.flush()
         handler.close()
         log.removeHandler(handler)
+
+
+def _assert_process_exit_log() -> None:
+    line = "set ipv6 address: Element not found"
+    script = (
+        "import sys; sys.stderr.write("
+        + repr(line + "\n")
+        + "); sys.stderr.flush(); raise SystemExit(3)"
+    )
+    _close_helper()
+    with TemporaryDirectory(prefix="cascade-stderr-exit-") as raw:
+        os.environ["LOCALAPPDATA"] = raw
+        sup = EngineSupervisor()
+        try:
+            sup.spawn([sys.executable, "-c", script])
+            assert sup._waiter is not None
+            sup._waiter.join(timeout=15)
+            detail = _detail(sup)
+            text = _read_log(Path(raw))
+        finally:
+            sup.stop()
+        expect(detail == line, "ui detail is the stderr line")
+        expect(line in text, "process-exit log stores the stderr line")
+        expect("stage4-stderr-marker" not in text, "log is not only the marker")
+        expect(text.count("sing-box:") >= 1, "log names sing-box")
 
 
 def _read_log(root: Path) -> str:
@@ -84,6 +111,8 @@ def main() -> int:
             expect("[redacted-key]" in text, "pem placeholder")
             expect("BEGIN PRIVATE KEY" not in text, "pem header stripped")
             expect(sup.process_handle is None, "still no process")
+            _close_helper()
+            _assert_process_exit_log()
         print("stderr log tests ok")
         return 0
     finally:

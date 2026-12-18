@@ -271,7 +271,9 @@ def _dns_document(profile: VlessProfile, bypass_suffixes: list[str] | None = Non
         rules.append({"domain": [host], "action": "route", "server": "local"})
     suffixes = list(bypass_suffixes or [])
     if suffixes:
-        rules.append({"domain_suffix": suffixes, "action": "route", "server": "local"})
+        # House DNS is reached through the tunnel. "local" would use a resolver
+        # on a physical adapter, which the port-53 block cuts off while connected.
+        rules.append({"domain_suffix": suffixes, "action": "route", "server": "house"})
     if rules:
         document["rules"] = rules
     return document
@@ -1038,6 +1040,7 @@ class EngineSupervisor:
         self._stderr_repeat_key: str | None = None
         self._stderr_suppressed: int = 0
         self._stderr_log_disabled: bool = False
+        self._shown_failure_logged = False
         self._lock = threading.Lock()
         self._waiter: threading.Thread | None = None
 
@@ -1155,6 +1158,21 @@ class EngineSupervisor:
         if emit_line:
             self._write_stderr_log(redacted)
 
+    def note_shown_failure(self) -> str:
+        """Log the same short stderr line the UI shows for a process exit."""
+        text = self.failure_detail()
+        if not text:
+            return ""
+        with self._lock:
+            if self._shown_failure_logged:
+                return text
+            self._shown_failure_logged = True
+        try:
+            helper_logger().warning("sing-box: %s", text)
+        except Exception:
+            self._stderr_log_disabled = True
+        return text
+
     def _flush_stderr_suppressed(self) -> None:
         with self._lock:
             suppressed = self._stderr_suppressed
@@ -1189,6 +1207,7 @@ class EngineSupervisor:
                     self._remember_stderr(raw.decode("utf-8", errors="replace"))
             if pending.strip():
                 self._remember_stderr(pending.decode("utf-8", errors="replace"))
+            self.note_shown_failure()
         finally:
             _close_handle(handle)
             self._stderr_read = None

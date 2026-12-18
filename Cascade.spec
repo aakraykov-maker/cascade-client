@@ -33,6 +33,7 @@ a = Analysis(
         'release_manifest',
         'uninstall_stub',
         'engine_helper',
+        'dns_guard',
         'connection',
         'client_log',
         'redact',

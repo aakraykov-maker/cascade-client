@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
+import os
 import sys
 import threading
 from ctypes import wintypes
@@ -117,6 +119,13 @@ def _assert_waiter_records_exit() -> None:
         expect(sup.exit_code == 3, f"waiter exit code {sup.exit_code}")
         expect(any("stage4-stderr-marker" in line for line in sup.stderr_lines), "waiter kept stderr")
         expect("sing-box" not in script, "stderr process is not sing-box")
+        log = logging.getLogger("helper")
+        for handler in log.handlers:
+            handler.flush()
+        root = os.environ.get("LOCALAPPDATA")
+        expect(bool(root), "stderr log uses a temp directory")
+        logged = (Path(root) / "CascadeClient" / "logs" / "helper.log").read_text(encoding="utf-8")
+        expect("stage4-stderr-marker" in logged, "process exit writes stderr to the log")
     finally:
         sup.stop()
         expect(sup.process_handle is None, "process handle closed")
@@ -237,15 +246,35 @@ def _tun_presence() -> tuple[tuple[str, bool, bool], ...]:
     return tuple((name, tun_adapter_present(name), wintun_devnode_present(name)) for name in names)
 
 
+def _close_helper_log() -> None:
+    log = logging.getLogger("helper")
+    for handler in list(log.handlers):
+        handler.flush()
+        handler.close()
+        log.removeHandler(handler)
+
+
 def main() -> int:
     before = _tun_presence()
-    _assert_ctypes()
-    _assert_job_object()
-    _assert_waiter_records_exit()
-    _assert_kill_on_close()
-    _assert_readiness()
-    _assert_socks_clash()
-    _assert_configs()
+    old = os.environ.get("LOCALAPPDATA")
+    try:
+        with TemporaryDirectory(prefix="cascade-supervisor-log-") as raw:
+            os.environ["LOCALAPPDATA"] = raw
+            try:
+                _assert_ctypes()
+                _assert_job_object()
+                _assert_waiter_records_exit()
+                _assert_kill_on_close()
+                _assert_readiness()
+                _assert_socks_clash()
+                _assert_configs()
+            finally:
+                _close_helper_log()
+    finally:
+        if old is None:
+            os.environ.pop("LOCALAPPDATA", None)
+        else:
+            os.environ["LOCALAPPDATA"] = old
     after = _tun_presence()
     expect(before == after, "tests did not create or remove tun adapters")
     print("engine supervisor tests ok")

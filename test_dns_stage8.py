@@ -102,8 +102,8 @@ def main() -> int:
     expect(lan_at < cidr_at < suffix_at < reject_at, "user direct rules sit after lan and before ipv6 reject")
     expect(
         bypassed["dns"].get("rules")
-        == [{"domain_suffix": ["example.ru"], "action": "route", "server": "local"}],
-        "user suffix uses local dns",
+        == [{"domain_suffix": ["example.ru"], "action": "route", "server": "house"}],
+        "user suffix uses tunneled house dns",
     )
     dumped = json.dumps(bypassed)
     expect("localhost" not in dumped, "rejected domain stays out")

@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-APP_VERSION = "0.1.1release"
+APP_VERSION = "0.1.1releasetest.1"
 VERSION_FILENAME = "cascade.version"
 _TOKEN = re.compile(r"(\d+|[A-Za-z]+)")
-_TEST_SUFFIX = re.compile(r"(?:\d|beta|fix)test(?:\.\d+)?$", re.IGNORECASE)
+_TEST_SUFFIX = re.compile(r"(?:\d|beta|fix|release)test(?:\.\d+)?$", re.IGNORECASE)
 
 
 def strip_release_tag(value: str) -> str:
@@ -77,8 +77,9 @@ def is_newer(remote: str, local: str) -> bool:
 def is_test_version(value: str) -> bool:
     """True when the version ends in the test suffix, optionally plus .<digits>.
 
-    Examples: 0.0.3betatest, 0.0.3betatest.1. Words that merely contain those
-    letters (latest, contest) are not test versions.
+    Examples: 0.0.3betatest, 0.0.3betatest.1, 0.1.1releasetest.1. Words that
+    merely contain those letters (latest, contest) are not test versions.
+    0.1.1release is not a test version.
     """
     text = strip_release_tag(value).casefold()
     return bool(_TEST_SUFFIX.search(text))

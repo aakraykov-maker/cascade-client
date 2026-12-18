@@ -20,6 +20,7 @@ from pathlib import Path
 
 from bypass_rules import validate_cidr_list, validate_domain_list
 from client_log import helper_logger
+from dns_guard import arm_port53_block, clear_port53_block
 from connection import combine_rates, judge_health, rate_from_totals
 from engine import (
     LEGACY_TUN_NAMES,
@@ -41,7 +42,6 @@ from engine import (
     tun_adapter_present,
     wait_until_ready,
 )
-from redact import redact_text
 from version import APP_VERSION
 
 HELPER_HOST = "127.0.0.1"
@@ -602,7 +602,7 @@ class HelperStart:
 def _detail(supervisor: EngineSupervisor | None) -> str:
     if supervisor is None:
         return ""
-    return redact_text(supervisor.failure_detail())[:180]
+    return supervisor.note_shown_failure()
 
 
 def _reap_dead_gui(session: EngineSession, pid: int) -> None:
@@ -658,6 +658,7 @@ class EngineSession:
         sup.start_singbox(config_path, port=api_port, secret=secret)
         ready = wait_until_ready(sup, timeout=READY_DEADLINE_SEC)
         if ready.ok:
+            arm_port53_block()
             return HelperStart("ready", ReadinessReason.READY.value)
         reason = ready.reason.value
         self._stop_locked()
@@ -702,6 +703,7 @@ class EngineSession:
         self.stat_at = 0.0
         if sup is not None:
             sup.stop()
+        clear_port53_block()
         drop_leftover_tun(apply=True)
 
 
@@ -1216,6 +1218,7 @@ def serve() -> int:
     sock.settimeout(1.0)
     session.listen_sock = sock
     stop_engine_images()
+    clear_port53_block()
     drop_leftover_tun(apply=True)
     try:
         while True:
