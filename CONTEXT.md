@@ -8,11 +8,17 @@ Agents must not start the Cascade tunnel here, press Connect, or launch the inst
 
 Laptop checks stay the owner's, by hand. Agents must not SSH to the laptop, install on it, launch its client, or change its task. Subagents: medium reasoning, fast off.
 
-Stable **Latest** for everyone stays **`v0.0.4beta`**. Test builds are GitHub prereleases. Do not promote a test build to Latest. Do not install **v0.0.4betatest.4** or **.5** (incomplete).
+Stable **Latest** for everyone is **`v0.1.1release`** (2026-12-19). Test builds stay GitHub prereleases. Do not promote a test build to Latest. Do not install **v0.0.4betatest.4** or **.5** (incomplete).
+
+## Release 0.1.1 (2026-12-19)
+
+**0.1.1release** is GitHub Latest: tag `v0.1.1release`, stable, not a prerelease. Commit `1aca9c69479c94ecdb3ea24d085d2b8687485165` on master. Updater offers it to 0.1.0release off the test channel. Installed Cascade.exe on this PC was not replaced. CascadeSetup.exe was not rebuilt; the public-branch installer link is still the 0.1.0 setup, and that setup downloads Latest. This release does not close the DNS leak. The leak and the undone stages are in `cascade-panel/CONTEXT.md`.
+
+TUN address is the IPv4 /30 only. Removed `fdfe:dcba:9876::1/126` from tun address and `fdfe:dcba:9876::/126` from route_address. `ip_version` 6 reject stays. `::/0` was not added. Reason: sing-box died on every profile with "set ipv6 address: Element not found" before connect.
 
 ## Where work stopped (2026-12-18)
 
-Stages 1 through R4 are done. Do not redo them. Next stage is R5 only. Current test prerelease is **v0.0.4betatest.36** (test channel). Latest stays **v0.0.4beta**. Do not promote a test build.
+Stages 1 through R4 are done. Do not redo them. Next stage is R5 only. Current test prerelease is **v0.0.4betatest.36** (test channel). Published Latest is **v0.1.1release** (see Release 0.1.1). Do not promote a test build.
 
 **v0.0.4betatest.36** — the owner rejected the header chip that only said «Нет». The chip and its empty header strip are removed. «Обновлений нет.» stays on the Settings page only. No modal for a no-update result. Commit `18ae245`. The owner had not yet confirmed .36 in chat; they had said the rest of .35 looked fine. Do not bring the header «Нет» chip back.
 
@@ -73,7 +79,7 @@ Stage 10 (maintenance window: Keenetic reboot, VPS reboot, WAN unplug, power-los
 
 On 2026-12-17 odarkmo was rebooted exactly once and came back; that reboot is verified. SSH returned in about 55 seconds. Keenetic was not rebooted. VPS was not rebooted. Do not send a second odarkmo reboot unless the owner asks. Service check is in `cascade-panel/CONTEXT.md`.
 
-Latest stays **v0.0.4beta**. Do not promote a test build. Long-plan stages 1–5 and the DNS split are done in `cascade-panel/CONTEXT.md`. The older client stages 1–9 through .25 are a different numbering and stay done.
+Published Latest is **v0.1.1release** (see Release 0.1.1). Do not promote a test build. Long-plan stages 1–5 and the DNS split are done in `cascade-panel/CONTEXT.md`. The older client stages 1–9 through .25 are a different numbering and stay done.
 
 ### v0.0.4betatest.26
 
@@ -93,7 +99,7 @@ Owner test the same evening: exclusions work. 2ip.ru redirects to 2ip.io, so an 
 
 ## Earlier stop (2026-12-15)
 
-The 2026-12-15 client step (Stage 2 of that day's plan) shipped as GitHub prerelease **v0.0.4betatest.25**, tag commit `60d7e8b`. It is a prerelease. Latest stays **v0.0.4beta** (2026-12-07). Do not promote a test build. Assets: signed payload, signature, installer, signed manifest. Channel test. Stages 1–9 of the older client run are done. Do not redo them. The current stop is the 2026-12-18 section above.
+The 2026-12-15 client step (Stage 2 of that day's plan) shipped as GitHub prerelease **v0.0.4betatest.25**, tag commit `60d7e8b`. It is a prerelease. Latest stays **v0.0.4beta** (2026-12-07). Do not promote a test build. Assets: signed payload, signature, installer, signed manifest. Channel test. Stages 1–9 of the older client run are done. Do not redo them. The current published stop is Release 0.1.1 (2026-12-19). The 2026-12-18 section is the R-stage state.
 
 Proxy outbound in `build_singbox_config` has no network key; `packet_encoding` remains `xudp`. Proof: with `network` `tcp` injected only on a JSON copy, sing-box 1.14.7 stderr contains `UDP is not supported by outbound: proxy`; the real config does not. Script `test_singbox_udp_piece4.py`. No TUN. No new vless line is required for UDP. Do not build a second config per user.
 
@@ -117,7 +123,7 @@ That older run's stage 6 stays done. They have **not** reported the .18 laptop r
 
 Laptop results before .18 (do not repeat these tests): **.14** and **.15** after reboot showed «Служба подключения не запустилась», only the program window, no Windows shield. **.16** moved approval to the Tk thread; still no shield; reboot failed. **.17** removed the skip-consent flag; program Yes, then immediately «Служба подключения не запустилась», no Windows shield; owner updated and rebooted. **.18** was published and code-checked only.
 
-Older client run: stages **1–5** are accepted. The owner said «продолжай» after them. Not the 2026-12 long plan. **Stage 1** shipped **`v0.0.4betatest.6`** (through `7f7df3a`): rotating redacted logs 1 MB × 3 under `%LOCALAPPDATA%\CascadeClient\logs` (`gui.log`, `helper.log`); redaction covers UUIDs, `vless://` bodies, IP literals (including compressed and IPv4-mapped IPv6), and exception tracebacks; atomic settings tmp + `os.replace` + `settings.json.bak` (a corrupt file that cannot be moved aside must not overwrite a good bak); language cached in memory; settings button «Сохранить отчёт». **Stage 2** is the panel, not this repo. **Stage 3** shipped and owner-confirmed **`v0.0.4betatest.9`** (`39c49f1`): IP-literal servers get server-direct `/32` or `/128` only; hostnames get no `ip_cidr` rule, `domain_resolver` `"local"`, `auto_detect_interface` stays true; TUN keeps the existing ULA `/126` plus the existing IPv4 address; `strict_route` stays false; IPv6 reject stays after server-direct and lan-direct, method default, `no_drop` true; YouTube and Twitch were restored by limiting `route_address` to that ULA prefix so `auto_route` does not install an IPv6 default route. **.7** and **.8** did not fix video. test-ipv6.com showing IPv4 only and score 0/10 is the intended closed leak, not a bug. Phone on V2Box was never broken on this work. **Stage 4** shipped, then the dead Connect button after disconnect was fixed in **`v0.0.4betatest.11`**: the button shows «Отключение…»; a click during stop shows «Отключение ещё идёт.». Owner accepted. **Stage 5** shipped as **.12**, then counters stuck at 0 and Wi-Fi-off was invisible while connected. Fixed in **`v0.0.4betatest.13`**: Clash `/traffic` is a stream; uplink probe while connected (one miss is a hiccup, three misses show «Сеть пропала. Проверьте Wi‑Fi.»). Owner accepted.
+Older client run: stages **1–5** are accepted. The owner said «продолжай» after them. Not the 2026-12 long plan. **Stage 1** shipped **`v0.0.4betatest.6`** (through `7f7df3a`): rotating redacted logs 1 MB × 3 under `%LOCALAPPDATA%\CascadeClient\logs` (`gui.log`, `helper.log`); redaction covers UUIDs, `vless://` bodies, IP literals (including compressed and IPv4-mapped IPv6), and exception tracebacks; atomic settings tmp + `os.replace` + `settings.json.bak` (a corrupt file that cannot be moved aside must not overwrite a good bak); language cached in memory; settings button «Сохранить отчёт». **Stage 2** is the panel, not this repo. **Stage 3** shipped and owner-confirmed **`v0.0.4betatest.9`** (`39c49f1`): IP-literal servers get server-direct `/32` or `/128` only; hostnames get no `ip_cidr` rule, `domain_resolver` `"local"`, `auto_detect_interface` stays true; TUN keeps the existing ULA `/126` plus the existing IPv4 address; `strict_route` stays false; IPv6 reject stays after server-direct and lan-direct, method default, `no_drop` true; YouTube and Twitch were restored by limiting `route_address` to that ULA prefix so `auto_route` does not install an IPv6 default route. **.7** and **.8** did not fix video. test-ipv6.com showing IPv4 only and score 0/10 is the intended closed leak, not a bug. Phone on V2Box was never broken on this work. 0.1.1release later removed the ULA tun address and the ULA `route_address` prefix; `::/0` was not added. See Release 0.1.1. **Stage 4** shipped, then the dead Connect button after disconnect was fixed in **`v0.0.4betatest.11`**: the button shows «Отключение…»; a click during stop shows «Отключение ещё идёт.». Owner accepted. **Stage 5** shipped as **.12**, then counters stuck at 0 and Wi-Fi-off was invisible while connected. Fixed in **`v0.0.4betatest.13`**: Clash `/traffic` is a stream; uplink probe while connected (one miss is a hiccup, three misses show «Сеть пропала. Проверьте Wi‑Fi.»). Owner accepted.
 
 Mobile first page load over the VPN stays slow on purpose. Do not “fix” it. Discord voice and Steam voice worked on prerelease .25 (see Where work stopped). Do not treat them as still broken. On Windows 11 the cascade adapter is seen via Win+R `ncpa.cpl`. The owner confirmed the adapter appears and disappears quickly. That part is fine.
 
@@ -151,10 +157,10 @@ On this PC an older install-version reading was **0.0.4betatest.9** (admin test 
 
 - Windows per-user app. Not an Amnezia build. Do not start the tunnel on this PC during tests. Amnezia must stay.
 - Public GitHub: https://github.com/aakraykov-maker/cascade-client
-- Installer download: https://github.com/aakraykov-maker/cascade-client/releases/latest/download/CascadeSetup.exe
+- Installer download: https://github.com/aakraykov-maker/cascade-client/releases/latest/download/CascadeSetup.exe. CascadeSetup.exe was not rebuilt for 0.1.1release. The public-branch installer link is still the 0.1.0 setup, and that setup downloads Latest.
 - All versions: https://github.com/aakraykov-maker/cascade-client/releases
 - README on the repo home has both links. Public text stays short English and does not say VPN, proxy, VLESS, sing-box, tunnel, or bypass.
-- Current published Latest: **0.0.4beta** (tag `v0.0.4beta`). Current test prerelease is `0.0.4betatest.36` (test channel only). Stages 1 through R4 are done. Next is R5 only. Do not promote a test build to Latest. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
+- Current published Latest: **0.1.1release** (tag `v0.1.1release`, stable, not a prerelease; see Release 0.1.1). Current test prerelease is `0.0.4betatest.36` (test channel only). Stages 1 through R4 are done. Next is R5 only. Do not promote a test build to Latest. Small updates bump only the number after `fix` or the beta label. Label in the app is `ver.` plus that version. Comparer still orders `0.0.2` < `0.0.2fix` < `0.0.2fix2` < `0.0.3`.
 - Tray icon is `assets/cascade.ico` plus a state dot about 6.5 px at 16 px. Not the chevron. The menu must update while the window is hidden: connected shows «Отключить», not «Подключиться».
 - EqualTabBar: four tabs share the width. At 380–400 px, icons are hidden and the font is about 10 px so the Russian labels are fully visible. Wide windows return to 14 px and icons.
 - Contrast: the owner kept the specified hex. Token rule `#1A1F26` on surface and ground is a hairline and is exempt from the 3:1 UI check. Do not recolor it.
