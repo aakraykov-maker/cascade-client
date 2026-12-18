@@ -23,7 +23,9 @@ def expect(cond: bool, msg: str) -> None:
 
 
 def main() -> int:
-    expect(bool(APP_VERSION), "APP_VERSION")
+    expect(APP_VERSION == "0.1.1release", "APP_VERSION")
+    expect(is_newer("0.1.1release", "0.1.0release"), "0.1.1release newer than 0.1.0release")
+    expect(not is_test_version(APP_VERSION), "0.1.1release is not a test build")
     expect(parse_version("0.0.2fix3") == (0, 0, 2, "fix", 3), "parse 0.0.2fix3")
     expect(parse_version("0.0.2fix4") == (0, 0, 2, "fix", 4), "parse 0.0.2fix4")
     expect(parse_version("0.0.2fix5") == (0, 0, 2, "fix", 5), "parse 0.0.2fix5")

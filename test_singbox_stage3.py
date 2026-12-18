@@ -49,11 +49,13 @@ def _last_direct_ip_index(rules: list[dict]) -> int | None:
 
 def _assert_common(conf: dict) -> None:
     tun = conf["inbounds"][0]
-    expect(TUN_IPV6_ULA in tun["address"], "tun has ipv6 ula")
+    expect(TUN_IPV6_ULA not in tun["address"], "tun has no ipv6 ula address")
+    expect(all(":" not in item for item in tun["address"]), "tun address is ipv4 only")
     expect(tun["strict_route"] is False, "strict_route false")
-    expect(tun.get("route_address") == [TUN_IPV6_ULA_ROUTE], "auto_route ipv6 is ula only")
-    expect("::/0" not in (tun.get("route_address") or []), "no ipv6 default via tun")
-    expect("2000::/3" not in (tun.get("route_address") or []), "no public ipv6 via tun")
+    route_address = tun.get("route_address") or []
+    expect(TUN_IPV6_ULA_ROUTE not in route_address, "no ula route_address")
+    expect("::/0" not in route_address, "no ipv6 default via tun")
+    expect("2000::/3" not in route_address, "no public ipv6 via tun")
     expect(conf["route"]["auto_detect_interface"] is True, "auto_detect_interface")
     rules = conf["route"]["rules"]
     reject_at = _reject_index(rules)
@@ -89,7 +91,9 @@ def _check(profile: VlessProfile, *, lan_direct: bool, label: str, steal_default
         loaded = json.loads(dest.read_text(encoding="utf-8"))
         tun = loaded["inbounds"][0]
         expect(tun["auto_route"] is steal_default, f"{label} auto_route matches steal_default")
-        expect(tun.get("route_address") == [TUN_IPV6_ULA_ROUTE], f"{label} ula-only route_address")
+        written_routes = tun.get("route_address") or []
+        expect(TUN_IPV6_ULA_ROUTE not in written_routes, f"{label} no ula route_address")
+        expect("::/0" not in written_routes, f"{label} no ipv6 default via tun")
 
 
 def main() -> int:

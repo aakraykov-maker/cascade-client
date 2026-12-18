@@ -1714,11 +1714,10 @@ def build_singbox_config(
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": TUN_INTERFACE_NAME,
-                "address": [_tun_inet(), TUN_IPV6_ULA],
+                "address": [_tun_inet()],
                 "mtu": 1280,
                 "auto_route": bool(steal_default),
                 "strict_route": False,
-                "route_address": [TUN_IPV6_ULA_ROUTE],
                 # hijack sets the TUN interface DNS (same SetDNS as native) and marks
                 # packets to that address as DNS. The WFP block of port 53 on other
                 # adapters is inside StrictRoute, which stays false, so it does not run.
