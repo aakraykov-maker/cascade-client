@@ -28,10 +28,11 @@ def main() -> int:
     # not the expanded source suffix, when it decides a prerelease is eligible.
     shipped_suffix = re.compile(r"(?:\d|beta|fix)test(?:\.\d+)?$", re.IGNORECASE)
     tag = "v" + APP_VERSION
-    expect(APP_VERSION == "0.1.1releasefixtest.1", "APP_VERSION")
+    expect(APP_VERSION == "0.1.1releasefixtest.2", "APP_VERSION")
     expect(is_newer("0.1.1release", "0.1.0release"), "0.1.1release newer than 0.1.0release")
     expect(not is_test_version("0.1.1release"), "0.1.1release is not a test build")
-    expect(is_test_version(APP_VERSION), "0.1.1releasefixtest.1 is a test build")
+    expect(is_test_version(APP_VERSION), "0.1.1releasefixtest.2 is a test build")
+    expect(is_newer(APP_VERSION, "0.1.1releasefixtest.1"), "fixtest.2 newer than fixtest.1")
     expect(is_test_version("v0.1.1releasetest.1"), "expanded suffix still counts releasetest.N")
     expect(bool(shipped_suffix.search(strip_release_tag(tag).casefold())), "shipped suffix accepts this tag")
     expect(not shipped_suffix.search("0.1.1releasetest.1"), "shipped suffix rejects releasetest.1")
