@@ -269,6 +269,37 @@ def _prime_tunnel(application: Controller) -> None:
     expect(application.link.phase is Phase.CONNECTED, "health fixture is connected")
 
 
+def _assert_helper_miss_needs_two() -> None:
+    host, application = _controller()
+    stops: list[str] = []
+    application._stop_after_loss = lambda key: stops.append(key)  # type: ignore[method-assign]
+    try:
+        _prime_tunnel(application)
+        application._apply_status(application._run_id, False, None, "up")
+        expect(stops == [], "one helper miss does not stop")
+        expect(application.link.phase is Phase.CONNECTED, "one helper miss leaves the tunnel up")
+        expect(application.process is True, "one helper miss keeps the process")
+        application._apply_status(application._run_id, True, True, "up")
+        application._apply_status(application._run_id, False, None, "up")
+        expect(stops == [], "a reached status breaks the helper-miss streak")
+        expect(application.link.phase is Phase.CONNECTED, "one miss after recovery stays up")
+        application._apply_status(application._run_id, False, None, "up")
+        expect(stops == ["health_api_lost"], "two consecutive helper misses stop")
+
+        _prime_tunnel(application)
+        stops.clear()
+        application._apply_status(application._run_id, True, False, "up")
+        expect(stops == ["health_engine_dead"], "engine death still stops at once")
+
+        worker = Path(__file__).resolve().parent.joinpath("app.py").read_text(encoding="utf-8")
+        start = worker.find("def _connect_worker")
+        end = worker.find("def _connect_ok")
+        expect(start >= 0 and end > start, "connect worker is in app.py")
+        expect("_ensure_helper" in worker[start:end], "reconnect start still calls _ensure_helper")
+    finally:
+        _close(host, application)
+
+
 def _assert_api_lost_needs_two() -> None:
     host, application = _controller()
     stops: list[str] = []
@@ -319,6 +350,7 @@ def main() -> int:
     _assert_wait_is_detail()
     _assert_hidden_probe_gate()
     _assert_power_flag()
+    _assert_helper_miss_needs_two()
     _assert_api_lost_needs_two()
     print("reconnect ui tests ok")
     return 0

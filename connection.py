@@ -15,6 +15,7 @@ STATS_INTERVAL_SEC = 1.0
 PROBE_HICCUP_LIMIT = 3
 PATH_DOWN_STREAK_SEC = 30.0
 HEALTH_API_LOST_LIMIT = 2
+HELPER_MISS_LIMIT = 2
 RETRY_BACKOFF_SEC = (2, 5, 10, 20, 30)
 RETRY_STEADY_SEC = 60
 RETRY_JITTER_SEC = 12.0
@@ -238,6 +239,7 @@ class ConnectionMachine:
         self.retry_due_at: float | None = None
         self._probe_misses = 0
         self._probe_miss_since: float | None = None
+        self._helper_misses = 0
         self._retry_index = 0
         self._retry_pending = False
         self._attempt_automatic = False
@@ -292,6 +294,7 @@ class ConnectionMachine:
         self.connected_at = float(now)
         self._probe_misses = 0
         self._probe_miss_since = None
+        self._helper_misses = 0
         self.detail_key = ""
         self.recovery_key = ""
         self._attempt_automatic = False
@@ -365,10 +368,16 @@ class ConnectionMachine:
         return "idle"
 
     def status_sample(self, *, reached: bool, engine_running: bool | None) -> str:
+        """Helper status on the 5s tick. One miss stays connected. Two consecutive misses drop."""
         if self.phase is not Phase.CONNECTED:
             return "ignored"
         if not reached:
-            return "hiccup"
+            self._helper_misses += 1
+            if self._helper_misses < HELPER_MISS_LIMIT:
+                return "hiccup"
+            self._fail("health_api_lost")
+            return "error"
+        self._helper_misses = 0
         if engine_running is False:
             self._fail("health_engine_dead")
             return "error"
@@ -491,6 +500,7 @@ class ConnectionMachine:
         self.connected_at = None
         self._probe_misses = 0
         self._probe_miss_since = None
+        self._helper_misses = 0
 
     def _enter_connecting(self, *, automatic: bool) -> None:
         self._attempt_automatic = automatic

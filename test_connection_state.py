@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 
 from connection import (
     HEALTH_INTERVAL_SEC,
+    HELPER_MISS_LIMIT,
     PATH_DOWN_STREAK_SEC,
     PROBE_HICCUP_LIMIT,
     PROBE_INTERVAL_SEC,
@@ -71,12 +72,26 @@ def _assert_strings() -> None:
     expect(PROBE_INTERVAL_SEC == 45.0, "probe every 45s")
     expect(PATH_DOWN_STREAK_SEC == 30.0, "a miss streak drops at 30s")
     expect(PROBE_HICCUP_LIMIT == 3, "three samples are not the drop")
+    expect(HELPER_MISS_LIMIT == 2, "two helper misses are a real loss")
 
 
 def _assert_machine() -> None:
     machine = _connected()
     expect(machine.status_sample(reached=False, engine_running=None) == "hiccup", "status miss is a hiccup")
-    expect(machine.phase is Phase.CONNECTED, "status hiccup stays connected")
+    expect(machine.phase is Phase.CONNECTED, "one helper miss stays connected")
+    expect(machine.status_sample(reached=True, engine_running=True) == "ok", "helper status recovers")
+    expect(machine.status_sample(reached=False, engine_running=None) == "hiccup", "a recovered miss starts a new streak")
+    expect(machine.phase is Phase.CONNECTED, "one miss after recovery stays connected")
+    expect(machine.status_sample(reached=False, engine_running=None) == "error", "two consecutive helper misses drop")
+    expect(machine.phase is Phase.ERROR, "helper death is an error")
+    expect(machine.detail_key == "health_api_lost", "helper death uses the service-lost reason")
+    expect(machine.want_connected is True, "helper death keeps the wish to reconnect")
+    expect(machine.retry_delay_sec is None, "helper death does not arm path_down backoff")
+
+    machine = _connected()
+    expect(machine.status_sample(reached=False, engine_running=None) == "hiccup", "helper miss stays independent of path_down")
+    expect(machine.note_probe("hiccup") == "hiccup", "one probe miss after a helper hiccup stays connected")
+    expect(machine.phase is Phase.CONNECTED, "helper hiccup plus one probe miss stays connected")
     expect(machine.note_traffic_gap() == "hiccup", "traffic gap is a hiccup")
     expect(machine.note_probe("hiccup") == "hiccup", "one probe miss is a hiccup")
     expect(machine.phase is Phase.CONNECTED, "one probe miss stays connected")
