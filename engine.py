@@ -33,9 +33,10 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
+import client_log
 from bypass_rules import validate_cidr_list, validate_domain_list
 from client_log import helper_logger
-from connection import parse_clash_connections, parse_clash_traffic
+from connection import clash_dns_recent, parse_clash_connections, parse_clash_traffic, stderr_iface_gone
 from i18n import t
 from redact import redact_text
 from store import get_language
@@ -1041,6 +1042,7 @@ class EngineSupervisor:
         self._stderr_suppressed: int = 0
         self._stderr_log_disabled: bool = False
         self._shown_failure_logged = False
+        self.iface_gone = False
         self._lock = threading.Lock()
         self._waiter: threading.Thread | None = None
 
@@ -1140,12 +1142,14 @@ class EngineSupervisor:
         line = text.strip()
         if not line:
             return
-        redacted = redact_text(line)
+        redacted = client_log.redact_log_text(line)
         suppressed = 0
         emit_line = False
         with self._lock:
             self.stderr_lines.append(line)
             del self.stderr_lines[:-_STDERR_KEEP]
+            if stderr_iface_gone((line,)):
+                self.iface_gone = True
             if self._stderr_repeat_key == redacted:
                 self._stderr_suppressed += 1
             else:
@@ -1230,6 +1234,17 @@ class EngineSupervisor:
         if not lines:
             return ""
         return redact_text(lines[-1])[:180]
+
+    def recent_stderr(self) -> list[str]:
+        with self._lock:
+            return list(self.stderr_lines)
+
+    def tun_iface_gone(self) -> bool:
+        with self._lock:
+            if self.iface_gone:
+                return True
+            lines = list(self.stderr_lines)
+        return stderr_iface_gone(lines)
 
     def stop(self) -> None:
         job = self.job_handle
@@ -1386,6 +1401,19 @@ def read_clash_stats(port: int, secret: str, *, timeout: float = 1.3) -> dict[st
         "download_total": download_total,
         "speed_known": speed_known,
     }
+
+
+def read_clash_dns_recent(port: int, secret: str, *, timeout: float = 0.6) -> bool | None:
+    """Local Clash /connections DNS answers. None if the API did not answer."""
+    if port <= 0 or port > 65535 or not secret:
+        return None
+    try:
+        raw = _clash_body(
+            port, "/connections", secret, timeout=timeout, limit=262144, hold_open=False
+        )
+    except OSError:
+        return None
+    return clash_dns_recent(raw)
 
 
 def clash_version_ok(port: int, secret: str) -> bool:
@@ -1670,6 +1698,11 @@ def drop_leftover_tun(*, apply: bool) -> tuple[tuple[str, ...], ...]:
     return tuple(ran)
 
 
+def singbox_log_level() -> str:
+    """info only on a test version so destinations reach helper.log. Stable stays warn."""
+    return "info" if client_log.full_destination_logs() else "warn"
+
+
 def build_singbox_config(
     profile: VlessProfile,
     bypass_paths: list | None = None,
@@ -1726,7 +1759,7 @@ def build_singbox_config(
     if server_cidr is None:
         proxy["domain_resolver"] = "local"
     return {
-        "log": {"level": "warn", "timestamp": True},
+        "log": {"level": singbox_log_level(), "timestamp": True},
         "dns": _dns_document(profile, domains),
         "inbounds": [
             {

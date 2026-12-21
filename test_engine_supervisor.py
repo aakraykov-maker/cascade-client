@@ -12,6 +12,9 @@ from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import client_log
 
 from engine import (
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -225,7 +228,7 @@ def _assert_configs() -> None:
             tun = conf["inbounds"][0]
             expect(tun["strict_route"] is False, "strict_route stays false")
             expect("stack" not in tun, "stack is not set")
-            expect(conf["log"]["level"] == "warn", "warn log")
+            expect(conf["log"]["level"] == "info", "test log level is info")
             expect(conf["route"]["rules"][0].get("action") == "sniff", "sniff is first")
             expect(
                 conf["route"]["rules"][1] == {"port": 53, "action": "hijack-dns"},
@@ -239,6 +242,9 @@ def _assert_configs() -> None:
             expect(clash["external_controller"] == "127.0.0.1:9", "clash api is loopback")
             expect("stack" not in loaded["inbounds"][0], "attach does not set stack")
             check_config(dest)
+        with patch.object(client_log.version, "APP_VERSION", "0.1.2release"):
+            stable = build_singbox_config(_profile(DOC_V4), [])
+            expect(stable["log"]["level"] == "warn", "stable log level stays warn")
 
 
 def _tun_presence() -> tuple[tuple[str, bool, bool], ...]:

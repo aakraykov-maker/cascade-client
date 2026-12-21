@@ -104,27 +104,44 @@ def firewall_script(aliases: list[str], *, add: bool) -> str:
     """PowerShell that removes our rules, and adds UDP/TCP 53 blocks when asked.
 
     Alias text is base64 data, not script source. One rule covers IPv4 and IPv6.
+    A missing rule is success for clear: Remove-NetFirewallRule otherwise exits 1.
+    Arm skips a MIB alias that Windows Firewall cannot bind, and fails only when
+    no hardware rule was added.
     """
     remove = (
-        f"Remove-NetFirewallRule -DisplayName '{RULE_NAME}' -ErrorAction SilentlyContinue"
+        f"$existing = @(Get-NetFirewallRule -DisplayName '{RULE_NAME}' "
+        "-ErrorAction SilentlyContinue)\n"
+        "if ($existing.Count -gt 0) {\n"
+        f"  Remove-NetFirewallRule -DisplayName '{RULE_NAME}' -ErrorAction Stop\n"
+        "}\n"
     )
     if not add:
-        return remove + "\n"
+        return (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"{remove}"
+            "exit 0\n"
+        )
     blob = base64.b64encode("\n".join(aliases).encode("utf-8")).decode("ascii")
     return (
         "$ErrorActionPreference = 'Stop'\n"
-        f"{remove}\n"
+        f"{remove}"
         "$raw = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("
         f"'{blob}'))\n"
         "$names = @($raw -split \"`n\" | ForEach-Object { $_.Trim() } | "
         "Where-Object { $_ })\n"
+        "$added = 0\n"
         "foreach ($name in $names) {\n"
+        "  $adapter = @(Get-NetAdapter -Name $name -ErrorAction SilentlyContinue)\n"
+        "  if ($adapter.Count -eq 0) { continue }\n"
         "  foreach ($proto in @('UDP','TCP')) {\n"
         "    New-NetFirewallRule -DisplayName "
         f"'{RULE_NAME}' -Direction Outbound -Action Block -Protocol $proto "
         "-RemotePort 53 -InterfaceAlias $name -Profile Any | Out-Null\n"
+        "    $added++\n"
         "  }\n"
         "}\n"
+        "if ($added -eq 0) { throw 'port 53 block added no rule' }\n"
+        "exit 0\n"
     )
 
 
@@ -198,7 +215,26 @@ def read_address_types() -> dict[str, int] | None:
     return found
 
 
-def _run_powershell(script: str) -> int:
+def _ps_exit_text(stdout: str, stderr: str) -> str:
+    parts: list[str] = []
+    out = (stdout or "").strip()
+    err = (stderr or "").strip()
+    if out:
+        parts.append("stdout=" + out)
+    if err:
+        parts.append("stderr=" + err)
+    return " ".join(parts)
+
+
+def _decode_ps(raw: bytes | str | None) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
+
+
+def _run_powershell(script: str) -> tuple[int, str]:
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     completed = subprocess.run(
         [
@@ -213,7 +249,8 @@ def _run_powershell(script: str) -> int:
         creationflags=flags,
         timeout=30,
     )
-    return int(completed.returncode)
+    detail = _ps_exit_text(_decode_ps(completed.stdout), _decode_ps(completed.stderr))
+    return int(completed.returncode), detail
 
 
 def arm_port53_block() -> list[str]:
@@ -228,9 +265,12 @@ def arm_port53_block() -> list[str]:
         if not aliases:
             helper_logger().warning("port 53 block skipped")
             return []
-        code = _run_powershell(firewall_script(aliases, add=True))
+        code, detail = _run_powershell(firewall_script(aliases, add=True))
         if code != 0:
-            helper_logger().warning("port 53 block failed code=%s", code)
+            if detail:
+                helper_logger().warning("port 53 block failed code=%s %s", code, detail)
+            else:
+                helper_logger().warning("port 53 block failed code=%s", code)
             return []
         helper_logger().info("port 53 block armed")
         return aliases
@@ -239,11 +279,46 @@ def arm_port53_block() -> list[str]:
         return []
 
 
+def _port53_rule_query_script() -> str:
+    return (
+        "$rules = @(Get-NetFirewallRule -DisplayName "
+        f"'{RULE_NAME}' -ErrorAction SilentlyContinue)\n"
+        "if ($rules.Count -gt 0) { exit 0 } else { exit 1 }\n"
+    )
+
+
+def _port53_rules_present() -> bool | None:
+    """True when our rule exists. None when the query itself failed."""
+    try:
+        code, _detail = _run_powershell(_port53_rule_query_script())
+    except Exception:
+        return None
+    if code == 0:
+        return True
+    if code == 1:
+        return False
+    return None
+
+
+def _clear_absent_is_success(code: int, detail: str) -> bool:
+    if code == 0:
+        return True
+    folded = (detail or "").casefold()
+    if "not found" in folded or "cmdletizationquery_notfound" in folded:
+        return True
+    present = _port53_rules_present()
+    return present is False
+
+
 def clear_port53_block() -> None:
     """Remove the block. Safe when the rules are already gone."""
     try:
-        code = _run_powershell(firewall_script([], add=False))
-        if code != 0:
+        code, detail = _run_powershell(firewall_script([], add=False))
+        if _clear_absent_is_success(code, detail):
+            return
+        if detail:
+            helper_logger().warning("port 53 block clear failed code=%s %s", code, detail)
+        else:
             helper_logger().warning("port 53 block clear failed code=%s", code)
     except Exception:
         helper_logger().exception("port 53 block clear failed")

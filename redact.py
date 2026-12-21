@@ -42,13 +42,58 @@ _IPV6 = re.compile(
 )
 
 
-def redact_text(text: str) -> str:
+_FILE_SUFFIX = frozenset({
+    "bat",
+    "cmd",
+    "dll",
+    "exe",
+    "ico",
+    "json",
+    "log",
+    "png",
+    "ps1",
+    "py",
+    "sig",
+    "sys",
+    "tmp",
+    "txt",
+    "xml",
+    "zip",
+})
+_HOST = re.compile(
+    r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}\b"
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Strip keys, links, passwords, tokens, and UUIDs. Leaves IPs and hosts."""
     out = _PEM_PRIVATE.sub("[redacted-key]", text)
     out = _VLESS.sub("vless://[redacted]", out)
     out = _SECRET_FIELD.sub(r"\1[redacted]", out)
     out = _BEARER.sub("Bearer [redacted]", out)
     out = _UUID.sub("[redacted-id]", out)
-    out = _IPV6_V4.sub("[redacted-ip]", out)
+    return out
+
+
+def redact_ips(text: str) -> str:
+    out = _IPV6_V4.sub("[redacted-ip]", text)
     out = _IPV6.sub("[redacted-ip]", out)
     out = _IPV4.sub("[redacted-ip]", out)
     return out
+
+
+def redact_hosts(text: str) -> str:
+    """Mask DNS names in log lines. File suffixes such as .exe stay."""
+
+    def repl(match: re.Match[str]) -> str:
+        host = match.group(0)
+        tld = host.rsplit(".", 1)[-1].casefold()
+        if tld in _FILE_SUFFIX:
+            return host
+        return "[redacted-host]"
+
+    return _HOST.sub(repl, text)
+
+
+def redact_text(text: str) -> str:
+    return redact_ips(redact_secrets(text))

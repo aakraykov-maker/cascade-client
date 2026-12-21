@@ -337,7 +337,127 @@ def _assert_api_lost_needs_two() -> None:
             {"ok": True, "healthy": False, "reason": "health_adapter_gone"},
         )
         expect(stops == ["health_adapter_gone"], "a missing adapter stops at once")
+
+        _prime_tunnel(application)
+        stops.clear()
+        disconnects: list[str] = []
+        application.disconnect = lambda: disconnects.append("disconnect")  # type: ignore[method-assign]
+        application._apply_health(
+            application._run_id,
+            {"ok": True, "healthy": True, "api_ok": False, "dns_state": "fail"},
+        )
+        application.link.note_dns_health("fail")
+        application._sync_degraded()
+        expect(stops == [], "degraded health does not stop")
+        expect(disconnects == [], "degraded does not call disconnect")
+        expect(application.link.phase is Phase.CONNECTED, "degraded stays connected")
+        expect(application.process is True, "degraded keeps the process")
+        expect(application.link.degraded is True, "dns and api pile-up is degraded")
+
+        _prime_tunnel(application)
+        stops.clear()
+        application.disconnect = Controller.disconnect.__get__(application, Controller)  # type: ignore[method-assign]
+        application._stop_after_loss = lambda key: stops.append(key)  # type: ignore[method-assign]
+        application._apply_status(
+            application._run_id,
+            True,
+            True,
+            "up",
+            {"ok": True, "running": True, "iface_gone": True},
+        )
+        expect(stops == ["health_iface_gone"], "iface-gone stops the session")
+
+        starts: list[str] = []
+        application._start_engine = lambda *_args, **_kwargs: starts.append("start") or {"ok": True}  # type: ignore[method-assign]
+        application.process = None
+        application.link.phase = Phase.DISCONNECTED
+        application._restore_connected_watch(
+            {"api_ok": True, "dns_state": "ok", "adapter_present": True}
+        )
+        expect(starts == [], "reattach does not start a second engine")
+        expect(application.process is True, "reattach restores the watch")
+        expect(application.link.phase is Phase.CONNECTED, "reattach is connected")
     finally:
+        _close(host, application)
+
+
+def _arm_reconnect_probe(application: Controller, armed: list[str]) -> None:
+    application.settings["profiles"] = [{"id": "a", "name": "A", "body": "x"}]
+    application.settings["active_id"] = "a"
+    application._arm_connect_attempt = lambda _item: armed.append("arm")  # type: ignore[method-assign]
+
+
+def _wait_stop(application: Controller) -> None:
+    _pump(lambda: not application._stopping and not application._busy)
+
+
+def _assert_iface_gone_reconnects() -> None:
+    """Real stop path. Do not stub _stop_after_loss. iface-gone must leave CONNECTED and reconnect."""
+    _patch_stop()
+    host, application = _controller()
+    saved_skip = appmod.skip_live_tun
+    armed: list[str] = []
+    try:
+        appmod.skip_live_tun = lambda: False  # type: ignore[assignment]
+        _silence_modals(application, [])
+        _arm_reconnect_probe(application, armed)
+
+        _prime_tunnel(application)
+        application.link.want_connected = True
+        application._apply_status(application._run_id, False, None, "up")
+        application._apply_status(application._run_id, False, None, "up")
+        _wait_stop(application)
+        expect(application.link.phase is not Phase.CONNECTED, "two helper misses leave connected")
+        expect(armed == ["arm"], "two helper misses arm reconnect")
+
+        armed.clear()
+        _prime_tunnel(application)
+        application.link.want_connected = True
+        application._apply_status(
+            application._run_id,
+            True,
+            True,
+            "up",
+            {"ok": True, "running": True, "iface_gone": True},
+        )
+        _wait_stop(application)
+        expect(application.link.phase is not Phase.CONNECTED, "status iface-gone leaves connected")
+        expect(application.process is None, "status iface-gone clears the process")
+        expect(armed == ["arm"], "status iface-gone arms reconnect")
+
+        armed.clear()
+        _prime_tunnel(application)
+        application.link.want_connected = True
+        application._apply_health(
+            application._run_id,
+            {"ok": True, "healthy": False, "reason": "health_iface_gone", "iface_gone": True},
+        )
+        _wait_stop(application)
+        expect(application.link.phase is not Phase.CONNECTED, "health iface-gone leaves connected")
+        expect(armed == ["arm"], "health iface-gone arms reconnect")
+
+        armed.clear()
+        application.process = None
+        application._busy = False
+        application._stopping = False
+        application.link.phase = Phase.DISCONNECTED
+        application.link.want_connected = False
+        application._boot_done(
+            {
+                "reattach": False,
+                "running": True,
+                "adapter_present": True,
+                "iface_gone": True,
+                "api_ok": True,
+                "dns_state": "unknown",
+            }
+        )
+        _wait_stop(application)
+        expect(application.link.phase is not Phase.CONNECTED, "boot iface-gone leaves connected")
+        expect(armed == ["arm"], "boot iface-gone arms reconnect")
+        expect("_ensure_helper" in Path(__file__).resolve().parent.joinpath("app.py").read_text(encoding="utf-8"), "reconnect still uses _ensure_helper")
+    finally:
+        appmod.skip_live_tun = saved_skip  # type: ignore[assignment]
         _close(host, application)
 
 
@@ -352,6 +472,7 @@ def main() -> int:
     _assert_power_flag()
     _assert_helper_miss_needs_two()
     _assert_api_lost_needs_two()
+    _assert_iface_gone_reconnects()
     print("reconnect ui tests ok")
     return 0
 

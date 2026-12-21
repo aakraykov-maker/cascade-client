@@ -7,7 +7,9 @@ import os
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+import client_log
 from engine import EngineSupervisor
 from engine_helper import _detail
 
@@ -72,47 +74,70 @@ def _read_log(root: Path) -> str:
     return (root / "CascadeClient" / "logs" / "helper.log").read_text(encoding="utf-8")
 
 
+def _assert_test_mode_keeps_destination() -> None:
+    _close_helper()
+    with TemporaryDirectory(prefix="cascade-stderr-testmode-") as raw:
+        os.environ["LOCALAPPDATA"] = raw
+        with patch.object(client_log, "full_destination_logs", return_value=True):
+            sup = EngineSupervisor()
+            line = (
+                "INFO inbound connection to blocked.example:443 "
+                + _FAKE_IP
+                + " outbound/proxy password=sample-pass"
+            )
+            sup._remember_stderr(line)
+            text = _read_log(Path(raw))
+        expect("blocked.example" in text, "test mode keeps host")
+        expect(_FAKE_IP in text, "test mode keeps ip")
+        expect("443" in text, "test mode keeps port")
+        expect("outbound/proxy" in text, "test mode keeps outbound")
+        expect("sample-pass" not in text, "test mode still strips password")
+        expect(sup.process_handle is None, "test mode starts no process")
+
+
 def main() -> int:
     old = os.environ.get("LOCALAPPDATA")
     try:
         with TemporaryDirectory(prefix="cascade-stderr-log-") as raw:
             os.environ["LOCALAPPDATA"] = raw
             root = Path(raw)
-            sup = EngineSupervisor()
-            expect(sup.process_handle is None, "no process started")
-            sup._remember_stderr(_LINE)
-            for _ in range(3):
+            with patch.object(client_log, "full_destination_logs", return_value=False):
+                sup = EngineSupervisor()
+                expect(sup.process_handle is None, "no process started")
                 sup._remember_stderr(_LINE)
-            text = _read_log(root)
-            expect(text.count("FATAL inbound failed") == 1, "first line kept once")
-            expect("suppressed" not in text, "repeats are not copied before flush")
-            sup._flush_stderr_suppressed()
-            sup._remember_stderr("WARN route changed")
-            sup._remember_stderr("WARN route changed")
-            sup._remember_stderr("WARN route changed")
-            sup._flush_stderr_suppressed()
-            text = _read_log(root)
-            expect("FATAL inbound failed" in text, "message meaning kept")
-            expect(text.count("FATAL inbound failed") == 1, "repeated line stayed limited")
-            expect("suppressed 3 repeat(s)" in text, "repeat count kept")
-            expect(text.count("WARN route changed") == 1, "new line kept once")
-            expect("suppressed 2 repeat(s)" in text, "new line repeats limited")
-            expect(_FAKE_ID not in text, "uuid stripped")
-            expect(_FAKE_IP not in text, "ip stripped")
-            expect("sample-pass" not in text, "password stripped")
-            expect("sample-token" not in text, "token stripped")
-            expect("sample-key" not in text, "private key field stripped")
-            expect("json-sample-secret" not in text, "quoted secret stripped")
-            expect("sample-bearer" not in text, "bearer stripped")
-            expect("pem-sample-body" not in text, "pem body stripped")
-            expect("vless://[redacted]" in text, "vless link stripped")
-            expect("[redacted-id]" in text, "uuid placeholder")
-            expect("[redacted-ip]" in text, "ip placeholder")
-            expect("[redacted-key]" in text, "pem placeholder")
-            expect("BEGIN PRIVATE KEY" not in text, "pem header stripped")
-            expect(sup.process_handle is None, "still no process")
+                for _ in range(3):
+                    sup._remember_stderr(_LINE)
+                text = _read_log(root)
+                expect(text.count("FATAL inbound failed") == 1, "first line kept once")
+                expect("suppressed" not in text, "repeats are not copied before flush")
+                sup._flush_stderr_suppressed()
+                sup._remember_stderr("WARN route changed")
+                sup._remember_stderr("WARN route changed")
+                sup._remember_stderr("WARN route changed")
+                sup._flush_stderr_suppressed()
+                text = _read_log(root)
+                expect("FATAL inbound failed" in text, "message meaning kept")
+                expect(text.count("FATAL inbound failed") == 1, "repeated line stayed limited")
+                expect("suppressed 3 repeat(s)" in text, "repeat count kept")
+                expect(text.count("WARN route changed") == 1, "new line kept once")
+                expect("suppressed 2 repeat(s)" in text, "new line repeats limited")
+                expect(_FAKE_ID not in text, "uuid stripped")
+                expect(_FAKE_IP not in text, "ip stripped")
+                expect("sample-pass" not in text, "password stripped")
+                expect("sample-token" not in text, "token stripped")
+                expect("sample-key" not in text, "private key field stripped")
+                expect("json-sample-secret" not in text, "quoted secret stripped")
+                expect("sample-bearer" not in text, "bearer stripped")
+                expect("pem-sample-body" not in text, "pem body stripped")
+                expect("vless://[redacted]" in text, "vless link stripped")
+                expect("[redacted-id]" in text, "uuid placeholder")
+                expect("[redacted-ip]" in text, "ip placeholder")
+                expect("[redacted-key]" in text, "pem placeholder")
+                expect("BEGIN PRIVATE KEY" not in text, "pem header stripped")
+                expect(sup.process_handle is None, "still no process")
             _close_helper()
             _assert_process_exit_log()
+            _assert_test_mode_keeps_destination()
         print("stderr log tests ok")
         return 0
     finally:

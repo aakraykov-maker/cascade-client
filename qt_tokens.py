@@ -296,6 +296,9 @@ QTabBar::tab:selected {{
 QFrame#noticeSlot[kind="ok"] {{
     background-color: {cyan_tint};
 }}
+QFrame#noticeSlot[kind="wait"] {{
+    background-color: {raised};
+}}
 QFrame#noticeSlot[empty="true"] {{
     background-color: transparent;
 }}

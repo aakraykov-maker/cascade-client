@@ -12,6 +12,9 @@ import subprocess
 from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import client_log
 
 from engine import (
     LEGACY_TUN_NAMES,
@@ -157,7 +160,10 @@ def main() -> int:
         )
     if not any(tun_name_reserved(name) for name in drop_names):
         expect(drop_leftover_tun(apply=True) == (), "nothing reserved skips cleanup")
-    expect(idle["log"]["level"] == "warn", "log level is warn")
+    expect(idle["log"]["level"] == "info", "test log level is info")
+    with patch.object(client_log.version, "APP_VERSION", "0.1.2release"):
+        stable = build_singbox_config(_sample(), [])
+        expect(stable["log"]["level"] == "warn", "stable log level stays warn")
     expect("stack" not in tun, "tun stack stays at the sing-box default")
     expect(idle["route"]["rules"][0].get("action") == "sniff", "sniff runs first so DoH names are visible")
     expect(idle["inbounds"][0].get("dns_mode") == "hijack", "tun dns mode is hijack")

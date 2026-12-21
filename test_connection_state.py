@@ -15,6 +15,9 @@ from connection import (
     HEALTH_INTERVAL_SEC,
     HELPER_MISS_LIMIT,
     PATH_DOWN_STREAK_SEC,
+    clash_dns_recent,
+    dns_health_from_lines,
+    stderr_iface_gone,
     PROBE_HICCUP_LIMIT,
     PROBE_INTERVAL_SEC,
     RECONNECT_WAIT_KEY,
@@ -73,6 +76,8 @@ def _assert_strings() -> None:
     expect(PATH_DOWN_STREAK_SEC == 30.0, "a miss streak drops at 30s")
     expect(PROBE_HICCUP_LIMIT == 3, "three samples are not the drop")
     expect(HELPER_MISS_LIMIT == 2, "two helper misses are a real loss")
+    expect(t("link_degraded", "ru") == "Связь плохая", "degraded russian")
+    expect(t("health_iface_gone", "ru") == "Подключение оборвалось: сетевой адаптер пропал.", "iface gone")
 
 
 def _assert_machine() -> None:
@@ -205,6 +210,18 @@ def _assert_parse() -> None:
     expect(parse_clash_connections(totals) == (9000, 1000), "connection totals")
     expect(parse_clash_traffic(b"") is None, "empty traffic")
     expect(parse_clash_connections(b'{"connections":[]}') is None, "totals missing")
+    expect(stderr_iface_gone(["route: no such network interface"]), "iface marker")
+    expect(stderr_iface_gone(["An invalid argument was supplied"]), "invalid argument marker")
+    expect(not stderr_iface_gone(["engine ready"]), "plain stderr is not iface-gone")
+    expect(dns_health_from_lines(["dns: exchange failed: i/o timeout"]) == "fail", "dns fail line")
+    expect(dns_health_from_lines(["dns: exchanged A"]) == "ok", "dns ok line")
+    expect(
+        clash_dns_recent(
+            '{"connections":[{"metadata":{"destinationPort":"53"},"download":12}]}'
+        )
+        is True,
+        "clash dns success",
+    )
     expect(format_speed_line(0, 0, "ru") == "↓ 0 Б/с    ↑ 0 Б/с", "zero speed")
     expect(format_session_line(0, 0, 0, "ru") == "За сессию: ↓ 0 Б · ↑ 0 Б · 00:00", "zero session")
     expect("1,5" in format_speed_line(1536, 0, "ru"), "russian decimal")
@@ -539,6 +556,33 @@ def _assert_reconnect_policy() -> None:
     expect(resumed.retry_delay_sec is None, "suppressed path_down does not arm")
     expect(resumed.note_probe("unreachable", 130.0) == "hiccup", "grace ends on the 30s mark")
     expect(resumed.phase is Phase.CONNECTED, "the first miss after grace stays connected")
+
+    degraded = _connected()
+    expect(degraded.note_probe("hiccup", 10.0) == "hiccup", "one path timeout stays connected")
+    expect(degraded.degraded is False, "one path timeout is not yet degraded")
+    expect(degraded.note_probe("hiccup", 15.0) == "hiccup", "second path timeout stays connected")
+    expect(degraded.note_probe("hiccup", 20.0) == "hiccup", "third path timeout stays connected")
+    expect(degraded.phase is Phase.CONNECTED, "path pile-up does not drop before 30s")
+    expect(degraded.degraded is True, "repeated path timeouts mark degraded")
+    expect(degraded.note_api_hiccup() == "degraded", "clash hiccup stays degraded")
+    expect(degraded.phase is Phase.CONNECTED, "degraded does not leave connected")
+    dns = _connected()
+    expect(dns.note_dns_health("fail") == "ok", "one dns fail stays quiet")
+    expect(dns.degraded is False, "one dns fail is not degraded")
+    expect(dns.note_dns_health("fail") == "degraded", "repeated dns fail marks degraded")
+    expect(dns.phase is Phase.CONNECTED, "dns degraded stays connected")
+    expect(dns.want_connected is True, "dns degraded keeps want_connected")
+    dns.note_dns_health("ok")
+    expect(dns.degraded is False, "dns recovery clears degraded")
+    restored = ConnectionMachine()
+    restored.restore_connected(5.0)
+    expect(restored.phase is Phase.CONNECTED, "reattach restore is connected")
+    expect(restored.want_connected is True, "reattach keeps the wish")
+    gone = _connected()
+    expect(gone.note_iface_gone() == "error", "iface-gone is a health loss")
+    expect(gone.phase is Phase.ERROR, "iface-gone leaves connected")
+    expect(gone.detail_key == "health_iface_gone", "iface-gone reason")
+    expect(gone.want_connected is True, "iface-gone keeps the wish to reconnect")
 
 
 def main() -> int:

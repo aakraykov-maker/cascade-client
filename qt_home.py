@@ -278,12 +278,15 @@ class HomePage(QWidget):
         elif self._detail_kind == "ok":
             role = "ok"
             mark = TOKENS["positive"]
+        elif self._detail_kind == "wait":
+            role = "warning"
+            mark = TOKENS["warning"]
         else:
             role = "muted"
             mark = TOKENS["muted"]
         _apply_role(self.detailLabel, role)
         self._notice_icon.setPixmap(icon_pixmap("circle-alert", mark, 16))
-        kind = self._detail_kind if self._detail_kind in {"error", "ok"} else ""
+        kind = self._detail_kind if self._detail_kind in {"error", "ok", "wait"} else ""
         self.notice.setProperty("kind", kind)
         style = self.notice.style()
         style.unpolish(self.notice)

@@ -8,23 +8,44 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from zipfile import ZipFile
 
-from redact import redact_text
+from redact import redact_hosts, redact_ips, redact_secrets
 import version
 
 _MAX_BYTES = 1_000_000
 _BACKUP = 3
+DROP_REASON_TOKENS = frozenset({
+    "path_down",
+    "health_api_lost",
+    "health_engine_dead",
+    "health_adapter_gone",
+    "health_iface_gone",
+})
+DEGRADED_TOKEN = "link_degraded"
+
+
+def full_destination_logs() -> bool:
+    """True only for a test program version. Stable builds stay redacted."""
+    return version.is_test_version(version.APP_VERSION)
+
+
+def redact_log_text(text: str) -> str:
+    """Secrets always go. Destinations stay only in a test build."""
+    cleaned = redact_secrets(text)
+    if full_destination_logs():
+        return cleaned
+    return redact_hosts(redact_ips(cleaned))
 
 
 class RedactFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = redact_text(str(record.getMessage()))
+        record.msg = redact_log_text(str(record.getMessage()))
         record.args = ()
         return True
 
 
 class RedactFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
-        return redact_text(super().format(record))
+        return redact_log_text(super().format(record))
 
 
 def log_dir() -> Path:
@@ -61,6 +82,24 @@ def gui_logger() -> logging.Logger:
 
 def helper_logger() -> logging.Logger:
     return setup_logger("helper")
+
+
+def log_drop_reason(reason: str) -> str:
+    """Write a grep-able drop token to gui.log. Returns the token used."""
+    token = reason if reason in DROP_REASON_TOKENS else "health_engine_dead"
+    try:
+        gui_logger().warning("drop_reason=%s", token)
+    except Exception:
+        pass
+    return token
+
+
+def log_degraded(active: bool) -> None:
+    """Grep-able degraded token. Does not drop the tunnel."""
+    try:
+        gui_logger().warning("link_state=%s", DEGRADED_TOKEN if active else "link_ok")
+    except Exception:
+        pass
 
 
 def write_report_zip(dest: Path) -> Path:

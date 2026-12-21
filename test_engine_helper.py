@@ -126,7 +126,14 @@ def main() -> int:
             for op in ("start", "status", "stats", "health"):
                 old = handle_message(session, {"op": op, "auth": AUTH_TOKEN})
                 expect(old.get("ok") is False, f"old constant rejected for {op}")
-                expect(not (root / "run" / "config.json").exists(), "rejected start wrote no config")
+            idle_status = handle_message(session, {"op": "status", "auth": secret})
+            expect(idle_status.get("ok") is True, "idle status ok")
+            expect(idle_status.get("running") is False, "idle status not running")
+            expect("iface_gone" in idle_status, "status carries iface_gone")
+            idle_health = handle_message(session, {"op": "health", "auth": secret})
+            expect(idle_health.get("healthy") is False, "idle health is not healthy")
+            expect(idle_health.get("reason") == "health_engine_dead", "idle health reason")
+            expect(not (root / "run" / "config.json").exists(), "rejected start wrote no config")
             orig_stop = EngineSession._stop_locked
 
             def _fake_stop(self) -> None:

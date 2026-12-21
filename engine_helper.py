@@ -21,7 +21,14 @@ from pathlib import Path
 from bypass_rules import validate_cidr_list, validate_domain_list
 from client_log import helper_logger
 from dns_guard import arm_port53_block, clear_port53_block
-from connection import combine_rates, judge_health, rate_from_totals
+from connection import (
+    IFACE_GONE_REASON,
+    combine_rates,
+    dns_health_from_lines,
+    judge_health,
+    local_health_ok,
+    rate_from_totals,
+)
 from engine import (
     LEGACY_TUN_NAMES,
     READY_DEADLINE_SEC,
@@ -36,6 +43,7 @@ from engine import (
     clash_version_ok,
     drop_leftover_tun,
     may_steal_default_route,
+    read_clash_dns_recent,
     read_clash_stats,
     reserve_loopback_port,
     stop_engine_images,
@@ -643,10 +651,14 @@ class EngineSession:
             return self._start_locked(config_path)
 
     def _start_locked(self, config_path: Path) -> HelperStart:
+        if self.supervisor is not None and self.supervisor.alive():
+            return HelperStart("ready", ReadinessReason.READY.value)
         self._stop_locked()
+        helper_logger().info("engine_start")
         host, port = _outbound_endpoint(config_path)
         path_ready = _probe_path(host, port)
         if not may_steal_default_route(path_ready=path_ready):
+            helper_logger().warning("engine_fail reason=unreachable")
             return HelperStart("unreachable", "unreachable")
         _enable_default_route(config_path)
         sup = EngineSupervisor()
@@ -658,9 +670,11 @@ class EngineSession:
         sup.start_singbox(config_path, port=api_port, secret=secret)
         ready = wait_until_ready(sup, timeout=READY_DEADLINE_SEC)
         if ready.ok:
+            helper_logger().info("engine_ready")
             arm_port53_block()
             return HelperStart("ready", ReadinessReason.READY.value)
         reason = ready.reason.value
+        helper_logger().warning("engine_fail reason=%s", reason)
         self._stop_locked()
         return HelperStart("dead", reason, _detail(sup))
 
@@ -675,20 +689,29 @@ class EngineSession:
             helper_logger().exception("helper wait ready")
             raise
         if ready.ok and sup.alive():
+            helper_logger().info("engine_ready")
             return HelperStart("ready", ReadinessReason.READY.value)
         if not sup.alive():
+            helper_logger().warning("engine_fail reason=%s", ReadinessReason.PROCESS_EXITED.value)
             return HelperStart("dead", ReadinessReason.PROCESS_EXITED.value, _detail(sup))
+        helper_logger().warning("engine_fail reason=%s", ready.reason.value)
         return HelperStart("dead", ready.reason.value, _detail(sup))
 
     def recover(self) -> None:
-        """Tear down a session whose GUI is gone, or leftover TUN with no engine."""
+        """Tear down a session whose GUI is gone, or leftover TUN with no engine.
+
+        A live engine keeps its port-53 block. recover runs before the GUI
+        re-sends watch, so a missing watch pid is not treated as a dead GUI
+        while the tunnel is still up.
+        """
         with self._lock:
             pid = self.watch_pid
-            if pid is not None and _pid_alive(pid):
-                if self.supervisor is None or not self.supervisor.alive():
-                    self._stop_locked()
+            engine_alive = self.supervisor is not None and self.supervisor.alive()
+            gui_alive = pid is not None and _pid_alive(pid)
+            if engine_alive and (gui_alive or pid is None):
                 return
-            self.watch_pid = None
+            if not gui_alive:
+                self.watch_pid = None
             self._stop_locked()
 
     def stop(self) -> None:
@@ -702,6 +725,7 @@ class EngineSession:
         self.stat_up = -1
         self.stat_at = 0.0
         if sup is not None:
+            helper_logger().info("engine_stop")
             sup.stop()
         clear_port53_block()
         drop_leftover_tun(apply=True)
@@ -1101,7 +1125,16 @@ def handle_message(session: EngineSession, message: object) -> dict:
         with session._lock:
             sup = session.supervisor
         running = sup is not None and sup.alive()
-        return {"ok": True, "running": running}
+        extra = _local_signals(session) if running else {
+            "iface_gone": False,
+            "api_ok": False,
+            "dns_ok": True,
+            "dns_state": "unknown",
+            "adapter_present": False,
+        }
+        reply = {"ok": True, "running": running}
+        reply.update(extra)
+        return reply
     if op == "stats":
         return _stats_reply(session)
     if op == "health":
@@ -1178,15 +1211,71 @@ def _stats_reply(session: EngineSession) -> dict:
     }
 
 
-def _health_reply(session: EngineSession) -> dict:
+def _dns_state(session: EngineSession, port: int, secret: str) -> str:
+    with session._lock:
+        sup = session.supervisor
+        lines = sup.recent_stderr() if sup is not None else []
+    logged = dns_health_from_lines(lines)
+    clash = read_clash_dns_recent(port, secret) if port else None
+    if logged == "fail":
+        return "fail"
+    if clash is True or logged == "ok":
+        return "ok"
+    if clash is False:
+        return "fail"
+    return "unknown"
+
+
+def _local_signals(session: EngineSession) -> dict:
     alive, port, secret = _session_api(session)
     if not alive:
+        return {
+            "iface_gone": False,
+            "api_ok": False,
+            "dns_ok": True,
+            "dns_state": "unknown",
+            "adapter_present": False,
+        }
+    api_ok = clash_version_ok(port, secret)
+    adapter = tun_adapter_present(TUN_INTERFACE_NAME)
+    with session._lock:
+        sup = session.supervisor
+        iface_gone = bool(sup is not None and sup.tun_iface_gone())
+    dns_state = _dns_state(session, port, secret)
+    return {
+        "iface_gone": iface_gone,
+        "api_ok": api_ok,
+        "dns_ok": local_health_ok(api_ok=True, dns_state=dns_state),
+        "dns_state": dns_state,
+        "adapter_present": adapter,
+    }
+
+
+def _health_reply(session: EngineSession) -> dict:
+    alive, _port, _secret = _session_api(session)
+    signals = _local_signals(session)
+    if not alive:
         verdict = judge_health(engine_alive=False, api_ok=False, adapter_present=False)
+    elif signals["iface_gone"]:
+        verdict = judge_health(engine_alive=True, api_ok=True, adapter_present=True)
+        return {
+            "ok": True,
+            "healthy": False,
+            "reason": IFACE_GONE_REASON,
+            **signals,
+        }
     else:
-        api_ok = clash_version_ok(port, secret)
-        adapter = tun_adapter_present(TUN_INTERFACE_NAME)
-        verdict = judge_health(engine_alive=True, api_ok=api_ok, adapter_present=adapter)
-    return {"ok": True, "healthy": verdict.healthy, "reason": verdict.reason}
+        verdict = judge_health(
+            engine_alive=True,
+            api_ok=bool(signals["api_ok"]),
+            adapter_present=bool(signals["adapter_present"]),
+        )
+    return {
+        "ok": True,
+        "healthy": verdict.healthy,
+        "reason": verdict.reason,
+        **signals,
+    }
 
 
 def _serve_conn(session: EngineSession, conn: socket.socket) -> None:

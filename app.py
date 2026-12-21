@@ -11,10 +11,12 @@ from ctypes import wintypes
 
 import store
 import version
-from client_log import gui_logger
+from client_log import gui_logger, log_degraded, log_drop_reason
 from connection import (
+    DEGRADED_KEY,
     HEALTH_API_LOST_LIMIT,
     HEALTH_INTERVAL_SEC,
+    IFACE_GONE_REASON,
     PROBE_INTERVAL_SEC,
     STATS_INTERVAL_SEC,
     STATUS_INTERVAL_SEC,
@@ -82,6 +84,7 @@ _HEALTH_LOSS = frozenset({
     "health_engine_dead",
     "health_api_lost",
     "health_adapter_gone",
+    "health_iface_gone",
 })
 _ERROR_CLASS_ALREADY_EXISTS = 1410
 _WS_POPUP = 0x80000000
@@ -188,6 +191,7 @@ class Controller:
         self._uplink_sampled_at = 0.0
         self._probe_up = False
         self._api_lost_streak = 0
+        self._stats_hiccups = 0
         self._reconnect_delay_sec = None
         self._show_msg = 0
         self._tray_poll_armed = False
@@ -210,7 +214,11 @@ class Controller:
         self._ensure_always_tray()
         self.sched.after(int(PROBE_INTERVAL_SEC * 1000), self._tick_probe)
         skip_autoconnect = "--after-update" in sys.argv
-        if (
+        self._boot_pending = False
+        if not skip_live_tun():
+            self._boot_pending = True
+            self.sched.after(200, self._boot_session)
+        elif (
             self.settings.get("autoconnect")
             and active_profile(self.settings)
             and not skip_autoconnect
@@ -644,13 +652,121 @@ class Controller:
         self._request_and_start(automatic=False)
 
     def autoconnect(self) -> None:
+        if self.process is not None or self.link.phase is Phase.CONNECTED:
+            return
         self._request_and_start(automatic=True)
+
+    def _boot_session(self) -> None:
+        if self._quitting or skip_live_tun():
+            self._boot_pending = False
+            return
+
+        def work() -> None:
+            snapshot = self._reattach_snapshot()
+            self._post_ui(lambda: self._boot_done(snapshot))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _reattach_snapshot(self) -> dict:
+        """Ask the helper whether the engine and TUN survived a GUI restart."""
+        empty = {
+            "reattach": False,
+            "running": False,
+            "adapter_present": False,
+            "iface_gone": False,
+            "api_ok": False,
+            "dns_state": "unknown",
+        }
+        try:
+            if not helper_is_current():
+                return empty
+            self._watch_gui()
+            status = helper_call({"op": "status"}, timeout=2.5, retry=False)
+            health = helper_call({"op": "health"}, timeout=3.0, retry=False)
+        except Exception:
+            return empty
+        running = bool(status.get("ok") and status.get("running"))
+        adapter = bool(health.get("adapter_present") or status.get("adapter_present"))
+        iface_gone = bool(health.get("iface_gone") or status.get("iface_gone"))
+        api_ok = bool(health.get("api_ok") if "api_ok" in health else status.get("api_ok"))
+        dns_state = str(health.get("dns_state") or status.get("dns_state") or "unknown")
+        return {
+            "reattach": running and adapter and not iface_gone,
+            "running": running,
+            "adapter_present": adapter,
+            "iface_gone": iface_gone,
+            "api_ok": api_ok,
+            "dns_state": dns_state,
+        }
+
+    def _boot_done(self, snapshot: dict) -> None:
+        self._boot_pending = False
+        if self._quitting:
+            return
+        if snapshot.get("reattach"):
+            self._restore_connected_watch(snapshot)
+            return
+        if snapshot.get("running") and (
+            snapshot.get("iface_gone") or not snapshot.get("adapter_present")
+        ):
+            self.link.want_connected = True
+            self.link.restore_connected(time.monotonic())
+            self.process = True
+            if snapshot.get("iface_gone"):
+                self.link.note_iface_gone()
+                self._stop_after_loss(self.link.detail_key or IFACE_GONE_REASON)
+            else:
+                self.link.health_check(
+                    engine_alive=True, api_ok=True, adapter_present=False
+                )
+                self._stop_after_loss(self.link.detail_key or "health_adapter_gone")
+            return
+        skip_autoconnect = "--after-update" in sys.argv
+        if (
+            self.settings.get("autoconnect")
+            and active_profile(self.settings)
+            and not skip_autoconnect
+        ):
+            self.autoconnect()
+
+    def _restore_connected_watch(self, snapshot: dict) -> None:
+        """Restore Connected watch. Does not start a second engine."""
+        if self.process is not None or self._busy or self._stopping:
+            return
+        item = active_profile(self.settings)
+        host = ""
+        port = 0
+        if item is not None:
+            try:
+                profile = parse_profile_text(str(item.get("body") or ""))
+                host, port = profile.host, int(profile.port)
+            except Exception:
+                host, port = "", 0
+        self.link.restore_connected(time.monotonic())
+        self.process = True
+        self._busy = False
+        self._stopping = False
+        self._watch_host = host
+        self._watch_port = port
+        self._api_lost_streak = 0
+        self._stats_hiccups = 0
+        self._drop_reason = ""
+        gui_logger().info("gui_reattach")
+        self.ui.draw_connect("on")
+        self.ui.set_reach_lamp(True, connecting=False)
+        self._show_current_stats()
+        self._arm_watch(self._run_id)
+        self.link.note_local_health(
+            api_ok=bool(snapshot.get("api_ok")),
+            dns_state=str(snapshot.get("dns_state") or "unknown"),
+        )
+        self._sync_degraded()
 
     def _request_and_start(self, *, automatic: bool) -> None:
         if self._stopping:
             self._show_stop_busy()
             return
-        if self._busy or self.process is not None:
+        if self._busy or self.process is not None or self._boot_pending:
             return
         item = active_profile(self.settings)
         if item is None:
@@ -675,6 +791,7 @@ class Controller:
         self._busy = True
         self._run_id += 1
         run_id = self._run_id
+        gui_logger().info("connect_start")
         self._connect_lock_until = time.monotonic() + CONNECT_CANCEL_LOCK_SEC
         self.ui.draw_connect("connecting")
         self._show_detail("", "")
@@ -830,7 +947,9 @@ class Controller:
         self._connect_lock_until = 0.0
         self._watch_host = host
         self._watch_port = int(port)
+        gui_logger().info("connect_ready host=%s port=%s", host, int(port))
         self._api_lost_streak = 0
+        self._stats_hiccups = 0
         self._drop_reason = ""
         self._show_detail("", "")
         self.ui.draw_connect("on")
@@ -856,6 +975,10 @@ class Controller:
         self.process = None
         self._connect_lock_until = 0.0
         self.link.clear_stats()
+        if exc is None:
+            gui_logger().info("connect_fail cancelled")
+        else:
+            gui_logger().warning("connect_fail %s", str(exc)[:400])
         self.ui.draw_connect("off")
         self.ui.set_reach_lamp(False, connecting=False)
         self._show_idle_stats()
@@ -868,6 +991,7 @@ class Controller:
                 self.link.begin_server_switch()
             else:
                 self.link.request_disconnect()
+        gui_logger().info("disconnect")
         self._run_id += 1
         run_id = self._run_id
         self.process = None
@@ -954,6 +1078,7 @@ class Controller:
             return
         if action != "start":
             return
+        gui_logger().info("reconnect")
         self._arm_connect_attempt(active_profile(self.settings))
 
     def _note_uplink_sample(self) -> None:
@@ -1000,7 +1125,11 @@ class Controller:
 
     def repaint_connection(self) -> None:
         if self._detail_key:
-            kind = self._detail_kind if self._detail_key == "reconnect_wait" else (self._detail_kind or "error")
+            kind = (
+                self._detail_kind
+                if self._detail_key in {"reconnect_wait", DEGRADED_KEY}
+                else (self._detail_kind or "error")
+            )
             self._show_detail(self._detail_key, kind)
         self._show_current_stats()
 
@@ -1041,12 +1170,17 @@ class Controller:
             return
         if reply.get("hiccup") or not reply.get("ok"):
             self.link.note_traffic_gap()
+            self._stats_hiccups += 1
+            if self._stats_hiccups >= 2:
+                self.link.note_api_hiccup()
         else:
+            self._stats_hiccups = 0
             self.link.session_down = int(reply.get("download_total") or 0)
             self.link.session_up = int(reply.get("upload_total") or 0)
             if reply.get("speed_known"):
                 self.link.down_bps = int(reply.get("down_bps") or 0)
                 self.link.up_bps = int(reply.get("up_bps") or 0)
+        self._sync_degraded()
         self._show_current_stats()
 
     def _status_tick(self, run_id: int) -> None:
@@ -1061,7 +1195,7 @@ class Controller:
             kind = "up"
             if host:
                 kind = probe_server_kind(host, port, timeout=2.0, uplink=True)
-            self._post_ui(lambda: self._apply_status(run_id, reached, running, kind))
+            self._post_ui(lambda: self._apply_status(run_id, reached, running, kind, reply))
 
         threading.Thread(target=work, daemon=True).start()
         try:
@@ -1069,15 +1203,37 @@ class Controller:
         except (ValueError, RuntimeError):
             return
 
-    def _apply_status(self, run_id: int, reached: bool, running: bool | None, kind: str) -> None:
+    def _apply_status(
+        self,
+        run_id: int,
+        reached: bool,
+        running: bool | None,
+        kind: str,
+        reply: dict | None = None,
+    ) -> None:
         if not self._connected_watch(run_id):
             return
-        if self.link.status_sample(reached=reached, engine_running=running) == "error":
+        sample = self.link.status_sample(reached=reached, engine_running=running)
+        if not reached:
+            gui_logger().info("helper_miss count=%s", self.link.helper_miss_count)
+        gui_logger().info("probe_kind=%s", kind)
+        if sample == "error":
             self._stop_after_loss(self.link.detail_key)
+            return
+        payload = reply if isinstance(reply, dict) else {}
+        if running and payload.get("iface_gone"):
+            if self.link.note_iface_gone() == "error":
+                self._stop_after_loss(self.link.detail_key or IFACE_GONE_REASON)
             return
         self._probe_up = kind == "up"
         if self.link.note_probe(kind, now=time.monotonic()) == "error":
             self._stop_after_loss(self.link.detail_key)
+            return
+        if reached and running:
+            dns_state = str(payload.get("dns_state") or "unknown")
+            api_ok = bool(payload.get("api_ok")) if "api_ok" in payload else True
+            self.link.note_local_health(api_ok=api_ok, dns_state=dns_state)
+        self._sync_degraded()
 
     def _health_tick(self, run_id: int) -> None:
         if not self._connected_watch(run_id):
@@ -1098,6 +1254,10 @@ class Controller:
             return
         if not reply.get("ok"):
             return
+        if reply.get("iface_gone") or str(reply.get("reason") or "") == IFACE_GONE_REASON:
+            if self.link.note_iface_gone() == "error":
+                self._stop_after_loss(self.link.detail_key or IFACE_GONE_REASON)
+            return
         if reply.get("healthy"):
             self._api_lost_streak = 0
             engine_alive, api_ok, adapter = True, True, True
@@ -1107,6 +1267,9 @@ class Controller:
                 reason = "health_engine_dead"
             if reason == "health_api_lost":
                 self._api_lost_streak += 1
+                self.link.note_api_hiccup()
+                self.link.note_dns_health(str(reply.get("dns_state") or "unknown"))
+                self._sync_degraded()
                 if self._api_lost_streak < HEALTH_API_LOST_LIMIT:
                     return
             else:
@@ -1120,9 +1283,27 @@ class Controller:
             adapter_present=adapter,
         ) == "error":
             self._stop_after_loss(self.link.detail_key)
+            return
+        dns_state = str(reply.get("dns_state") or "unknown")
+        local_api = bool(reply.get("api_ok")) if "api_ok" in reply else True
+        self.link.note_local_health(api_ok=local_api, dns_state=dns_state)
+        self._sync_degraded()
+
+    def _sync_degraded(self) -> None:
+        """Show a poor-link notice while Connected. Does not disconnect."""
+        if self.link.phase is not Phase.CONNECTED or self.process is None:
+            return
+        if self.link.degraded:
+            if self._detail_key != DEGRADED_KEY:
+                log_degraded(True)
+            self._show_detail(DEGRADED_KEY, "wait")
+            return
+        if self._detail_key == DEGRADED_KEY:
+            log_degraded(False)
+            self._show_detail("", "")
 
     def _stop_after_loss(self, reason_key: str) -> None:
-        self._drop_reason = reason_key or "health_engine_dead"
+        self._drop_reason = log_drop_reason(reason_key or "health_engine_dead")
         self._after_disconnect = None
         self.link.pending = None
         if self._quitting or self._stopping:

@@ -16,18 +16,39 @@ PROBE_HICCUP_LIMIT = 3
 PATH_DOWN_STREAK_SEC = 30.0
 HEALTH_API_LOST_LIMIT = 2
 HELPER_MISS_LIMIT = 2
+DEGRADED_PATH_MISSES = PROBE_HICCUP_LIMIT
+DEGRADED_API_HICCUPS = 1
+DEGRADED_DNS_FAILS = 2
 RETRY_BACKOFF_SEC = (2, 5, 10, 20, 30)
 RETRY_STEADY_SEC = 60
 RETRY_JITTER_SEC = 12.0
 RESUME_GRACE_SEC = 30.0
 RECONNECT_WAIT_KEY = "reconnect_wait"
+DEGRADED_KEY = "link_degraded"
+IFACE_GONE_REASON = "health_iface_gone"
 
 _LOSS_KEYS = {
     "path_down",
     "health_engine_dead",
     "health_api_lost",
     "health_adapter_gone",
+    "health_iface_gone",
 }
+
+_IFACE_GONE_MARKERS = (
+    "no such network interface",
+    "an invalid argument was supplied",
+)
+_DNS_FAIL_MARKERS = (
+    "context deadline exceeded",
+    "i/o timeout",
+    "dns: exchange failed",
+    "lookup failed",
+)
+_DNS_OK_MARKERS = (
+    "dns: exchanged",
+    "lookup succeed",
+)
 
 
 class Phase(Enum):
@@ -53,6 +74,75 @@ def judge_health(*, engine_alive: bool, api_ok: bool, adapter_present: bool) -> 
     if not adapter_present:
         return HealthVerdict(False, "health_adapter_gone")
     return HealthVerdict(True, "")
+
+
+def stderr_iface_gone(lines: list[str] | tuple[str, ...]) -> bool:
+    """True when engine stderr reports the TUN path lost its Windows interface."""
+    for line in lines:
+        folded = str(line).casefold()
+        if any(marker in folded for marker in _IFACE_GONE_MARKERS):
+            return True
+    return False
+
+
+def dns_health_from_lines(lines: list[str] | tuple[str, ...]) -> str:
+    """`ok`, `fail`, or `unknown` from engine stderr already captured locally."""
+    saw_ok = False
+    saw_fail = False
+    for line in lines:
+        folded = str(line).casefold()
+        if any(marker in folded for marker in _DNS_FAIL_MARKERS):
+            saw_fail = True
+        if any(marker in folded for marker in _DNS_OK_MARKERS):
+            saw_ok = True
+        if "dns" in folded and ("deadline" in folded or "timeout" in folded):
+            saw_fail = True
+    if saw_fail and not saw_ok:
+        return "fail"
+    if saw_ok and not saw_fail:
+        return "ok"
+    if saw_fail:
+        return "fail"
+    return "unknown"
+
+
+def clash_dns_recent(payload: bytes | str) -> bool | None:
+    """True when Clash /connections shows a recent DNS answer. None if unknown."""
+    text = payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else payload
+    found_dns = False
+    found_ok = False
+    for obj in _json_objects(text):
+        rows = obj.get("connections")
+        if not isinstance(rows, list):
+            continue
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            meta = item.get("metadata")
+            if not isinstance(meta, dict):
+                meta = {}
+            port = str(meta.get("destinationPort") or meta.get("destination_port") or "")
+            kind = str(meta.get("type") or meta.get("network") or "").casefold()
+            rule = str(item.get("rule") or "").casefold()
+            is_dns = port == "53" or "dns" in kind or "dns" in rule
+            if not is_dns:
+                continue
+            found_dns = True
+            download = _nonneg(item.get("download"))
+            if download > 0:
+                found_ok = True
+    if found_ok:
+        return True
+    if found_dns:
+        return False
+    return None
+
+
+def local_health_ok(*, api_ok: bool, dns_state: str) -> bool:
+    """Clash API plus recent DNS. Unknown DNS stays fail-open."""
+    if not api_ok:
+        return False
+    return dns_state != "fail"
 
 
 def combine_rates(
@@ -240,11 +330,18 @@ class ConnectionMachine:
         self._probe_misses = 0
         self._probe_miss_since: float | None = None
         self._helper_misses = 0
+        self._api_hiccups = 0
+        self._dns_fails = 0
+        self.degraded = False
         self._retry_index = 0
         self._retry_pending = False
         self._attempt_automatic = False
         self._resume_grace_until: float | None = None
         self._rng = rng
+
+    @property
+    def helper_miss_count(self) -> int:
+        return int(self._helper_misses)
 
     def button_state(self) -> str:
         if self.phase is Phase.CONNECTED:
@@ -295,6 +392,9 @@ class ConnectionMachine:
         self._probe_misses = 0
         self._probe_miss_since = None
         self._helper_misses = 0
+        self._api_hiccups = 0
+        self._dns_fails = 0
+        self.degraded = False
         self.detail_key = ""
         self.recovery_key = ""
         self._attempt_automatic = False
@@ -396,6 +496,7 @@ class ConnectionMachine:
             if kind == "up":
                 self._probe_misses = 0
                 self._probe_miss_since = None
+                self._refresh_degraded()
                 return "ok"
             if self._path_down_suppressed(now):
                 self._probe_misses = 0
@@ -406,6 +507,7 @@ class ConnectionMachine:
                 self._fail("path_down")
                 self._arm_loss(now, jitter=jitter)
                 return "error"
+            self._refresh_degraded()
             return "hiccup"
         if self.phase is Phase.DISCONNECTED or self.phase is Phase.ERROR:
             if kind == "up":
@@ -464,9 +566,63 @@ class ConnectionMachine:
             adapter_present=adapter_present,
         )
         if verdict.healthy:
+            self._api_hiccups = 0
+            self._refresh_degraded()
             return "ok"
         self._fail(verdict.reason)
         return "error"
+
+    def note_iface_gone(self) -> str:
+        """Engine still alive, TUN path lost. Leave CONNECTED like other health losses."""
+        if self.phase is not Phase.CONNECTED:
+            return "ignored"
+        self._fail(IFACE_GONE_REASON)
+        return "error"
+
+    def note_api_hiccup(self) -> str:
+        """Clash API hiccup while Connected. Does not drop; two health misses still do."""
+        if self.phase is not Phase.CONNECTED:
+            return "ignored"
+        self._api_hiccups += 1
+        self._refresh_degraded()
+        return "degraded" if self.degraded else "hiccup"
+
+    def note_dns_health(self, dns_state: str) -> str:
+        """Local DNS success/fail. Fail-open: unknown does not degrade or drop."""
+        if self.phase is not Phase.CONNECTED:
+            return "ignored"
+        if dns_state == "fail":
+            self._dns_fails += 1
+        elif dns_state == "ok":
+            self._dns_fails = 0
+        self._refresh_degraded()
+        return "degraded" if self.degraded else "ok"
+
+    def note_local_health(self, *, api_ok: bool, dns_state: str) -> str:
+        if self.phase is not Phase.CONNECTED:
+            return "ignored"
+        if not api_ok:
+            self.note_api_hiccup()
+        else:
+            self._api_hiccups = 0
+        self.note_dns_health(dns_state)
+        return "degraded" if self.degraded else "ok"
+
+    def restore_connected(self, now: float) -> None:
+        """GUI reattach. Marks Connected without a new connect attempt."""
+        self.want_connected = True
+        self.phase = Phase.CONNECTED
+        self.connected_at = float(now)
+        self._probe_misses = 0
+        self._probe_miss_since = None
+        self._helper_misses = 0
+        self._api_hiccups = 0
+        self._dns_fails = 0
+        self.degraded = False
+        self.detail_key = ""
+        self.recovery_key = ""
+        self._attempt_automatic = False
+        self._clear_retry()
 
     def apply_stats(self, down_bps: int, up_bps: int, session_down: int, session_up: int) -> None:
         if self.phase is not Phase.CONNECTED:
@@ -501,6 +657,19 @@ class ConnectionMachine:
         self._probe_misses = 0
         self._probe_miss_since = None
         self._helper_misses = 0
+        self._api_hiccups = 0
+        self._dns_fails = 0
+        self.degraded = False
+
+    def _refresh_degraded(self) -> None:
+        if self.phase is not Phase.CONNECTED:
+            self.degraded = False
+            return
+        self.degraded = (
+            self._probe_misses >= DEGRADED_PATH_MISSES
+            or self._api_hiccups >= DEGRADED_API_HICCUPS
+            or self._dns_fails >= DEGRADED_DNS_FAILS
+        )
 
     def _enter_connecting(self, *, automatic: bool) -> None:
         self._attempt_automatic = automatic

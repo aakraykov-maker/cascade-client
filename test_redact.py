@@ -7,6 +7,9 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from unittest.mock import patch
+
+import client_log
 from client_log import RedactFormatter, setup_logger
 from redact import redact_text
 
@@ -78,18 +81,19 @@ def main() -> int:
         name = "redact-exception-test"
         log = logging.getLogger(name)
         log.handlers.clear()
-        log = setup_logger(name)
-        try:
-            raise RuntimeError(
-                "vless://00000000-0000-4000-8000-000000000000@203.0.113.10:443 "
-                "host 2001:db8::1"
-            )
-        except RuntimeError:
-            log.exception("connect failed at 22:06:00")
-        for handler in log.handlers:
-            handler.flush()
-            handler.close()
-        log.handlers.clear()
+        with patch.object(client_log.version, "APP_VERSION", "0.1.2release"):
+            log = setup_logger(name)
+            try:
+                raise RuntimeError(
+                    "vless://00000000-0000-4000-8000-000000000000@203.0.113.10:443 "
+                    "host 2001:db8::1"
+                )
+            except RuntimeError:
+                log.exception("connect failed at 22:06:00")
+            for handler in log.handlers:
+                handler.flush()
+                handler.close()
+            log.handlers.clear()
         text = (Path(raw) / "CascadeClient" / "logs" / f"{name}.log").read_text(
             encoding="utf-8"
         )
