@@ -14,7 +14,7 @@ Insufficient data: ask first. Wait for «да, делай» before editing produ
 
 ## Releases and updates
 
-Source `APP_VERSION` in `version.py` is `0.1.1releasefixtest.1`. Last recorded GitHub Latest is `v0.1.1release` from the 2026-12-19 canon; this cleanup did not recheck GitHub. Test builds stay GitHub prereleases. Do not promote a test build to Latest. Do not install **v0.0.4betatest.4** or **.5**.
+Source `APP_VERSION` in `version.py` is `0.1.1releasetest.2`. Last recorded GitHub Latest is `v0.1.1release` from the 2026-12-19 canon; this cleanup did not recheck GitHub. Test builds stay GitHub prereleases. Do not promote a test build to Latest. Do not install **v0.0.4betatest.4** or **.5**.
 
 Public installer stays `CascadeSetup.exe` on tag `v0.1.0release`. `v0.1.1release` has no setup asset. That published installer must not be replaced. Setup calls GitHub `/releases/latest` with no token, then downloads `Cascade-payload.zip` and `Cascade-payload.zip.sig`.
 
@@ -38,4 +38,7 @@ Before cascade-client UI edits, read the skill files listed in `E:\Projects\casc
 
 ## Where work stopped
 
-R5 is accepted. Qt-only launch is in source. Latest last recorded as `v0.1.1release`. Source version is the test build `0.1.1releasefixtest.1`. Do not promote that test build. Panel and server work stay in `cascade-panel/CONTEXT.md`.
+VPN stability stages:
+- Stage 1 is in source and accepted: while want_connected, two consecutive helper status misses on the 5s tick are a real loss (health_api_lost) and reconnect calls _ensure_helper before the next start. One miss stays connected. No kill switch. strict_route stays false.
+- Stages 2-6 are not started.
+- Stage 7 (the planned signed test release of stages 1-6) is not done. Do not treat a test build as Latest.
