@@ -104,6 +104,13 @@ def _assert_source() -> None:
     expect("flush_resolver_cache" not in restore, "GUI reattach does not flush")
     expect("recover_stale_path" not in restore, "GUI reattach does not recover-stop")
     expect("teardown_vpn_session" not in restore, "GUI reattach does not disconnect")
+    boot = _method(app, "_boot_session")
+    expect("recover_stale_path" not in boot, "GUI boot warmup does not recover-stop")
+    expect("_ensure_helper" not in boot, "GUI boot warmup does not ensure helper")
+    expect("except Exception" in boot, "GUI boot warmup exception still finishes boot")
+    reattach = _method(app, "_reattach_snapshot")
+    expect("recover_stale_path" not in reattach, "GUI reattach snapshot does not recover")
+    expect("flush_resolver_cache" not in reattach, "GUI reattach snapshot does not flush")
 
 
 def _assert_api_success_and_failure() -> None:
