@@ -14,9 +14,9 @@ Insufficient data: ask first. Wait for «да, делай» before editing produ
 
 ## Releases and updates
 
-Source `APP_VERSION` in `version.py` is `0.1.3releasetest.2`. GitHub Latest remains `v0.1.3release`, published 2026-12-23, commit `6cb4f21d1e3c47861bce2afe6b318d7ee4b847be`. It is the public stable build of the previous test `v0.1.2releasetest.1`. `v0.1.2releasetest.1` remains a prerelease. Test builds stay GitHub prereleases. Do not promote a test build to Latest unless the owner asks. Do not install **v0.0.4betatest.4** or **.5**. Owner tests GitHub builds, not source, via in-app auto-update to GitHub prereleases. Each accepted code stage gets a new test prerelease when the owner asks. Owner on 2026-12-23 asked to publish that test build as public 0.1.3release.
+Source `APP_VERSION` in `version.py` is `0.1.4release`. GitHub Latest is `v0.1.4release`, published 2026-12-24 from accepted test `v0.1.3releasetest.6`, commit `892268c5e579fb93a32b5b7e9d7bdf7ab9ae06f3`. `v0.1.3releasetest.6` remains a prerelease. Previous Latest `v0.1.3release` (2026-12-23, commit `6cb4f21d1e3c47861bce2afe6b318d7ee4b847be`) was the public stable of `v0.1.2releasetest.1`. Test builds stay GitHub prereleases. Do not promote a test build to Latest unless the owner asks. Do not install **v0.0.4betatest.4** or **.5**. Owner tests GitHub builds, not source, via in-app auto-update to GitHub prereleases. Each accepted code stage gets a new test prerelease when the owner asks.
 
-Windows client stages 1-6 of 2026-12-23/24: Stage 1 is prerelease `v0.1.3releasetest.1`. Stage 2 had no code change and no release. Stage 3 is prerelease `v0.1.3releasetest.2`. Latest remains `v0.1.3release`.
+Windows client stages 1-6 of 2026-12-23/24 are done and owner-accepted. Stage 1 prerelease `v0.1.3releasetest.1`. Stage 2: no code, no prerelease. Stage 3 `v0.1.3releasetest.2`. Stage 4 `v0.1.3releasetest.3`. Stage 5 `v0.1.3releasetest.4`. Stage 6 `v0.1.3releasetest.5`. IPv6 item A `v0.1.3releasetest.6`. Those stages and IPv6 A shipped in `v0.1.4release`.
 
 Public payload logging stays redacted; full destination logs stay test-version only.
 
@@ -32,15 +32,27 @@ Public README is out of this cleanup. Do not treat README as the canon.
 
 ## Engine and DNS
 
-TUN address is IPv4 `/30` only. IPv6 reject stays. `::/0` is not added. `strict_route` stays false. No full tunnel. No kill switch. Cascade routing stays on the entry. IPv6/full tunnel not started.
+TUN address is IPv4 `/30` only. IPv6 reject stays. `::/0` is not added. `strict_route` stays false. No full tunnel. No kill switch. Cascade routing stays on the entry. Owner skipped IPv6 items B and C: no IPv6 TUN.
 
-Port-53 block on hardware adapters while the tunnel is up exists in Windows client source (`dns_guard.py`). Rule name `DarkMCascade53`. In Stage 3 source it arms after `start_singbox` and before `wait_until_ready`. Ready path only flushes DNS. Fail-open if arm fails. PowerShell implementation unchanged. This cleanup did not retest a live leak. Client Python has no 3478/19302 block.
+Port-53 block on hardware adapters while the tunnel is up: rule name `DarkMCascade53`. It arms after `start_singbox` and before `wait_until_ready`. Ready path only flushes DNS. Fail-open if arm fails. Stage 4 replaced PowerShell/WMI on the tunnel path with WFP. Owner confirmed WFP filters present while Connected and gone after Disconnect. Client Python has no 3478/19302 block.
+
+IPv6 item A accepted: while Connected, WFP `DarkMCascadeIPv6` blocks `2000::/3` on hardware adapters; link-local and LAN/ULA stay; fail-open. Owner said it works. On this PC `ping -6` already failed without Cascade, so a live leak could not be demonstrated; filters appeared while Connected.
 
 DNS resolver cache flush uses `DnsFlushResolverCache` after successful ready and after teardown of a brought-up session. No flush on GUI reattach, already-ready start, recover-keep-alive, or unreachable-before-steal. Flush failure does not fail Connect/Disconnect. No ipconfig, no Winsock/IP reset.
 
 Stage 2: owner chose not to add a post-TUN path request. Amnezia does not wait for a working internet path before Connected. Cascade keeps the existing 2s pre-steal TCP probe to the entry. Connected criteria stay: process, Clash `/version`, TUN adapter.
 
 Public `v0.1.3release` includes: drop-reason and lifecycle log tokens; port-53 missing-rule clear treated as success; ghost hardware alias skipped on arm; recover/start do not clear a live tunnel's port-53 block; iface-gone leaves Connected and reconnects through `_ensure_helper`; degraded notice «Связь плохая» is fail-open; local health is Clash API plus recent DNS; GUI restart reattaches without a second engine. No kill switch. `strict_route` stays false.
+
+## Helper and bypass
+
+SYSTEM service was discussed and not started. Per-user helper stays.
+
+Stage 4: helper PID discovery is Toolhelp + `QueryFullProcessImageNameW` + `--engine-helper`. PowerShell/WMI removed from the tunnel path.
+
+Stage 5: GUI start warms a current per-user helper task without Connect, TUN, or UAC. First-install UAC stays on first Connect. Owner said it works.
+
+Stage 6: new bypass rows use full path and `process_path`; legacy basename-only rows keep `process_name`; `HELPER_PROTO` 4; children unsupported. Existing file-dialog rows that already stored a full path now match that path only. Owner said it works.
 
 ## UI
 
@@ -50,15 +62,11 @@ Before cascade-client UI edits, read the skill files listed in `E:\Projects\casc
 
 ## Where work stopped
 
-Windows client stages 1-3 of 2026-12-23/24 are done in source. Stage 1 published as `v0.1.3releasetest.1`; owner later said the Stage 1 manual check had no problems. Stage 2: no code, no release. Stage 3 published as `v0.1.3releasetest.2`. Owner has not yet reported the Stage 3 hand-check result. Latest remains `v0.1.3release`. CascadeSetup.exe on `v0.1.0release` unchanged. Source `APP_VERSION` is `0.1.3releasetest.2`.
+Windows client stages 1-6 and IPv6 A shipped in `v0.1.4release`. Owner accepted those stages. Latest is `v0.1.4release`. CascadeSetup.exe on `v0.1.0release` unchanged. Source `APP_VERSION` is `0.1.4release`. `v0.1.3releasetest.6` remains a prerelease. Updater protocol unchanged. Next optional work is not started.
 
-Next planned stage is Stage 4: replace PowerShell/WMI on the tunnel path with Win32/WFP, same port-53 semantics; replace helper PID discovery via Get-CimInstance with Toolhelp + QueryFullProcessImageNameW. Do not start Stage 4 until the owner continues. IPv6/full tunnel not started. Cascade routing stays on the entry. Updater protocol unchanged.
-
-Public `v0.1.3release` is live. Further drop diagnosis waits for new logs.
-
-VPN stability stages 1-3 from the 2026-12-21 plan shipped inside that public release.
+VPN stability stages 1-3 from the 2026-12-21 plan shipped inside public `v0.1.3release`.
 - Stage 1 (history, still accurate): while want_connected, two consecutive helper status misses on the 5s tick are a real loss (health_api_lost) and reconnect calls _ensure_helper before the next start. One miss stays connected. No kill switch. strict_route stays false.
 
 Diagnosis kept:
 - 2026-12-22 owner report on `0.1.2releasetest.1` showed a ~20s stall at 03:57 UTC+7 with tunnel still up, probe up, DNS deadlines, clash stats unavailable.
-- `powershell.exe` Telegram timeouts went direct because `powershell.exe` was on the process bypass list during that test; client PowerShell itself is only local firewall/WMI. Current settings after 2026-12-22 04:06 no longer list `powershell.exe`.
+- `powershell.exe` Telegram timeouts went direct because `powershell.exe` was on the process bypass list during that test. Current settings after 2026-12-22 04:06 no longer list `powershell.exe`. Stage 4 later removed PowerShell/WMI from the tunnel path.
