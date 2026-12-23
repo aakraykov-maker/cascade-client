@@ -228,7 +228,7 @@ def _assert_configs() -> None:
             tun = conf["inbounds"][0]
             expect(tun["strict_route"] is False, "strict_route stays false")
             expect("stack" not in tun, "stack is not set")
-            expect(conf["log"]["level"] == "info", "test log level is info")
+            expect(conf["log"]["level"] == "warn", "public log level stays warn")
             expect(conf["route"]["rules"][0].get("action") == "sniff", "sniff is first")
             expect(
                 conf["route"]["rules"][1] == {"port": 53, "action": "hijack-dns"},
@@ -245,6 +245,9 @@ def _assert_configs() -> None:
         with patch.object(client_log.version, "APP_VERSION", "0.1.2release"):
             stable = build_singbox_config(_profile(DOC_V4), [])
             expect(stable["log"]["level"] == "warn", "stable log level stays warn")
+        with patch.object(client_log.version, "APP_VERSION", "0.1.3release"):
+            public = build_singbox_config(_profile(DOC_V4), [])
+            expect(public["log"]["level"] == "warn", "0.1.3release log level stays warn")
 
 
 def _tun_presence() -> tuple[tuple[str, bool, bool], ...]:
