@@ -272,6 +272,8 @@ def _enter_start(
     stack.enter_context(patch("engine_helper.wait_until_ready", return_value=ready))
     stack.enter_context(patch("engine_helper.arm_port53_block", arm))
     stack.enter_context(patch("engine_helper.clear_port53_block", clear))
+    stack.enter_context(patch("engine_helper.arm_ipv6_block", return_value=["Ethernet"]))
+    stack.enter_context(patch("engine_helper.clear_ipv6_block"))
     stack.enter_context(patch("engine_helper.drop_leftover_tun"))
     stack.enter_context(patch("engine_helper.flush_resolver_cache"))
 
@@ -390,8 +392,10 @@ def _assert_live_tunnel_keeps_block() -> None:
     session.watch_pid = None
     with (
         patch("engine_helper.clear_port53_block", side_effect=_mark_clear),
+        patch("engine_helper.clear_ipv6_block"),
         patch("engine_helper.drop_leftover_tun"),
         patch("engine_helper.arm_port53_block") as arm,
+        patch("engine_helper.arm_ipv6_block"),
         patch("engine_helper.flush_resolver_cache"),
     ):
         session.recover()
@@ -405,6 +409,7 @@ def _assert_live_tunnel_keeps_block() -> None:
     with (
         patch("engine_helper._pid_alive", return_value=False),
         patch("engine_helper.clear_port53_block", side_effect=_mark_clear),
+        patch("engine_helper.clear_ipv6_block"),
         patch("engine_helper.drop_leftover_tun"),
         patch("engine_helper.flush_resolver_cache"),
     ):

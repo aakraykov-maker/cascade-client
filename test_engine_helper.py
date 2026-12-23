@@ -527,6 +527,7 @@ def main() -> int:
     expect("install_helper_elevated" not in warm, "warmup does not register a task")
     expect('op": "start"' not in warm and "op': 'start'" not in warm, "warmup does not start tun")
     expect("arm_port53_block" not in warm, "warmup does not arm port-53")
+    expect("arm_ipv6_block" not in warm, "warmup does not arm ipv6")
     expect(
         warm.find("helper_is_current") < warm.find("try_run_existing_task"),
         "current helper is not restarted",

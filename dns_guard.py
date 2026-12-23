@@ -1,9 +1,13 @@
-"""Block outbound DNS on hardware adapters while the cascade tunnel is up.
+"""Block leftover DNS and internet IPv6 on hardware adapters while the tunnel is up.
 
 Physical adapters are the ones Windows marks HardwareInterface. Virtual
 adapters, including ifType 53 and filter drivers, are left alone. The cascade
 TUN names are never blocked. Rules are added when the default route is stolen
 and removed when the session stops. This module does not change sing-box routes.
+
+Internet IPv6 uses a separate WFP display name, DarkMCascadeIPv6. It blocks
+remote 2000::/3 on hardware adapters only. Link-local fe80::/10 and LAN/ULA
+stay reachable. TUN stays IPv4.
 """
 
 from __future__ import annotations
@@ -17,6 +21,10 @@ from client_log import helper_logger
 from engine import LEGACY_TUN_NAMES, TUN_INTERFACE_NAME
 
 RULE_NAME = "DarkMCascade53"
+# Отдельное имя: снятие IPv6 не трогает DarkMCascade53.
+IPV6_RULE_NAME = "DarkMCascadeIPv6"
+_INTERNET_IPV6 = bytes((0x20,)) + bytes(15)
+_INTERNET_IPV6_PREFIX = 3
 _IF_TYPE_LOOPBACK = 24
 _IF_TYPE_PROP_VIRTUAL = 53
 _HARDWARE_BIT = 0x01
@@ -34,7 +42,9 @@ _FWP_EMPTY = 0
 _FWP_UINT8 = 1
 _FWP_UINT16 = 2
 _FWP_UINT64 = 4
+_FWP_V6_ADDR_MASK = 0x101
 _FWP_MATCH_EQUAL = 0
+_FWP_MATCH_PREFIX = 11
 _FWP_ACTION_BLOCK = 0x00001001
 _IPPROTO_TCP = 6
 _IPPROTO_UDP = 17
@@ -109,6 +119,15 @@ class Port53FilterSpec:
     display_name: str
 
 
+@dataclass(frozen=True)
+class Ipv6FilterSpec:
+    layer: str
+    remote_network: str
+    prefix_length: int
+    luid: int
+    display_name: str
+
+
 def _guid(data1: int, data2: int, data3: int, data4: tuple[int, ...]) -> GUID:
     value = GUID()
     value.Data1 = data1
@@ -134,6 +153,9 @@ _CONDITION_IP_REMOTE_PORT = _guid(
 _CONDITION_IP_LOCAL_INTERFACE = _guid(
     0x4CD62A49, 0x59C3, 0x4969, (0xB7, 0xF3, 0xBD, 0xA5, 0xD3, 0x28, 0x90, 0xA4)
 )
+_CONDITION_IP_REMOTE_ADDRESS = _guid(
+    0xB235AE9A, 0x1D64, 0x49B8, (0xA4, 0x4C, 0x5F, 0xF3, 0xD9, 0x09, 0x50, 0x45)
+)
 _SUBLAYER_UNIVERSAL = _guid(
     0xEEBECC03, 0xCED4, 0x4380, (0x81, 0x9A, 0x27, 0x34, 0x39, 0x7B, 0x2B, 0x74)
 )
@@ -155,6 +177,10 @@ class FWPM_DISPLAY_DATA0(ctypes.Structure):
 
 class FWP_BYTE_BLOB(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+
+
+class FWP_V6_ADDR_AND_MASK(ctypes.Structure):
+    _fields_ = [("addr", ctypes.c_uint8 * 16), ("prefixLength", ctypes.c_uint8)]
 
 
 class FWP_VALUE0(ctypes.Structure):
@@ -260,6 +286,19 @@ def port53_filter_specs(luid: int) -> list[Port53FilterSpec]:
                 )
             )
     return specs
+
+
+def ipv6_filter_specs(luid: int) -> list[Ipv6FilterSpec]:
+    """One IPv6-layer filter: remote 2000::/3 on this hardware LUID."""
+    return [
+        Ipv6FilterSpec(
+            layer="v6",
+            remote_network="2000::/3",
+            prefix_length=_INTERNET_IPV6_PREFIX,
+            luid=int(luid),
+            display_name=IPV6_RULE_NAME,
+        )
+    ]
 
 
 def read_if_rows() -> list[IfRow] | None:
@@ -384,12 +423,14 @@ def _fwpuclnt() -> ctypes.WinDLL:
     return dll
 
 
-def _open_wfp_engine() -> tuple[ctypes.WinDLL, wintypes.HANDLE] | tuple[None, int]:
+def _open_wfp_engine(
+    session_name: str = RULE_NAME,
+) -> tuple[ctypes.WinDLL, wintypes.HANDLE] | tuple[None, int]:
     dll = _fwpuclnt()
     session = FWPM_SESSION0()
     # Сессия без DYNAMIC: фильтры живут до явного снятия, как прежние правила.
     session.flags = 0
-    session.displayData.name = RULE_NAME
+    session.displayData.name = session_name
     handle = wintypes.HANDLE()
     status = int(
         dll.FwpmEngineOpen0(
@@ -405,7 +446,9 @@ def _close_wfp_engine(dll: ctypes.WinDLL, handle: wintypes.HANDLE) -> None:
     dll.FwpmEngineClose0(handle)
 
 
-def _named_filter_ids(dll: ctypes.WinDLL, engine: wintypes.HANDLE) -> list[int] | None:
+def _named_filter_ids(
+    dll: ctypes.WinDLL, engine: wintypes.HANDLE, rule_name: str = RULE_NAME
+) -> list[int] | None:
     enum_handle = wintypes.HANDLE()
     status = int(dll.FwpmFilterCreateEnumHandle0(engine, None, ctypes.byref(enum_handle)))
     if status != 0:
@@ -428,7 +471,7 @@ def _named_filter_ids(dll: ctypes.WinDLL, engine: wintypes.HANDLE) -> list[int] 
                 for index in range(int(count.value)):
                     filt = entries[index].contents
                     name = filt.displayData.name or ""
-                    if name == RULE_NAME:
+                    if name == rule_name:
                         found.append(int(filt.filterId))
             finally:
                 pointer = ctypes.cast(entries, ctypes.c_void_p)
@@ -440,13 +483,13 @@ def _named_filter_ids(dll: ctypes.WinDLL, engine: wintypes.HANDLE) -> list[int] 
         dll.FwpmFilterDestroyEnumHandle0(engine, enum_handle)
 
 
-def _delete_wfp_named_filters() -> tuple[int, str]:
-    opened = _open_wfp_engine()
+def _delete_wfp_named_filters(rule_name: str = RULE_NAME) -> tuple[int, str]:
+    opened = _open_wfp_engine(rule_name)
     if opened[0] is None:
         return int(opened[1]), "wfp engine open failed"
     dll, engine = opened
     try:
-        ids = _named_filter_ids(dll, engine)
+        ids = _named_filter_ids(dll, engine, rule_name)
         if ids is None:
             return 1, "wfp filter enum failed"
         for filter_id in ids:
@@ -458,13 +501,13 @@ def _delete_wfp_named_filters() -> tuple[int, str]:
         _close_wfp_engine(dll, engine)
 
 
-def _wfp_filters_present() -> bool | None:
-    opened = _open_wfp_engine()
+def _wfp_filters_present(rule_name: str = RULE_NAME) -> bool | None:
+    opened = _open_wfp_engine(rule_name)
     if opened[0] is None:
         return None
     dll, engine = opened
     try:
-        ids = _named_filter_ids(dll, engine)
+        ids = _named_filter_ids(dll, engine, rule_name)
         if ids is None:
             return None
         return bool(ids)
@@ -661,6 +704,15 @@ def _fill_condition_luid(
     condition.conditionValue.uint64 = ctypes.addressof(luid)
 
 
+def _fill_condition_v6_prefix(
+    condition: FWPM_FILTER_CONDITION0, field: GUID, mask: FWP_V6_ADDR_AND_MASK
+) -> None:
+    condition.fieldKey = field
+    condition.matchType = _FWP_MATCH_PREFIX
+    condition.conditionValue.type = _FWP_V6_ADDR_MASK
+    condition.conditionValue.pointer = ctypes.addressof(mask)
+
+
 def _add_one_filter(
     dll: ctypes.WinDLL, engine: wintypes.HANDLE, spec: Port53FilterSpec
 ) -> tuple[int, int]:
@@ -803,6 +855,141 @@ def clear_port53_block() -> None:
             helper_logger().warning("port 53 block clear failed code=%s", code)
     except Exception:
         helper_logger().exception("port 53 block clear failed")
+
+
+def _add_one_ipv6_filter(
+    dll: ctypes.WinDLL, engine: wintypes.HANDLE, spec: Ipv6FilterSpec
+) -> tuple[int, int]:
+    conditions = (FWPM_FILTER_CONDITION0 * 2)()
+    mask = FWP_V6_ADDR_AND_MASK()
+    for index, item in enumerate(_INTERNET_IPV6):
+        mask.addr[index] = item
+    mask.prefixLength = int(spec.prefix_length)
+    luid = ctypes.c_uint64(int(spec.luid))
+    _fill_condition_v6_prefix(conditions[0], _CONDITION_IP_REMOTE_ADDRESS, mask)
+    _fill_condition_luid(conditions[1], _CONDITION_IP_LOCAL_INTERFACE, luid)
+    filt = FWPM_FILTER0()
+    filt.displayData.name = spec.display_name
+    filt.layerKey = _LAYER_BY_NAME[spec.layer]
+    filt.subLayerKey = _SUBLAYER_UNIVERSAL
+    filt.weight.type = _FWP_EMPTY
+    filt.numFilterConditions = 2
+    filt.filterCondition = ctypes.cast(conditions, ctypes.POINTER(FWPM_FILTER_CONDITION0))
+    filt.action.type = _FWP_ACTION_BLOCK
+    filter_id = ctypes.c_uint64(0)
+    status = int(
+        dll.FwpmFilterAdd0(engine, ctypes.byref(filt), None, ctypes.byref(filter_id))
+    )
+    return status, int(filter_id.value)
+
+
+def _add_ipv6_filters_for_luid(
+    dll: ctypes.WinDLL, engine: wintypes.HANDLE, luid: int
+) -> tuple[bool, int, str]:
+    added: list[int] = []
+    for spec in ipv6_filter_specs(luid):
+        status, filter_id = _add_one_ipv6_filter(dll, engine, spec)
+        if status != 0:
+            for item in added:
+                dll.FwpmFilterDeleteById0(engine, ctypes.c_uint64(item))
+            return False, status, "wfp filter add failed"
+        added.append(filter_id)
+    return True, 0, ""
+
+
+def _arm_ipv6_filters(aliases: list[str], rows: list[IfRow]) -> tuple[int, str, list[str]]:
+    """Add persistent WFP IPv6 blocks. Skip an alias whose LUID cannot take a filter."""
+    luids = _luid_by_alias(rows)
+    opened = _open_wfp_engine(IPV6_RULE_NAME)
+    if opened[0] is None:
+        return int(opened[1]), "wfp engine open failed", []
+    dll, engine = opened
+    armed: list[str] = []
+    last_status = 0
+    last_detail = ""
+    try:
+        for alias in aliases:
+            luid = int(luids.get(alias.casefold()) or 0)
+            if luid == 0:
+                continue
+            ok, status, detail = _add_ipv6_filters_for_luid(dll, engine, luid)
+            if not ok:
+                last_status = status
+                last_detail = detail
+                continue
+            armed.append(alias)
+        if not armed:
+            return last_status or 1, last_detail or "ipv6 block added no filter", []
+        return 0, "", armed
+    finally:
+        _close_wfp_engine(dll, engine)
+
+
+def _clear_ipv6_filters() -> tuple[int, str]:
+    return _delete_wfp_named_filters(IPV6_RULE_NAME)
+
+
+def _ipv6_block_present() -> bool | None:
+    return _wfp_filters_present(IPV6_RULE_NAME)
+
+
+def arm_ipv6_block() -> list[str]:
+    """Add the internet IPv6 block. Empty when nothing is blocked."""
+    try:
+        rows = read_if_rows()
+        types = read_address_types()
+        if rows is None or types is None:
+            helper_logger().warning("ipv6 block skipped")
+            return []
+        aliases = select_port53_aliases(rows, types)
+        if not aliases:
+            helper_logger().warning("ipv6 block skipped")
+            return []
+        clear_code, clear_detail = _clear_ipv6_filters()
+        if clear_code != 0:
+            if clear_detail:
+                helper_logger().warning(
+                    "ipv6 block failed code=%s %s", clear_code, clear_detail
+                )
+            else:
+                helper_logger().warning("ipv6 block failed code=%s", clear_code)
+            return []
+        code, detail, armed = _arm_ipv6_filters(aliases, rows)
+        if code != 0 or not armed:
+            if detail:
+                helper_logger().warning("ipv6 block failed code=%s %s", code, detail)
+            else:
+                helper_logger().warning("ipv6 block failed code=%s", code)
+            return []
+        helper_logger().info("ipv6 block armed")
+        return armed
+    except Exception:
+        helper_logger().exception("ipv6 block failed")
+        return []
+
+
+def _clear_ipv6_absent_is_success(code: int, detail: str) -> bool:
+    if code == 0:
+        return True
+    folded = (detail or "").casefold()
+    if "not found" in folded:
+        return True
+    present = _ipv6_block_present()
+    return present is False
+
+
+def clear_ipv6_block() -> None:
+    """Remove the internet IPv6 block. Safe when the filters are already gone."""
+    try:
+        code, detail = _clear_ipv6_filters()
+        if _clear_ipv6_absent_is_success(code, detail):
+            return
+        if detail:
+            helper_logger().warning("ipv6 block clear failed code=%s %s", code, detail)
+        else:
+            helper_logger().warning("ipv6 block clear failed code=%s", code)
+    except Exception:
+        helper_logger().exception("ipv6 block clear failed")
 
 
 def flush_resolver_cache() -> None:

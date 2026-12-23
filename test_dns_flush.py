@@ -60,6 +60,8 @@ def _enter_start(stack: ExitStack, *, path_ready: bool, ready_ok: bool, flush: M
     stack.enter_context(patch("engine_helper.wait_until_ready", return_value=ready))
     stack.enter_context(patch("engine_helper.arm_port53_block", return_value=["Ethernet"]))
     stack.enter_context(patch("engine_helper.clear_port53_block"))
+    stack.enter_context(patch("engine_helper.arm_ipv6_block", return_value=["Ethernet"]))
+    stack.enter_context(patch("engine_helper.clear_ipv6_block"))
     stack.enter_context(patch("engine_helper.drop_leftover_tun"))
     stack.enter_context(patch("engine_helper.flush_resolver_cache", flush))
 
@@ -190,6 +192,7 @@ def _assert_session_sites() -> None:
     session.watch_pid = None
     with (
         patch("engine_helper.clear_port53_block"),
+        patch("engine_helper.clear_ipv6_block"),
         patch("engine_helper.drop_leftover_tun"),
         patch("engine_helper.flush_resolver_cache", flushed),
     ):
@@ -200,6 +203,7 @@ def _assert_session_sites() -> None:
     flushed.reset_mock()
     with (
         patch("engine_helper.clear_port53_block"),
+        patch("engine_helper.clear_ipv6_block"),
         patch("engine_helper.drop_leftover_tun"),
         patch("engine_helper.flush_resolver_cache", flushed),
     ):
@@ -230,6 +234,7 @@ def _assert_session_sites() -> None:
     live.supervisor.started = True
     with (
         patch("engine_helper.clear_port53_block"),
+        patch("engine_helper.clear_ipv6_block"),
         patch("engine_helper.drop_leftover_tun"),
         patch("engine_helper.flush_resolver_cache", side_effect=RuntimeError("flush boom")),
     ):
@@ -258,6 +263,8 @@ def _assert_flush_failure_does_not_fail_session() -> None:
         stack.enter_context(patch("engine_helper.wait_until_ready", return_value=ready))
         stack.enter_context(patch("engine_helper.arm_port53_block", return_value=["Ethernet"]))
         stack.enter_context(patch("engine_helper.clear_port53_block"))
+        stack.enter_context(patch("engine_helper.arm_ipv6_block", return_value=["Ethernet"]))
+        stack.enter_context(patch("engine_helper.clear_ipv6_block"))
         stack.enter_context(patch("engine_helper.drop_leftover_tun"))
         stack.enter_context(patch("dns_guard.ctypes.WinDLL", side_effect=OSError("dnsapi missing")))
         started = session._start_locked(Path("unused-flush-fail.json"))
@@ -265,6 +272,7 @@ def _assert_flush_failure_does_not_fail_session() -> None:
 
     with (
         patch("engine_helper.clear_port53_block"),
+        patch("engine_helper.clear_ipv6_block"),
         patch("engine_helper.drop_leftover_tun"),
         patch("dns_guard.ctypes.WinDLL", side_effect=OSError("dnsapi missing")),
     ):

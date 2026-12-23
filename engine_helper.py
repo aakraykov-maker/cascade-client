@@ -20,7 +20,13 @@ from pathlib import Path
 
 from bypass_rules import validate_cidr_list, validate_domain_list
 from client_log import helper_logger
-from dns_guard import arm_port53_block, clear_port53_block, flush_resolver_cache
+from dns_guard import (
+    arm_ipv6_block,
+    arm_port53_block,
+    clear_ipv6_block,
+    clear_port53_block,
+    flush_resolver_cache,
+)
 from connection import (
     IFACE_GONE_REASON,
     combine_rates,
@@ -686,6 +692,7 @@ class EngineSession:
         check_config(config_path)
         sup.start_singbox(config_path, port=api_port, secret=secret)
         arm_port53_block()
+        arm_ipv6_block()
         ready = wait_until_ready(sup, timeout=READY_DEADLINE_SEC)
         if ready.ok:
             helper_logger().info("engine_ready")
@@ -721,7 +728,7 @@ class EngineSession:
     def recover(self) -> None:
         """Tear down a session whose GUI is gone, or leftover TUN with no engine.
 
-        A live engine keeps its port-53 block. recover runs before the GUI
+        A live engine keeps its port-53 and internet IPv6 blocks. recover runs before the GUI
         re-sends watch, so a missing watch pid is not treated as a dead GUI
         while the tunnel is still up.
         """
@@ -749,6 +756,7 @@ class EngineSession:
             helper_logger().info("engine_stop")
             sup.stop()
         clear_port53_block()
+        clear_ipv6_block()
         drop_leftover_tun(apply=True)
         # Idle leftover cleanup runs before every start, including unreachable
         # before steal. Flush only when this stop tore down a brought-up session.
@@ -1345,6 +1353,7 @@ def serve() -> int:
     session.listen_sock = sock
     stop_engine_images()
     clear_port53_block()
+    clear_ipv6_block()
     drop_leftover_tun(apply=True)
     try:
         while True:
