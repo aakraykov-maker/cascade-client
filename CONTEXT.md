@@ -14,9 +14,11 @@ Insufficient data: ask first. Wait for «да, делай» before editing produ
 
 ## Releases and updates
 
-Source `APP_VERSION` in `version.py` is `0.1.1releasetest.2`. Last recorded GitHub Latest is `v0.1.1release` from the 2026-12-19 canon; this cleanup did not recheck GitHub. Test builds stay GitHub prereleases. Do not promote a test build to Latest. Do not install **v0.0.4betatest.4** or **.5**.
+Source `APP_VERSION` in `version.py` is `0.1.3release`. GitHub Latest is `v0.1.3release`, published 2026-12-23, commit `6cb4f21d1e3c47861bce2afe6b318d7ee4b847be`. It is the public stable build of the previous test `v0.1.2releasetest.1`. `v0.1.2releasetest.1` remains a prerelease. Test builds stay GitHub prereleases. Do not promote a test build to Latest unless the owner asks. Do not install **v0.0.4betatest.4** or **.5**. Owner tests GitHub builds, not source. Owner on 2026-12-23 asked to publish that test build as public 0.1.3release.
 
-Public installer stays `CascadeSetup.exe` on tag `v0.1.0release`. `v0.1.1release` has no setup asset. That published installer must not be replaced. Setup calls GitHub `/releases/latest` with no token, then downloads `Cascade-payload.zip` and `Cascade-payload.zip.sig`.
+Public payload logging stays redacted; full destination logs stay test-version only.
+
+Public installer stays `CascadeSetup.exe` on tag `v0.1.0release`. `v0.1.1release` has no setup asset. CascadeSetup.exe on `v0.1.0release` was not replaced. That published installer must not be replaced. Setup calls GitHub `/releases/latest` with no token, then downloads `Cascade-payload.zip` and `Cascade-payload.zip.sig`.
 
 Every user installs with the one installer and then receives builds only through the in-app updater. Payloads are Ed25519-signed. Installer and updater verify the signature before unpack and reject zip-slip. Download hosts are pinned to GitHub. No GitHub token on the normal path. Published payloads stay clean: no settings, no pasted link, no private key. Signing key path: `%LOCALAPPDATA%\CascadeClient\update-signing.key`. Not in git.
 
@@ -30,6 +32,8 @@ TUN address is IPv4 `/30` only. IPv6 reject stays. `::/0` is not added. `strict_
 
 Port-53 block on hardware adapters while the tunnel is up exists in Windows client source (`dns_guard.py`). This cleanup did not retest a live leak. Client Python has no 3478/19302 block.
 
+Public `v0.1.3release` includes: drop-reason and lifecycle log tokens; port-53 missing-rule clear treated as success; ghost hardware alias skipped on arm; recover/start do not clear a live tunnel's port-53 block; iface-gone leaves Connected and reconnects through `_ensure_helper`; degraded notice «Связь плохая» is fail-open; local health is Clash API plus recent DNS; GUI restart reattaches without a second engine. No kill switch. `strict_route` stays false.
+
 ## UI
 
 R5 is done and the owner accepted it. Source is Qt-only: no `ui.py`, `gui_main.py` launches only `try_launch_qt`, `--legacy-ui` is gone. Four tabs: Главная, Серверы, Напрямую, Настройки. Tray uses `assets/cascade.ico` plus a state dot. EqualTabBar shares the width. Token `#1A1F26` on surface and ground stays a hairline. Do not bring the header «Нет» chip back. «Обновлений нет.» stays on the Settings page only.
@@ -38,7 +42,11 @@ Before cascade-client UI edits, read the skill files listed in `E:\Projects\casc
 
 ## Where work stopped
 
-VPN stability stages:
-- Stage 1 is in source and accepted: while want_connected, two consecutive helper status misses on the 5s tick are a real loss (health_api_lost) and reconnect calls _ensure_helper before the next start. One miss stays connected. No kill switch. strict_route stays false.
-- Stages 2-6 are not started.
-- Stage 7 (the planned signed test release of stages 1-6) is not done. Do not treat a test build as Latest.
+Public `v0.1.3release` is live. Further drop diagnosis waits for new logs.
+
+VPN stability stages 1-3 from the 2026-12-21 plan shipped inside that public release.
+- Stage 1 (history, still accurate): while want_connected, two consecutive helper status misses on the 5s tick are a real loss (health_api_lost) and reconnect calls _ensure_helper before the next start. One miss stays connected. No kill switch. strict_route stays false.
+
+Diagnosis kept:
+- 2026-12-22 owner report on `0.1.2releasetest.1` showed a ~20s stall at 03:57 UTC+7 with tunnel still up, probe up, DNS deadlines, clash stats unavailable.
+- `powershell.exe` Telegram timeouts went direct because `powershell.exe` was on the process bypass list during that test; client PowerShell itself is only local firewall/WMI. Current settings after 2026-12-22 04:06 no longer list `powershell.exe`.
