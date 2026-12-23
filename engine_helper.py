@@ -20,7 +20,7 @@ from pathlib import Path
 
 from bypass_rules import validate_cidr_list, validate_domain_list
 from client_log import helper_logger
-from dns_guard import arm_port53_block, clear_port53_block
+from dns_guard import arm_port53_block, clear_port53_block, flush_resolver_cache
 from connection import (
     IFACE_GONE_REASON,
     combine_rates,
@@ -672,6 +672,10 @@ class EngineSession:
         if ready.ok:
             helper_logger().info("engine_ready")
             arm_port53_block()
+            try:
+                flush_resolver_cache()
+            except Exception:
+                helper_logger().warning("dns cache flush failed")
             return HelperStart("ready", ReadinessReason.READY.value)
         reason = ready.reason.value
         helper_logger().warning("engine_fail reason=%s", reason)
@@ -729,6 +733,13 @@ class EngineSession:
             sup.stop()
         clear_port53_block()
         drop_leftover_tun(apply=True)
+        # Idle leftover cleanup runs before every start, including unreachable
+        # before steal. Flush only when this stop tore down a brought-up session.
+        if sup is not None:
+            try:
+                flush_resolver_cache()
+            except Exception:
+                helper_logger().warning("dns cache flush failed")
 
 
 def _start_reply(started: HelperStart) -> dict:

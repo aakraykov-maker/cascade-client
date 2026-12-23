@@ -322,3 +322,20 @@ def clear_port53_block() -> None:
             helper_logger().warning("port 53 block clear failed code=%s", code)
     except Exception:
         helper_logger().exception("port 53 block clear failed")
+
+
+def flush_resolver_cache() -> None:
+    """Drop the Windows DNS resolver cache. Failure is logged and ignored."""
+    if sys.platform != "win32":
+        return
+    try:
+        dnsapi = ctypes.WinDLL("dnsapi", use_last_error=True)
+        flush = dnsapi.DnsFlushResolverCache
+        flush.argtypes = []
+        flush.restype = wintypes.BOOL
+        if flush():
+            helper_logger().info("dns cache flushed")
+            return
+        helper_logger().warning("dns cache flush failed code=%s", ctypes.get_last_error())
+    except Exception:
+        helper_logger().exception("dns cache flush failed")

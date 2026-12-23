@@ -227,6 +227,7 @@ def _assert_live_tunnel_keeps_block() -> None:
         patch("engine_helper.clear_port53_block", side_effect=_mark_clear),
         patch("engine_helper.drop_leftover_tun"),
         patch("engine_helper.arm_port53_block") as arm,
+        patch("engine_helper.flush_resolver_cache"),
     ):
         session.recover()
         started = session._start_locked(Path("unused-live-start.json"))
@@ -240,6 +241,7 @@ def _assert_live_tunnel_keeps_block() -> None:
         patch("engine_helper._pid_alive", return_value=False),
         patch("engine_helper.clear_port53_block", side_effect=_mark_clear),
         patch("engine_helper.drop_leftover_tun"),
+        patch("engine_helper.flush_resolver_cache"),
     ):
         session.recover()
     expect(cleared == ["clear"], "recover clears the block after the GUI is gone")
