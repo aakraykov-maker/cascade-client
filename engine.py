@@ -39,7 +39,13 @@ from client_log import helper_logger
 from connection import clash_dns_recent, parse_clash_connections, parse_clash_traffic, stderr_iface_gone
 from i18n import t
 from redact import redact_text
-from store import get_language
+from store import (
+    bypass_basename_ok,
+    bypass_full_path_key,
+    bypass_full_path_ok,
+    bypass_is_full_path,
+    get_language,
+)
 
 RELEASE_TAG = "v1.14.7"
 RELEASE_ZIP = "sing-box-1.14.7-windows-amd64.zip"
@@ -185,19 +191,54 @@ def _bypass_entry_path(raw: object) -> str:
 
 
 def process_names(paths: list | None) -> list[str]:
-    """Exe file names for a sing-box process_name rule. Paths stay out of the rule."""
+    """Exe file names for a sing-box process_name rule. Full-path rows stay out."""
     names: list[str] = []
     seen: set[str] = set()
     for raw in paths or []:
-        name = Path(_bypass_entry_path(raw)).name.strip()
-        key = name.casefold()
-        if not key.endswith(".exe") or key in {".exe"} or key in seen:
+        path = _bypass_entry_path(raw).strip()
+        if bypass_is_full_path(path) or not bypass_basename_ok(path):
             continue
-        if any(ch in name for ch in '\\/:*?"<>|'):
+        key = path.casefold()
+        if key in seen:
             continue
         seen.add(key)
-        names.append(name)
+        names.append(path)
     return names
+
+
+def process_paths(paths: list | None) -> list[str]:
+    """Absolute exe paths for a sing-box process_path rule. Basename rows stay out."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in paths or []:
+        path = _bypass_entry_path(raw).strip()
+        if not bypass_full_path_ok(path):
+            continue
+        key = bypass_full_path_key(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(path)
+    return found
+
+
+def bypass_start_entries(paths: list | None) -> list[str]:
+    """Helper start list: legacy basenames and full paths, both kinds kept."""
+    entries: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in paths or []:
+        path = _bypass_entry_path(raw).strip()
+        if bypass_full_path_ok(path):
+            key = ("full", bypass_full_path_key(path))
+        elif bypass_basename_ok(path):
+            key = ("base", path.casefold())
+        else:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(path)
+    return entries
 
 
 # sing-box 1.14.7 schema matchers: process_name, process_path, process_path_regex.
@@ -1745,9 +1786,13 @@ def build_singbox_config(
         }
     )
     names = process_names(bypass_paths)
+    full_paths = process_paths(bypass_paths)
     if names:
-        # Basename process_name only (children=false behavior). See CHILDREN_BYPASS_STATUS.
+        # Legacy basename rows. Children stay unsupported. See CHILDREN_BYPASS_STATUS.
         rules.append({"process_name": names, "outbound": "direct"})
+    if full_paths:
+        # Полный путь: два foo.exe из разных папок не смешиваются.
+        rules.append({"process_path": full_paths, "outbound": "direct"})
     proxy: dict = {
         "type": "vless",
         "tag": "proxy",

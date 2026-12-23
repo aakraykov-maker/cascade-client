@@ -9,13 +9,20 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from engine import LEGACY_TUN_NAMES, TUN_INTERFACE_NAME, VlessProfile, build_singbox_config
+from engine import (
+    LEGACY_TUN_NAMES,
+    TUN_INTERFACE_NAME,
+    VlessProfile,
+    build_singbox_config,
+    children_bypass_status,
+)
 from unittest.mock import patch
 
 from engine_helper import (
     AUTH_TOKEN,
     ERR_FIELDS,
     ERR_PATH,
+    HELPER_PROTO,
     EngineSession,
     UplinkRoute,
     apply_uplink_bind,
@@ -36,6 +43,7 @@ from engine_helper import (
     task_xml_matches,
     parse_start_message,
     warm_existing_helper,
+    _ping_is_current,
 )
 from version import APP_VERSION
 
@@ -195,7 +203,16 @@ def main() -> int:
             session = EngineSession()
             ping = handle_message(session, {"op": "ping", "auth": secret})
             expect(ping.get("ok") is True, "ping ok")
-            expect(ping.get("proto") == 3, "ping proto")
+            expect(ping.get("proto") == 4, "ping proto")
+            expect(HELPER_PROTO == 4, "helper proto constant")
+            expect(
+                _ping_is_current({"ok": True, "proto": 3, "version": APP_VERSION}) is False,
+                "stale proto is not current",
+            )
+            expect(
+                _ping_is_current({"ok": True, "proto": 4, "version": APP_VERSION}) is True,
+                "proto 4 is current",
+            )
             expect(ping.get("version") == APP_VERSION, "ping version")
             expect(set(ping) == {"ok", "proto", "version"}, "ping shape")
             denied = handle_message(session, {"op": "ping"})
@@ -250,9 +267,11 @@ def main() -> int:
                 {"port": "443"},
                 {"port": True},
                 {"uuid": "not-a-uuid"},
-                {"bypass": [r"C:\Games\game.exe"]},
                 {"bypass": ["notes.txt"]},
                 {"bypass": "game.exe"},
+                {"bypass": [r"C:\Games\notes.txt"]},
+                {"bypass": [r"Games\game.exe"]},
+                {"bypass": ["game.exe\x00"]},
                 {"lan_direct": 1},
                 {"lan_direct": "true"},
                 {"security": "reality"},
@@ -338,6 +357,51 @@ def main() -> int:
             expect(
                 json.dumps(start_config_document(plain), indent=2) == json.dumps(built, indent=2),
                 "plain hostname config matches",
+            )
+            expect(
+                any(rule.get("process_name") == ["game.exe"] for rule in built["route"]["rules"]),
+                "legacy basename stays process_name",
+            )
+            expect(
+                not any("process_path" in rule for rule in built["route"]["rules"]),
+                "legacy basename has no process_path",
+            )
+            path_fields = parse_start_message(
+                _good_start(secret, bypass=[r"C:\Games\game.exe", "legacy.exe"])
+            )
+            expect(not isinstance(path_fields, str), "full path and legacy basename pass")
+            path_doc = start_config_document(path_fields)
+            path_rules = path_doc["route"]["rules"]
+            expect(
+                any(rule.get("process_name") == ["legacy.exe"] for rule in path_rules),
+                "mixed start keeps process_name",
+            )
+            expect(
+                any(rule.get("process_path") == [r"C:\Games\game.exe"] for rule in path_rules),
+                "full path becomes process_path",
+            )
+            twins = parse_start_message(
+                _good_start(
+                    secret,
+                    bypass=[r"C:\Games\foo.exe", r"D:\Tools\foo.exe"],
+                )
+            )
+            expect(not isinstance(twins, str), "two same-basename paths pass")
+            twin_doc = start_config_document(twins)
+            expect(
+                any(
+                    rule.get("process_path") == [r"C:\Games\foo.exe", r"D:\Tools\foo.exe"]
+                    for rule in twin_doc["route"]["rules"]
+                ),
+                "two folders stay two process_path values",
+            )
+            expect(
+                children_bypass_status() == "unsupported_no_native_descendant_matcher",
+                "children stay unsupported",
+            )
+            expect(
+                not any("process_path_regex" in rule for rule in path_rules),
+                "no descendant matcher",
             )
             ip_body = _good_start(secret, host="192.0.2.1", lan_direct=True, bypass=[])
             ip_fields = parse_start_message(ip_body)

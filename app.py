@@ -31,7 +31,7 @@ from engine import (
     ensure_engine,
     parse_profile_text,
     probe_server_kind,
-    process_names,
+    bypass_start_entries,
     strip_terminal_color,
 )
 from bypass_rules import split_entries
@@ -918,7 +918,7 @@ class Controller:
                 self._stop_engine()
                 return
             profile = parse_profile_text(str(item.get("body") or ""))
-            names = process_names(bypass)
+            names = bypass_start_entries(bypass)
             reply = self._connect_start(
                 profile, names, lan_direct, bypass_domains, bypass_cidrs, run_id
             )

@@ -116,6 +116,57 @@ def main() -> int:
         names = [Path(item["path"]).name.lower() for item in old["bypass_exes"]]
         expect(names == ["game.exe", "notepad.exe"], "bypass_exes add still works")
 
+        twins = store.default_settings()
+        store.save_settings(twins)
+        store.add_bypass_exe(twins, r"C:\Games\foo.exe")
+        store.add_bypass_exe(twins, r"D:\Tools\foo.exe")
+        expect(
+            [item["path"] for item in twins["bypass_exes"]]
+            == [r"C:\Games\foo.exe", r"D:\Tools\foo.exe"],
+            "two folders keep the same basename",
+        )
+        try:
+            store.add_bypass_exe(twins, r"c:\games\FOO.EXE")
+            raise SystemExit("fail: same full path must stay unique")
+        except ValueError:
+            pass
+        expect(len(twins["bypass_exes"]) == 2, "case-only duplicate did not grow")
+        store.remove_bypass_exe(twins, r"C:\Games\foo.exe")
+        expect(
+            [item["path"] for item in twins["bypass_exes"]] == [r"D:\Tools\foo.exe"],
+            "remove one folder leaves the other foo.exe",
+        )
+
+        mixed = store.default_settings()
+        mixed["bypass_exes"] = ["foo.exe", r"C:\Games\foo.exe"]
+        store.save_settings(mixed)
+        store._language_cache = None
+        mixed = store.load_settings()
+        expect(
+            [item["path"] for item in mixed["bypass_exes"]] == ["foo.exe", r"C:\Games\foo.exe"],
+            "legacy basename and later full path both stay",
+        )
+        store.add_bypass_exe(mixed, r"D:\Tools\foo.exe")
+        expect(
+            [item["path"] for item in mixed["bypass_exes"]]
+            == ["foo.exe", r"C:\Games\foo.exe", r"D:\Tools\foo.exe"],
+            "legacy basename does not block a full-path add",
+        )
+        store.remove_bypass_exe(mixed, "foo.exe")
+        expect(
+            [item["path"] for item in mixed["bypass_exes"]]
+            == [r"C:\Games\foo.exe", r"D:\Tools\foo.exe"],
+            "legacy remove leaves full-path rows",
+        )
+        mixed["bypass_exes"] = ["foo.exe", "FOO.EXE"]
+        store.save_settings(mixed)
+        store._language_cache = None
+        legacy = store.load_settings()
+        expect(
+            [item["path"] for item in legacy["bypass_exes"]] == ["foo.exe"],
+            "legacy basename uniqueness stays case-insensitive",
+        )
+
     print("bypass store tests ok")
     return 0
 

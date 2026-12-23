@@ -12,6 +12,7 @@ from engine import (
     VlessProfile,
     build_singbox_config,
     check_config,
+    children_bypass_status,
     server_direct_cidr,
     write_runtime_config,
 )
@@ -196,6 +197,47 @@ def main() -> int:
         not any(rule.get("ip_cidr") == ["203.0.113.0/24"] for rule in empty["route"]["rules"]),
         "empty cidr list adds no cidr rule",
     )
+
+    legacy = build_singbox_config(_profile(DOC_V4), ["game.exe"], lan_direct=False)
+    expect(
+        any(rule.get("process_name") == ["game.exe"] for rule in legacy["route"]["rules"]),
+        "legacy basename uses process_name",
+    )
+    expect(
+        not any("process_path" in rule for rule in legacy["route"]["rules"]),
+        "legacy basename has no process_path",
+    )
+    pathed = build_singbox_config(
+        _profile(DOC_V4),
+        [r"C:\Games\foo.exe", r"D:\Tools\foo.exe", "legacy.exe"],
+        lan_direct=False,
+    )
+    expect(
+        any(rule.get("process_name") == ["legacy.exe"] for rule in pathed["route"]["rules"]),
+        "mixed list keeps process_name",
+    )
+    expect(
+        any(
+            rule.get("process_path") == [r"C:\Games\foo.exe", r"D:\Tools\foo.exe"]
+            for rule in pathed["route"]["rules"]
+        ),
+        "full paths use process_path",
+    )
+    expect(
+        children_bypass_status() == "unsupported_no_native_descendant_matcher",
+        "children stay unsupported",
+    )
+    expect(
+        not any("process_path_regex" in rule for rule in pathed["route"]["rules"]),
+        "no descendant matcher",
+    )
+    with TemporaryDirectory(prefix="cascade-s3-path-") as raw:
+        dest = Path(raw) / "bypass-path.json"
+        dest.write_text(json.dumps(pathed, indent=2), encoding="utf-8")
+        try:
+            check_config(dest)
+        except RuntimeError as exc:
+            raise SystemExit(f"fail: sing-box check process_path: {exc}") from exc
 
     _check(_profile(DOC_V4), lan_direct=False, label="ipv4")
     _check(_profile(DOC_V6), lan_direct=False, label="ipv6")

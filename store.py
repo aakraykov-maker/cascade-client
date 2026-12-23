@@ -145,6 +145,10 @@ def set_language(code: str) -> None:
     save_settings(data)
 
 
+_BYPASS_PATH_MAX = 32767
+_BYPASS_NAME_BAD = '\\/:*?"<>|'
+
+
 def _bypass_path_of(item: object) -> str:
     if isinstance(item, dict):
         return str(item.get("path") or "").strip()
@@ -153,12 +157,75 @@ def _bypass_path_of(item: object) -> str:
     return ""
 
 
+def bypass_is_full_path(path: str) -> bool:
+    """True when the stored value is more than an exe basename."""
+    text = str(path or "").strip()
+    if not text:
+        return False
+    return Path(text).name != text
+
+
+def bypass_full_path_key(path: str) -> str:
+    """Windows identity for a full-path row: case and separators do not matter."""
+    return os.path.normcase(os.path.normpath(str(path or "").strip()))
+
+
+def _bypass_has_bad_chars(text: str) -> bool:
+    return "\x00" in text or any(ord(ch) < 32 for ch in text)
+
+
+def _bypass_exe_name_ok(name: str) -> bool:
+    folded = name.casefold()
+    if not folded.endswith(".exe") or folded == ".exe":
+        return False
+    if any(ch in name for ch in _BYPASS_NAME_BAD):
+        return False
+    return True
+
+
+def bypass_full_path_ok(path: str) -> bool:
+    """Absolute .exe path. Drive and UNC characters stay allowed."""
+    text = str(path or "").strip()
+    if not text or len(text) > _BYPASS_PATH_MAX or _bypass_has_bad_chars(text):
+        return False
+    if not bypass_is_full_path(text) or not _bypass_exe_name_ok(Path(text).name):
+        return False
+    normalized = text.replace("/", "\\")
+    if normalized.startswith("\\\\"):
+        return True
+    return (
+        len(normalized) >= 3
+        and normalized[0].isalpha()
+        and normalized[1] == ":"
+        and normalized[2] == "\\"
+    )
+
+
+def bypass_basename_ok(path: str) -> bool:
+    text = str(path or "").strip()
+    if not text or len(text) > 200 or _bypass_has_bad_chars(text):
+        return False
+    if bypass_is_full_path(text):
+        return False
+    return _bypass_exe_name_ok(text)
+
+
+def _bypass_row_key(path: str) -> tuple[str, str] | None:
+    if bypass_is_full_path(path):
+        if not bypass_full_path_ok(path):
+            return None
+        return ("full", bypass_full_path_key(path))
+    if not bypass_basename_ok(path):
+        return None
+    return ("base", Path(path).name.casefold())
+
+
 def _clean_bypass(raw: object) -> list[dict]:
     """Normalize bypass_exes. Legacy strings and dicts load; children is always false."""
     if not isinstance(raw, list):
         return []
     cleaned: list[dict] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     for item in raw:
         if isinstance(item, dict):
             path = _bypass_path_of(item)
@@ -166,8 +233,8 @@ def _clean_bypass(raw: object) -> list[dict]:
             path = item.strip()
         else:
             continue
-        key = Path(path).name.casefold()
-        if not key.endswith(".exe") or key in {".exe"} or key in seen:
+        key = _bypass_row_key(path)
+        if key is None or key in seen:
             continue
         seen.add(key)
         cleaned.append({"path": path, "children": False})
@@ -316,12 +383,12 @@ def remove_profile(data: dict, pid: str) -> None:
 
 def add_bypass_exe(data: dict, path: str) -> None:
     chosen = str(Path(path))
-    name = Path(chosen).name
     lang = get_language()
-    if not name.lower().endswith(".exe") or name.lower() == ".exe":
+    key = _bypass_row_key(chosen)
+    if key is None:
         raise ValueError(t("need_exe", lang))
     items = _clean_bypass(data.get("bypass_exes"))
-    if any(Path(item["path"]).name.lower() == name.lower() for item in items):
+    if any(_bypass_row_key(item["path"]) == key for item in items):
         raise ValueError(t("exe_exists", lang))
     items.append({"path": chosen, "children": False})
     data["bypass_exes"] = items
@@ -329,21 +396,21 @@ def add_bypass_exe(data: dict, path: str) -> None:
 
 
 def set_bypass_children(data: dict, path: str, children: bool) -> None:
-    name = Path(str(path)).name.lower()
+    key = _bypass_row_key(str(path).strip())
     items = _clean_bypass(data.get("bypass_exes"))
     for item in items:
-        if Path(item["path"]).name.lower() == name:
+        if key is not None and _bypass_row_key(item["path"]) == key:
             item["children"] = False
     data["bypass_exes"] = items
     save_settings(data)
 
 
 def remove_bypass_exe(data: dict, path: str) -> None:
-    name = Path(str(path)).name.lower()
+    key = _bypass_row_key(str(path).strip())
     data["bypass_exes"] = [
         item
         for item in _clean_bypass(data.get("bypass_exes"))
-        if Path(item["path"]).name.lower() != name
+        if key is None or _bypass_row_key(item["path"]) != key
     ]
     save_settings(data)
 

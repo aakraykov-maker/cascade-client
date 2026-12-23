@@ -39,6 +39,7 @@ from engine import (
     _looks_like_uuid,
     attach_clash_api,
     build_singbox_config,
+    bypass_start_entries,
     check_config,
     clash_version_ok,
     drop_leftover_tun,
@@ -54,7 +55,7 @@ from version import APP_VERSION
 
 HELPER_HOST = "127.0.0.1"
 HELPER_PORT = 41791
-HELPER_PROTO = 3
+HELPER_PROTO = 4
 AUTH_TOKEN = "DarkMCascadeEngine"
 TASK_NAME = "DarkMCascadeEngine"
 READY_WAIT_SEC = 25.0
@@ -834,6 +835,15 @@ def _valid_bypass_name(value: object) -> bool:
     return folded.endswith(".exe") and folded != ".exe"
 
 
+def _valid_bypass_entry(value: object) -> bool:
+    """Basename as before, or an absolute .exe path. Config-file keys stay rejected."""
+    if _valid_bypass_name(value):
+        return True
+    if not isinstance(value, str):
+        return False
+    return bool(bypass_start_entries([value]))
+
+
 def _required_string_list(value: object) -> list[str] | None:
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         return None
@@ -870,7 +880,7 @@ def parse_start_message(message: dict) -> StartFields | str:
         return ERR_FIELDS
     if not isinstance(uid, str) or not _looks_like_uuid(uid):
         return ERR_FIELDS
-    if not isinstance(bypass, list) or any(not _valid_bypass_name(item) for item in bypass):
+    if not isinstance(bypass, list) or any(not _valid_bypass_entry(item) for item in bypass):
         return ERR_FIELDS
     if not isinstance(lan_direct, bool):
         return ERR_FIELDS
