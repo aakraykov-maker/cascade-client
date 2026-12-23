@@ -2,8 +2,8 @@
 
 Physical adapters are the ones Windows marks HardwareInterface. Virtual
 adapters, including ifType 53 and filter drivers, are left alone. The cascade
-TUN names are never blocked. Rules are added only after the tunnel is ready
-and removed when it stops. This module does not change sing-box routes.
+TUN names are never blocked. Rules are added when the default route is stolen
+and removed when the session stops. This module does not change sing-box routes.
 """
 
 from __future__ import annotations

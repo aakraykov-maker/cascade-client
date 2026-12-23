@@ -668,10 +668,10 @@ class EngineSession:
         attach_clash_api(config_path, port=api_port, secret=secret)
         check_config(config_path)
         sup.start_singbox(config_path, port=api_port, secret=secret)
+        arm_port53_block()
         ready = wait_until_ready(sup, timeout=READY_DEADLINE_SEC)
         if ready.ok:
             helper_logger().info("engine_ready")
-            arm_port53_block()
             try:
                 flush_resolver_cache()
             except Exception:

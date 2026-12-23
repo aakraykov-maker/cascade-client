@@ -6,9 +6,10 @@ import base64
 import logging
 import os
 import re
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from dns_guard import (
     RULE_NAME,
@@ -20,7 +21,14 @@ from dns_guard import (
     read_if_rows,
     select_port53_aliases,
 )
-from engine import LEGACY_TUN_NAMES, TUN_INTERFACE_NAME, VlessProfile, build_singbox_config
+from engine import (
+    LEGACY_TUN_NAMES,
+    TUN_INTERFACE_NAME,
+    Readiness,
+    ReadinessReason,
+    VlessProfile,
+    build_singbox_config,
+)
 from engine_helper import EngineSession
 
 ROOT = Path(__file__).resolve().parent
@@ -86,9 +94,19 @@ def _assert_script() -> None:
 def _assert_hooks() -> None:
     helper = (ROOT / "engine_helper.py").read_text(encoding="utf-8")
     start = helper[helper.find("def _start_locked") : helper.find("def wait_ready")]
-    ready = start.find("if ready.ok:")
+    probe = start.find("_probe_path")
+    steal = start.find("_enable_default_route")
+    started = start.find("start_singbox")
     arm = start.find("arm_port53_block()")
-    expect(0 <= ready < arm, "block arms only after the tunnel is ready")
+    wait = start.find("wait_until_ready")
+    ready = start.find("if ready.ok:")
+    expect(0 <= probe < steal < started < arm < wait, "block arms after sing-box start, before ready")
+    expect(arm < ready, "arm is not on the ready path")
+    expect("arm_port53_block()" not in start[ready:], "ready path does not arm again")
+    wait_src = helper[helper.find("def wait_ready") : helper.find("def recover")]
+    expect("arm_port53_block" not in wait_src, "wait_ready does not arm")
+    app = (ROOT / "app.py").read_text(encoding="utf-8")
+    expect("arm_port53_block" not in app, "GUI start does not arm")
     expect("clear_port53_block()" in helper[helper.find("def _stop_locked") : helper.find("def _start_reply")], "disconnect clears the block")
     serve = helper[helper.find("def serve") :]
     expect(serve.find("clear_port53_block()") < serve.find("while True"), "helper starts with the block off")
@@ -143,13 +161,20 @@ def _close_logger(name: str) -> None:
 
 class _FakeSupervisor:
     def __init__(self) -> None:
+        self.started = False
         self.stopped = False
 
     def alive(self) -> bool:
-        return not self.stopped
+        return self.started and not self.stopped
+
+    def start_singbox(self, config_path: Path, *, port: int, secret: str) -> None:
+        self.started = True
 
     def stop(self) -> None:
         self.stopped = True
+
+    def note_shown_failure(self) -> str:
+        return ""
 
 
 def _assert_clear_absent_is_success() -> None:
@@ -214,6 +239,132 @@ def _assert_arm_failure_logs() -> None:
             os.environ["LOCALAPPDATA"] = old
 
 
+def _enter_start(
+    stack: ExitStack,
+    *,
+    path_ready: bool,
+    ready_ok: bool,
+    arm: Mock,
+    clear: Mock,
+) -> None:
+    ready = Readiness(ready_ok, ReadinessReason.READY if ready_ok else ReadinessReason.DEADLINE)
+    stack.enter_context(patch("engine_helper._outbound_endpoint", return_value=("example.invalid", 443)))
+    stack.enter_context(patch("engine_helper._probe_path", return_value=path_ready))
+    stack.enter_context(patch("engine_helper.may_steal_default_route", return_value=path_ready))
+    stack.enter_context(patch("engine_helper._enable_default_route"))
+    stack.enter_context(patch("engine_helper.EngineSupervisor", _FakeSupervisor))
+    stack.enter_context(patch("engine_helper.reserve_loopback_port", return_value=12345))
+    stack.enter_context(patch("engine_helper.attach_clash_api"))
+    stack.enter_context(patch("engine_helper.check_config"))
+    stack.enter_context(patch("engine_helper.wait_until_ready", return_value=ready))
+    stack.enter_context(patch("engine_helper.arm_port53_block", arm))
+    stack.enter_context(patch("engine_helper.clear_port53_block", clear))
+    stack.enter_context(patch("engine_helper.drop_leftover_tun"))
+    stack.enter_context(patch("engine_helper.flush_resolver_cache"))
+
+
+def _assert_arm_with_steal() -> None:
+    order: list[str] = []
+    arm = Mock(side_effect=lambda: order.append("arm") or ["Ethernet"])
+    clear = Mock(side_effect=lambda: order.append("clear"))
+    session = EngineSession()
+    original_start = _FakeSupervisor.start_singbox
+
+    def _mark_start(self: _FakeSupervisor, config_path: Path, *, port: int, secret: str) -> None:
+        order.append("start")
+        original_start(self, config_path, port=port, secret=secret)
+
+    with ExitStack() as stack:
+        _enter_start(stack, path_ready=True, ready_ok=True, arm=arm, clear=clear)
+        stack.enter_context(
+            patch(
+                "engine_helper._probe_path",
+                side_effect=lambda *_args, **_kwargs: order.append("probe") or True,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "engine_helper._enable_default_route",
+                side_effect=lambda _path: order.append("auto_route"),
+            )
+        )
+        stack.enter_context(patch.object(_FakeSupervisor, "start_singbox", _mark_start))
+        stack.enter_context(
+            patch(
+                "engine_helper.wait_until_ready",
+                side_effect=lambda *_args, **_kwargs: (
+                    order.append("ready") or Readiness(True, ReadinessReason.READY)
+                ),
+            )
+        )
+        started = session._start_locked(Path("unused-arm-steal.json"))
+    expect(started.state == "ready", "successful start stays ready")
+    expect(
+        order[:6] == ["clear", "probe", "auto_route", "start", "arm", "ready"],
+        "arm happens after sing-box start and before wait_until_ready",
+    )
+    expect(arm.call_count == 1, "successful start arms once")
+    expect(clear.call_count == 1, "fresh start clears leftover before steal")
+
+    arm.reset_mock()
+    clear.reset_mock()
+    with ExitStack() as stack:
+        _enter_start(stack, path_ready=True, ready_ok=True, arm=arm, clear=clear)
+        again = session._start_locked(Path("unused-already-ready.json"))
+    expect(again.state == "ready", "already-ready start stays ready")
+    expect(arm.call_count == 0, "already-ready start does not re-arm")
+    expect(clear.call_count == 0, "already-ready start does not clear a live block")
+
+    failed_arm = Mock(return_value=[])
+    clear.reset_mock()
+    fail_open = EngineSession()
+    with ExitStack() as stack:
+        _enter_start(stack, path_ready=True, ready_ok=True, arm=failed_arm, clear=clear)
+        opened = fail_open._start_locked(Path("unused-arm-fail.json"))
+    expect(opened.state == "ready", "arm failure still returns ready")
+    expect(failed_arm.call_count == 1, "failed arm is still attempted with steal")
+
+    arm.reset_mock()
+    clear.reset_mock()
+    dead = EngineSession()
+    with ExitStack() as stack:
+        _enter_start(stack, path_ready=True, ready_ok=False, arm=arm, clear=clear)
+        failed = dead._start_locked(Path("unused-failed-ready.json"))
+    expect(failed.state == "dead", "failed ready stays dead")
+    expect(arm.call_count == 1, "failed ready still armed with steal")
+    expect(clear.call_count == 2, "failed ready after steal clears the block")
+    expect(dead.supervisor is None, "failed start tears the session down")
+
+    arm.reset_mock()
+    clear.reset_mock()
+    idle = EngineSession()
+    with ExitStack() as stack:
+        _enter_start(stack, path_ready=False, ready_ok=False, arm=arm, clear=clear)
+        unreachable = idle._start_locked(Path("unused-unreachable.json"))
+    expect(unreachable.state == "unreachable", "unreachable before steal stays unreachable")
+    expect(arm.call_count == 0, "unreachable before steal does not arm")
+
+    arm.reset_mock()
+    clear.reset_mock()
+    boom = EngineSession()
+
+    def _raise_start(self: _FakeSupervisor, config_path: Path, *, port: int, secret: str) -> None:
+        raise RuntimeError("start boom")
+
+    raised = False
+    with ExitStack() as stack:
+        _enter_start(stack, path_ready=True, ready_ok=True, arm=arm, clear=clear)
+        stack.enter_context(patch.object(_FakeSupervisor, "start_singbox", _raise_start))
+        try:
+            boom._start_locked(Path("unused-start-raise.json"))
+        except RuntimeError:
+            raised = True
+        expect(raised, "start_singbox failure still raises")
+        expect(arm.call_count == 0, "start_singbox failure before arm does not arm")
+        boom._stop_locked()
+        expect(clear.call_count >= 1, "start_singbox failure cleanup still clears")
+
+
 def _assert_live_tunnel_keeps_block() -> None:
     cleared: list[str] = []
 
@@ -222,6 +373,7 @@ def _assert_live_tunnel_keeps_block() -> None:
 
     session = EngineSession()
     session.supervisor = _FakeSupervisor()
+    session.supervisor.started = True
     session.watch_pid = None
     with (
         patch("engine_helper.clear_port53_block", side_effect=_mark_clear),
@@ -255,6 +407,7 @@ def main() -> int:
     _assert_live_selection()
     _assert_clear_absent_is_success()
     _assert_arm_failure_logs()
+    _assert_arm_with_steal()
     _assert_live_tunnel_keeps_block()
     print("port 53 block tests ok")
     return 0
