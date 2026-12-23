@@ -46,6 +46,7 @@ from engine_helper import (
     teardown_vpn_session,
     try_run_existing_task,
     wait_for_helper,
+    warm_existing_helper,
 )
 from gui_instance import TRAY_CLASS, register_show_message
 from i18n import t
@@ -662,6 +663,11 @@ class Controller:
             return
 
         def work() -> None:
+            try:
+                warm_existing_helper()
+            except Exception:
+                # битый ping не должен оставить boot_pending
+                pass
             snapshot = self._reattach_snapshot()
             self._post_ui(lambda: self._boot_done(snapshot))
 

@@ -391,6 +391,47 @@ def _wait_stop(application: Controller) -> None:
     _pump(lambda: not application._stopping and not application._busy)
 
 
+def _assert_warmup_exception_finishes_boot() -> None:
+    host, application = _controller()
+    saved_skip = appmod.skip_live_tun
+    saved_warm = appmod.warm_existing_helper
+    reattached: list[str] = []
+    empty = {
+        "reattach": False,
+        "running": False,
+        "adapter_present": False,
+        "iface_gone": False,
+        "api_ok": False,
+        "dns_state": "unknown",
+    }
+    try:
+        application.settings["autoconnect"] = False
+        application._boot_pending = True
+        appmod.skip_live_tun = lambda: False  # type: ignore[assignment]
+
+        def boom() -> bool:
+            raise ValueError("bad ping")
+
+        def snapshot() -> dict:
+            reattached.append("reattach")
+            return empty
+
+        appmod.warm_existing_helper = boom  # type: ignore[assignment]
+        application._reattach_snapshot = snapshot  # type: ignore[method-assign]
+        application._boot_session()
+        _pump(lambda: not application._boot_pending)
+        expect(reattached == ["reattach"], "warmup exception still reattaches")
+        expect(application._boot_pending is False, "warmup exception clears boot pending")
+        expect(
+            not (application._busy or application.process is not None or application._boot_pending),
+            "warmup exception does not leave connect blocked",
+        )
+    finally:
+        appmod.skip_live_tun = saved_skip  # type: ignore[assignment]
+        appmod.warm_existing_helper = saved_warm  # type: ignore[assignment]
+        _close(host, application)
+
+
 def _assert_iface_gone_reconnects() -> None:
     """Real stop path. Do not stub _stop_after_loss. iface-gone must leave CONNECTED and reconnect."""
     _patch_stop()
@@ -455,7 +496,14 @@ def _assert_iface_gone_reconnects() -> None:
         _wait_stop(application)
         expect(application.link.phase is not Phase.CONNECTED, "boot iface-gone leaves connected")
         expect(armed == ["arm"], "boot iface-gone arms reconnect")
-        expect("_ensure_helper" in Path(__file__).resolve().parent.joinpath("app.py").read_text(encoding="utf-8"), "reconnect still uses _ensure_helper")
+        app_src = Path(__file__).resolve().parent.joinpath("app.py").read_text(encoding="utf-8")
+        expect("_ensure_helper" in app_src, "reconnect still uses _ensure_helper")
+        boot_at = app_src.find("def _boot_session(")
+        expect(boot_at >= 0, "boot session is in app.py")
+        boot_src = app_src[boot_at : app_src.find("def _reattach_snapshot(")]
+        expect("warm_existing_helper" in boot_src, "gui start warms the helper")
+        expect("_ensure_helper" not in boot_src, "gui start does not call _ensure_helper")
+        expect("recover_stale_path" not in boot_src, "gui start does not recover")
     finally:
         appmod.skip_live_tun = saved_skip  # type: ignore[assignment]
         _close(host, application)
@@ -472,6 +520,7 @@ def main() -> int:
     _assert_power_flag()
     _assert_helper_miss_needs_two()
     _assert_api_lost_needs_two()
+    _assert_warmup_exception_finishes_boot()
     _assert_iface_gone_reconnects()
     print("reconnect ui tests ok")
     return 0

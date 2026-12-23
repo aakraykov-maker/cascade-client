@@ -503,6 +503,22 @@ def try_run_existing_task() -> bool:
     return wait_for_helper(12.0)
 
 
+def warm_existing_helper() -> bool:
+    """Ping or start a current helper task. No UAC, recover, or TUN."""
+    try:
+        if helper_is_current():
+            return True
+        if helper_port_open():
+            # чужой helper не трогаем: живой туннель не останавливаем
+            return False
+        if not task_definition_current():
+            return False
+        return try_run_existing_task()
+    except Exception:
+        # битый ответ порта не должен ронять прогрев
+        return False
+
+
 def install_helper_elevated() -> int:
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if not ensure_install_secret():

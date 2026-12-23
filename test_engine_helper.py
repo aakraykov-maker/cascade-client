@@ -10,6 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from engine import LEGACY_TUN_NAMES, TUN_INTERFACE_NAME, VlessProfile, build_singbox_config
+from unittest.mock import patch
+
 from engine_helper import (
     AUTH_TOKEN,
     ERR_FIELDS,
@@ -33,6 +35,7 @@ from engine_helper import (
     task_register_args,
     task_xml_matches,
     parse_start_message,
+    warm_existing_helper,
 )
 from version import APP_VERSION
 
@@ -75,6 +78,83 @@ def _good_start(secret: str, **extra: object) -> dict:
     return body
 
 
+def _module_fn(src: str, name: str) -> str:
+    token = f"def {name}("
+    start = src.find(token)
+    expect(start >= 0, f"missing {name}")
+    rest = src[start + len(token) :]
+    nxt = rest.find("\ndef ")
+    return src[start:] if nxt < 0 else src[start : start + len(token) + nxt]
+
+
+def _check_warm_existing_helper() -> None:
+    with (
+        patch("engine_helper.helper_is_current", return_value=True),
+        patch("engine_helper.helper_port_open") as port,
+        patch("engine_helper.task_definition_current") as xml,
+        patch("engine_helper.try_run_existing_task") as run,
+        patch("engine_helper.request_install_helper") as uac,
+        patch("engine_helper.recover_stale_path") as recover,
+        patch("engine_helper.helper_call") as call,
+    ):
+        expect(warm_existing_helper() is True, "current helper ping is enough")
+        expect(run.call_count == 0, "current helper is not restarted")
+        expect(xml.call_count == 0, "current helper does not query the task")
+        expect(port.call_count == 0, "current helper does not probe the port")
+        expect(uac.call_count == 0, "current helper does not uac")
+        expect(recover.call_count == 0, "warmup of a live helper does not recover")
+        expect(call.call_count == 0, "warmup does not send helper ops")
+    with (
+        patch("engine_helper.helper_is_current", return_value=False),
+        patch("engine_helper.helper_port_open", return_value=True),
+        patch("engine_helper.task_definition_current") as xml,
+        patch("engine_helper.try_run_existing_task") as run,
+        patch("engine_helper.request_install_helper") as uac,
+        patch("engine_helper.recover_stale_path") as recover,
+    ):
+        expect(warm_existing_helper() is False, "open helper port skips restart")
+        expect(run.call_count == 0, "open helper port is not ended")
+        expect(xml.call_count == 0, "open helper port does not query the task")
+        expect(uac.call_count == 0, "open helper port does not uac")
+        expect(recover.call_count == 0, "open helper port does not recover")
+    with (
+        patch("engine_helper.helper_is_current", return_value=False),
+        patch("engine_helper.helper_port_open", return_value=False),
+        patch("engine_helper.task_definition_current", return_value=False),
+        patch("engine_helper.try_run_existing_task") as run,
+        patch("engine_helper.request_install_helper") as uac,
+        patch("engine_helper.recover_stale_path") as recover,
+    ):
+        expect(warm_existing_helper() is False, "missing or stale task skips warmup")
+        expect(run.call_count == 0, "missing or stale task does not run")
+        expect(uac.call_count == 0, "missing or stale task does not uac")
+        expect(recover.call_count == 0, "skipped warmup does not recover")
+    with (
+        patch("engine_helper.helper_is_current", return_value=False),
+        patch("engine_helper.helper_port_open", return_value=False),
+        patch("engine_helper.task_definition_current", return_value=True),
+        patch("engine_helper.try_run_existing_task", return_value=True) as run,
+        patch("engine_helper.request_install_helper") as uac,
+        patch("engine_helper.recover_stale_path") as recover,
+        patch("engine_helper.helper_call") as call,
+    ):
+        expect(warm_existing_helper() is True, "current task starts the helper")
+        expect(run.call_count == 1, "down helper runs the existing task")
+        expect(uac.call_count == 0, "warmup start does not uac")
+        expect(recover.call_count == 0, "warmup start does not recover")
+        expect(call.call_count == 0, "warmup start does not send helper ops")
+    with (
+        patch("engine_helper.helper_is_current", side_effect=ValueError("bad ping")),
+        patch("engine_helper.try_run_existing_task") as run,
+        patch("engine_helper.request_install_helper") as uac,
+        patch("engine_helper.recover_stale_path") as recover,
+    ):
+        expect(warm_existing_helper() is False, "bad ping does not raise from warmup")
+        expect(run.call_count == 0, "bad ping does not run the task")
+        expect(uac.call_count == 0, "bad ping does not uac")
+        expect(recover.call_count == 0, "bad ping does not recover")
+
+
 def _check_uplink_bind() -> None:
     expect(TUN_INTERFACE_NAME == "D.Mayar's NET", "tun alias spelling")
     expect(ord(TUN_INTERFACE_NAME[TUN_INTERFACE_NAME.index("'")]) == 39, "ascii apostrophe")
@@ -105,6 +185,7 @@ def _check_uplink_bind() -> None:
 
 
 def main() -> int:
+    _check_warm_existing_helper()
     _check_uplink_bind()
     with TemporaryDirectory(prefix="cascade-helper-") as raw:
         root = Path(raw)
@@ -372,6 +453,24 @@ def main() -> int:
     expect(run_existing.find("wait_for_helper") < run_existing.find("end_helper_task"), "do not end a logon start first")
     expect("returncode" in run_existing, "/Run result is checked")
     expect("return wait_for_helper(" in run_existing, "True only when helper accepts")
+    warm = _module_fn(helper_src, "warm_existing_helper")
+    expect("helper_is_current" in warm, "warmup pings a current helper")
+    expect("task_definition_current" in warm, "warmup starts only a current task")
+    expect("try_run_existing_task" in warm, "warmup reuses the existing task run")
+    expect("request_install_helper" not in warm, "warmup does not uac")
+    expect("recover_stale_path" not in warm, "warmup does not recover")
+    expect("retire_other_helper" not in warm, "warmup does not retire a helper")
+    expect("install_helper_elevated" not in warm, "warmup does not register a task")
+    expect('op": "start"' not in warm and "op': 'start'" not in warm, "warmup does not start tun")
+    expect("arm_port53_block" not in warm, "warmup does not arm port-53")
+    expect(
+        warm.find("helper_is_current") < warm.find("try_run_existing_task"),
+        "current helper is not restarted",
+    )
+    expect(
+        warm.find("task_definition_current") < warm.find("try_run_existing_task"),
+        "stale task is not started",
+    )
     req = _method(helper_src, "request_install_helper")
     expect("ShellExecuteExW" in req, "consent dialog is ShellExecuteEx")
     expect('lpVerb = "runas"' in req, "verb is runas")
@@ -408,6 +507,30 @@ def main() -> int:
         arm.find("draw_connect(\"connecting\")") < arm.find("threading.Thread"),
         "connecting is drawn before the worker",
     )
+    boot = _method(app_src, "_boot_session")
+    expect("warm_existing_helper" in boot, "gui start warms the helper")
+    expect("_ensure_helper" not in boot, "gui start does not call _ensure_helper")
+    expect("recover_stale_path" not in boot, "gui start does not recover")
+    expect("request_install_helper" not in boot, "gui start does not uac")
+    expect("skip_live_tun" in boot, "skip tun skips boot warmup")
+    expect("except Exception" in boot, "warmup failure does not abort boot")
+    expect(
+        boot.find("warm_existing_helper") < boot.find("_reattach_snapshot"),
+        "warmup runs before reattach",
+    )
+    expect(
+        boot.find("except Exception") < boot.find("_reattach_snapshot"),
+        "reattach still runs after a warmup exception",
+    )
+    expect("_boot_done" in boot, "boot still completes after warmup")
+    reattach = _method(app_src, "_reattach_snapshot")
+    expect("helper_is_current" in reattach, "reattach still pings the helper")
+    expect("recover_stale_path" not in reattach, "reattach does not recover")
+    expect("_ensure_helper" not in reattach, "reattach does not ensure helper")
+    expect("warm_existing_helper" not in reattach, "reattach does not warm again")
+    init = _method(app_src, "__init__")
+    expect("_ensure_helper" not in init, "controller start does not ensure helper")
+    expect("request_install_helper" not in init, "controller start does not uac")
     ensure = _method(app_src, "_ensure_helper")
     expect("try_run_existing_task" in ensure, "dead task is restarted")
     expect("task_definition_current" in ensure, "uac only when the task xml is stale")
