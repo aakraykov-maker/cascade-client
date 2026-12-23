@@ -1353,25 +1353,145 @@ def teardown_vpn_session(*, timeout: float = 20.0) -> dict:
     return helper_call({"op": "stop"}, timeout=timeout, retry=False)
 
 
+_TH32CS_SNAPPROCESS = 0x00000002
+_PROCESS_COMMAND_LINE_INFORMATION = 60
+_STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.USHORT),
+        ("MaximumLength", wintypes.USHORT),
+        ("Buffer", ctypes.c_void_p),
+    ]
+
+
+def _norm_image_path(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def helper_image_path() -> str:
+    return _norm_image_path(helper_command()[0])
+
+
+def _process_image_path(pid: int) -> str:
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(32768)
+        buf = ctypes.create_unicode_buffer(int(size.value))
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return ""
+        return buf.value
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _process_command_line(pid: int) -> str:
+    """Command line via NtQueryInformationProcess. Empty when the query is denied."""
+    kernel32 = ctypes.windll.kernel32
+    ntdll = ctypes.windll.ntdll
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        needed = ctypes.c_ulong(0)
+        status = int(
+            ntdll.NtQueryInformationProcess(
+                handle, _PROCESS_COMMAND_LINE_INFORMATION, None, 0, ctypes.byref(needed)
+            )
+        ) & 0xFFFFFFFF
+        size = int(needed.value) if needed.value else 4096
+        if status not in {0, _STATUS_INFO_LENGTH_MISMATCH} and size <= 0:
+            return ""
+        buf = ctypes.create_string_buffer(size)
+        status = int(
+            ntdll.NtQueryInformationProcess(
+                handle,
+                _PROCESS_COMMAND_LINE_INFORMATION,
+                buf,
+                size,
+                ctypes.byref(needed),
+            )
+        )
+        if status != 0:
+            return ""
+        info = _UNICODE_STRING.from_buffer_copy(buf.raw[: ctypes.sizeof(_UNICODE_STRING)])
+        if not info.Buffer or info.Length == 0:
+            return ""
+        return ctypes.wstring_at(info.Buffer, info.Length // 2)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _snapshot_pids() -> list[int]:
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    snap = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    snap_value = int(snap or 0)
+    if snap_value in {0, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF}:
+        return []
+    found: list[int] = []
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            return []
+        while True:
+            found.append(int(entry.th32ProcessID))
+            if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                break
+        return found
+    finally:
+        kernel32.CloseHandle(snap)
+
+
+def _is_helper_pid(pid: int, image: str) -> bool:
+    path = _process_image_path(pid)
+    if not path or _norm_image_path(path) != image:
+        return False
+    command = _process_command_line(pid)
+    return "--engine-helper" in command
+
+
 def _helper_pids() -> list[int]:
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    script = (
-        "Get-CimInstance Win32_Process | "
-        "Where-Object { $_.CommandLine -and $_.CommandLine -match '--engine-helper' } | "
-        "ForEach-Object { $_.ProcessId }"
-    )
-    completed = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", script],
-        capture_output=True,
-        text=True,
-        check=False,
-        creationflags=flags,
-    )
+    image = helper_image_path()
     pids: list[int] = []
-    for line in (completed.stdout or "").splitlines():
-        text = line.strip()
-        if text.isdigit():
-            pids.append(int(text))
+    for pid in _snapshot_pids():
+        if pid <= 0:
+            continue
+        if _is_helper_pid(pid, image):
+            pids.append(pid)
     return pids
 
 

@@ -49,7 +49,7 @@ def _read_log(root: Path, name: str) -> str:
 
 
 def _assert_version_gate() -> None:
-    expect(APP_VERSION == "0.1.3releasetest.2", "APP_VERSION is the test build")
+    expect(APP_VERSION == "0.1.3releasetest.3", "APP_VERSION is the test build")
     expect(is_test_version(APP_VERSION), "test APP_VERSION is a test version")
     expect(not is_test_version("0.1.2release"), "0.1.2release is not a test version")
     expect(not is_test_version("0.1.3release"), "0.1.3release is not a test version")
@@ -211,11 +211,13 @@ def _assert_port53_exit_text() -> None:
             with (
                 patch("dns_guard.read_if_rows", return_value=[ethernet]),
                 patch("dns_guard.read_address_types", return_value={"ethernet": 6}),
+                patch("dns_guard._clear_port53_filters", return_value=(0, "")),
                 patch(
-                    "dns_guard._run_powershell",
+                    "dns_guard._arm_port53_filters",
                     return_value=(
                         1,
-                        "stderr=New-NetFirewallRule failed password=sample-pass host=blocked.example",
+                        "wfp filter add failed password=sample-pass host=blocked.example",
+                        [],
                     ),
                 ),
                 patch.object(client_log.version, "APP_VERSION", "0.1.2release"),
@@ -224,9 +226,9 @@ def _assert_port53_exit_text() -> None:
             expect(aliases == [], "failed arm returns no aliases")
             text = _read_log(Path(raw), "helper")
             expect("port 53 block failed code=1" in text, "failure code logged")
-            expect("New-NetFirewallRule failed" in text, "powershell text logged")
-            expect("sample-pass" not in text, "powershell password stripped")
-            expect(_HOST not in text, "stable powershell host redacted")
+            expect("wfp filter add failed" in text, "wfp text logged")
+            expect("sample-pass" not in text, "failure password stripped")
+            expect(_HOST not in text, "stable failure host redacted")
     finally:
         _close_logger("helper")
         if old is None:

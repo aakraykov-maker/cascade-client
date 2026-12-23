@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 import logging
 import os
-import re
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,7 +14,7 @@ from dns_guard import (
     IfRow,
     arm_port53_block,
     clear_port53_block,
-    firewall_script,
+    port53_filter_specs,
     read_address_types,
     read_if_rows,
     select_port53_aliases,
@@ -62,33 +60,28 @@ def _assert_selection() -> None:
     expect(select_port53_aliases([ethernet], {}) == ["Ethernet"], "missing cross-check still allows hardware")
 
 
-def _decoded_names(script: str) -> list[str]:
-    match = re.search(r"FromBase64String\('([A-Za-z0-9+/=]+)'\)", script)
-    expect(match is not None, "aliases travel as base64")
-    assert match is not None
-    text = base64.b64decode(match.group(1)).decode("utf-8")
-    return [line for line in text.split("\n") if line]
-
-
-def _assert_script() -> None:
-    names = ["Ethernet", "Wi-Fi 2"]
-    script = firewall_script(names, add=True)
-    expect(_decoded_names(script) == names, "script keeps the selected aliases")
-    expect("RemotePort 53" in script, "remote port 53")
-    expect("UDP" in script and "TCP" in script, "udp and tcp")
-    expect("Outbound" in script and "Block" in script, "outbound block")
-    expect(RULE_NAME in script, "stable rule name")
-    folded = script.casefold()
-    expect("strict_route" not in folded, "script does not set strict_route")
-    expect("interfacetype" not in folded, "script does not use a blanket interface type")
-    expect("::/0" not in script, "script adds no ipv6 default route")
-    expect("Get-NetAdapter" in script, "arm checks that the alias can bind")
-    expect("continue" in script, "arm skips an alias Windows Firewall cannot bind")
-    cleared = firewall_script([], add=False)
-    expect("Remove-NetFirewallRule" in cleared, "clear removes the rule")
-    expect("New-NetFirewallRule" not in cleared, "clear does not add a rule")
-    expect("FromBase64String" not in cleared, "clear carries no alias list")
-    expect("exit 0" in cleared, "clear succeeds when the rule is already gone")
+def _assert_filter_specs() -> None:
+    specs = port53_filter_specs(0xABC)
+    expect(len(specs) == 4, "one adapter gets four filters")
+    protocols = {(item.layer, item.protocol) for item in specs}
+    expect(protocols == {("v4", 17), ("v4", 6), ("v6", 17), ("v6", 6)}, "udp and tcp stay separate on ipv4 and ipv6")
+    expect(all(item.remote_port == 53 for item in specs), "remote port 53")
+    expect(all(item.luid == 0xABC for item in specs), "filter binds the adapter luid")
+    expect(all(item.display_name == RULE_NAME for item in specs), "stable rule name")
+    udp = [item for item in specs if item.protocol == 17]
+    tcp = [item for item in specs if item.protocol == 6]
+    expect(len(udp) == 2 and len(tcp) == 2, "udp and tcp are not combined on one filter")
+    guard = (ROOT / "dns_guard.py").read_text(encoding="utf-8")
+    folded = guard.casefold()
+    expect("powershell" not in folded, "guard does not use powershell")
+    expect("get-netfirewallrule" not in folded, "guard does not query windows firewall cmdlets")
+    expect("new-netfirewallrule" not in folded, "guard does not add windows firewall cmdlets")
+    expect("fwpmfilteradd0" in folded, "arm uses FwpmFilterAdd0")
+    expect("fwpm_session_flag_dynamic" not in folded, "session is not dynamic-only")
+    expect("cocreateinstance" in folded, "legacy firewall cleanup uses COM")
+    expect("e2b3c97f" in folded, "legacy firewall cleanup uses NetFwPolicy2")
+    expect("strict_route" not in folded, "guard does not set strict_route")
+    expect("::/0" not in guard, "guard adds no ipv6 default route")
 
 
 def _assert_hooks() -> None:
@@ -183,23 +176,27 @@ def _assert_clear_absent_is_success() -> None:
         with TemporaryDirectory(prefix="cascade-p53-clear-") as raw:
             os.environ["LOCALAPPDATA"] = raw
             _close_logger("helper")
-            with patch("dns_guard._run_powershell", return_value=(1, "")) as run:
-                run.side_effect = [(1, ""), (1, "")]
+            with patch("dns_guard._clear_port53_filters", return_value=(1, "not found")):
                 clear_port53_block()
             log_path = Path(raw) / "CascadeClient" / "logs" / "helper.log"
             _close_logger("helper")
             text = log_path.read_text(encoding="utf-8") if log_path.is_file() else ""
             expect("port 53 block clear failed" not in text, "missing rule clear is success")
+            with patch("dns_guard._clear_port53_filters", return_value=(0, "")):
+                clear_port53_block()
+            _close_logger("helper")
+            text = log_path.read_text(encoding="utf-8") if log_path.is_file() else ""
+            expect("port 53 block clear failed" not in text, "absent filter clear is success")
             with patch(
-                "dns_guard._run_powershell",
-                return_value=(1, "stderr=Remove-NetFirewallRule : Access denied"),
+                "dns_guard._clear_port53_filters",
+                return_value=(1, "Access denied"),
             ):
-                with patch("dns_guard._port53_rules_present", return_value=True):
+                with patch("dns_guard._port53_block_present", return_value=True):
                     clear_port53_block()
             _close_logger("helper")
             text = log_path.read_text(encoding="utf-8")
             expect("port 53 block clear failed code=1" in text, "real clear failure still logs")
-            expect("Access denied" in text, "real clear failure keeps powershell text")
+            expect("Access denied" in text, "real clear failure keeps the error text")
             _close_logger("helper")
     finally:
         _close_logger("helper")
@@ -219,9 +216,10 @@ def _assert_arm_failure_logs() -> None:
             with (
                 patch("dns_guard.read_if_rows", return_value=[ethernet]),
                 patch("dns_guard.read_address_types", return_value={"ethernet": 6}),
+                patch("dns_guard._clear_port53_filters", return_value=(0, "")),
                 patch(
-                    "dns_guard._run_powershell",
-                    return_value=(1, "stderr=The specified interface was not found"),
+                    "dns_guard._arm_port53_filters",
+                    return_value=(1, "The specified interface was not found", []),
                 ),
             ):
                 aliases = arm_port53_block()
@@ -229,8 +227,23 @@ def _assert_arm_failure_logs() -> None:
             _close_logger("helper")
             text = (Path(raw) / "CascadeClient" / "logs" / "helper.log").read_text(encoding="utf-8")
             expect("port 53 block failed code=1" in text, "failed arm logs the code")
-            expect("interface was not found" in text, "failed arm logs powershell text")
+            expect("interface was not found" in text, "failed arm logs the error text")
             expect("port 53 block armed" not in text, "failed arm is not logged as armed")
+            ethernet_luid = IfRow("Ethernet", 6, True, False, 11)
+            ghost = IfRow("Ghost", 6, True, False, 0)
+            with (
+                patch("dns_guard.read_if_rows", return_value=[ethernet_luid, ghost]),
+                patch("dns_guard.read_address_types", return_value={"ethernet": 6, "ghost": 6}),
+                patch("dns_guard._clear_port53_filters", return_value=(0, "")),
+                patch(
+                    "dns_guard._arm_port53_filters",
+                    return_value=(0, "", ["Ethernet"]),
+                ) as armed,
+            ):
+                aliases = arm_port53_block()
+            expect(aliases == ["Ethernet"], "ghost alias is not required for a successful arm")
+            expect(armed.call_args[0][0] == ["Ethernet", "Ghost"], "arm still sees the selected aliases")
+            _close_logger("helper")
     finally:
         _close_logger("helper")
         if old is None:
@@ -402,7 +415,7 @@ def _assert_live_tunnel_keeps_block() -> None:
 
 def main() -> int:
     _assert_selection()
-    _assert_script()
+    _assert_filter_specs()
     _assert_hooks()
     _assert_live_selection()
     _assert_clear_absent_is_success()

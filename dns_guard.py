@@ -8,9 +8,7 @@ and removed when the session stops. This module does not change sing-box routes.
 
 from __future__ import annotations
 
-import base64
 import ctypes
-import subprocess
 import sys
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -31,6 +29,23 @@ _GAA_SKIP_DNS = 0x0008
 _ERROR_BUFFER_OVERFLOW = 111
 _OWN_TUN = frozenset(name.casefold() for name in (TUN_INTERFACE_NAME, *LEGACY_TUN_NAMES))
 
+_RPC_C_AUTHN_WINNT = 10
+_FWP_EMPTY = 0
+_FWP_UINT8 = 1
+_FWP_UINT16 = 2
+_FWP_UINT64 = 4
+_FWP_MATCH_EQUAL = 0
+_FWP_ACTION_BLOCK = 0x00001001
+_IPPROTO_TCP = 6
+_IPPROTO_UDP = 17
+_PORT_53 = 53
+_CLSCTX_INPROC_SERVER = 1
+_COINIT_APARTMENTTHREADED = 2
+_S_OK = 0
+_S_FALSE = 1
+_RPC_E_CHANGED_MODE = 0x80010106
+_HRESULT_NOT_FOUND = 0x80070002
+
 _iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
 _iphlpapi.GetIfTable2.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
 _iphlpapi.GetIfTable2.restype = wintypes.ULONG
@@ -44,6 +59,15 @@ _iphlpapi.GetAdaptersAddresses.argtypes = [
     ctypes.POINTER(wintypes.ULONG),
 ]
 _iphlpapi.GetAdaptersAddresses.restype = wintypes.ULONG
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
 
 
 class _IfPrefix(ctypes.Structure):
@@ -73,6 +97,127 @@ class IfRow:
     if_type: int
     hardware: bool
     filter_interface: bool
+    luid: int = 0
+
+
+@dataclass(frozen=True)
+class Port53FilterSpec:
+    layer: str
+    protocol: int
+    remote_port: int
+    luid: int
+    display_name: str
+
+
+def _guid(data1: int, data2: int, data3: int, data4: tuple[int, ...]) -> GUID:
+    value = GUID()
+    value.Data1 = data1
+    value.Data2 = data2
+    value.Data3 = data3
+    for index, item in enumerate(data4):
+        value.Data4[index] = item
+    return value
+
+
+_LAYER_ALE_AUTH_CONNECT_V4 = _guid(
+    0xC38D57D1, 0x05A7, 0x4C33, (0x90, 0x4F, 0x7F, 0xBC, 0xEE, 0xE6, 0x0E, 0x82)
+)
+_LAYER_ALE_AUTH_CONNECT_V6 = _guid(
+    0x4A72393B, 0x319F, 0x44BC, (0x84, 0xC3, 0xBA, 0x54, 0xDC, 0xB3, 0xB6, 0xB4)
+)
+_CONDITION_IP_PROTOCOL = _guid(
+    0x3971EF2B, 0x623E, 0x4F9A, (0x8C, 0xB1, 0x6E, 0x79, 0xB8, 0x06, 0xB9, 0xA7)
+)
+_CONDITION_IP_REMOTE_PORT = _guid(
+    0xC35A604D, 0xD22B, 0x4E1A, (0x91, 0xB4, 0x68, 0xF6, 0x74, 0xEE, 0x67, 0x4B)
+)
+_CONDITION_IP_LOCAL_INTERFACE = _guid(
+    0x4CD62A49, 0x59C3, 0x4969, (0xB7, 0xF3, 0xBD, 0xA5, 0xD3, 0x28, 0x90, 0xA4)
+)
+_SUBLAYER_UNIVERSAL = _guid(
+    0xEEBECC03, 0xCED4, 0x4380, (0x81, 0x9A, 0x27, 0x34, 0x39, 0x7B, 0x2B, 0x74)
+)
+_CLSID_NET_FW_POLICY2 = _guid(
+    0xE2B3C97F, 0x6AE1, 0x41AC, (0x81, 0x7A, 0xF6, 0xF9, 0x21, 0x66, 0xD7, 0xDD)
+)
+_IID_NET_FW_POLICY2 = _guid(
+    0x98325047, 0xC671, 0x4174, (0x8D, 0x81, 0xDE, 0xFC, 0xD3, 0xF0, 0x31, 0x86)
+)
+_LAYER_BY_NAME = {
+    "v4": _LAYER_ALE_AUTH_CONNECT_V4,
+    "v6": _LAYER_ALE_AUTH_CONNECT_V6,
+}
+
+
+class FWPM_DISPLAY_DATA0(ctypes.Structure):
+    _fields_ = [("name", wintypes.LPWSTR), ("description", wintypes.LPWSTR)]
+
+
+class FWP_BYTE_BLOB(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+
+
+class FWP_VALUE0(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [
+            ("uint8", ctypes.c_uint8),
+            ("uint16", ctypes.c_uint16),
+            ("uint32", ctypes.c_uint32),
+            ("uint64", ctypes.c_void_p),
+            ("pointer", ctypes.c_void_p),
+        ]
+
+    _anonymous_ = ("u",)
+    _fields_ = [("type", ctypes.c_int), ("u", _U)]
+
+
+class FWPM_FILTER_CONDITION0(ctypes.Structure):
+    _fields_ = [
+        ("fieldKey", GUID),
+        ("matchType", ctypes.c_int),
+        ("conditionValue", FWP_VALUE0),
+    ]
+
+
+class FWPM_ACTION0(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_uint32), ("filterType", GUID)]
+
+
+class FWPM_SESSION0(ctypes.Structure):
+    _fields_ = [
+        ("sessionKey", GUID),
+        ("displayData", FWPM_DISPLAY_DATA0),
+        ("flags", ctypes.c_uint32),
+        ("txnWaitTimeoutInMSec", ctypes.c_uint32),
+        ("processId", wintypes.DWORD),
+        ("sid", ctypes.c_void_p),
+        ("username", wintypes.LPWSTR),
+        ("kernelMode", wintypes.BOOL),
+    ]
+
+
+class FWPM_FILTER0(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("rawContext", ctypes.c_uint64), ("providerContextKey", GUID)]
+
+    _anonymous_ = ("u",)
+    _fields_ = [
+        ("filterKey", GUID),
+        ("displayData", FWPM_DISPLAY_DATA0),
+        ("flags", ctypes.c_uint32),
+        ("providerKey", ctypes.c_void_p),
+        ("providerData", FWP_BYTE_BLOB),
+        ("layerKey", GUID),
+        ("subLayerKey", GUID),
+        ("weight", FWP_VALUE0),
+        ("numFilterConditions", ctypes.c_uint32),
+        ("filterCondition", ctypes.POINTER(FWPM_FILTER_CONDITION0)),
+        ("action", FWPM_ACTION0),
+        ("u", _U),
+        ("reserved", ctypes.c_void_p),
+        ("filterId", ctypes.c_uint64),
+        ("effectiveWeight", FWP_VALUE0),
+    ]
 
 
 def select_port53_aliases(rows: list[IfRow], address_types: dict[str, int]) -> list[str]:
@@ -100,49 +245,21 @@ def select_port53_aliases(rows: list[IfRow], address_types: dict[str, int]) -> l
     return chosen
 
 
-def firewall_script(aliases: list[str], *, add: bool) -> str:
-    """PowerShell that removes our rules, and adds UDP/TCP 53 blocks when asked.
-
-    Alias text is base64 data, not script source. One rule covers IPv4 and IPv6.
-    A missing rule is success for clear: Remove-NetFirewallRule otherwise exits 1.
-    Arm skips a MIB alias that Windows Firewall cannot bind, and fails only when
-    no hardware rule was added.
-    """
-    remove = (
-        f"$existing = @(Get-NetFirewallRule -DisplayName '{RULE_NAME}' "
-        "-ErrorAction SilentlyContinue)\n"
-        "if ($existing.Count -gt 0) {\n"
-        f"  Remove-NetFirewallRule -DisplayName '{RULE_NAME}' -ErrorAction Stop\n"
-        "}\n"
-    )
-    if not add:
-        return (
-            "$ErrorActionPreference = 'Stop'\n"
-            f"{remove}"
-            "exit 0\n"
-        )
-    blob = base64.b64encode("\n".join(aliases).encode("utf-8")).decode("ascii")
-    return (
-        "$ErrorActionPreference = 'Stop'\n"
-        f"{remove}"
-        "$raw = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("
-        f"'{blob}'))\n"
-        "$names = @($raw -split \"`n\" | ForEach-Object { $_.Trim() } | "
-        "Where-Object { $_ })\n"
-        "$added = 0\n"
-        "foreach ($name in $names) {\n"
-        "  $adapter = @(Get-NetAdapter -Name $name -ErrorAction SilentlyContinue)\n"
-        "  if ($adapter.Count -eq 0) { continue }\n"
-        "  foreach ($proto in @('UDP','TCP')) {\n"
-        "    New-NetFirewallRule -DisplayName "
-        f"'{RULE_NAME}' -Direction Outbound -Action Block -Protocol $proto "
-        "-RemotePort 53 -InterfaceAlias $name -Profile Any | Out-Null\n"
-        "    $added++\n"
-        "  }\n"
-        "}\n"
-        "if ($added -eq 0) { throw 'port 53 block added no rule' }\n"
-        "exit 0\n"
-    )
+def port53_filter_specs(luid: int) -> list[Port53FilterSpec]:
+    """UDP and TCP stay separate. IPv4 and IPv6 each get their own layer."""
+    specs: list[Port53FilterSpec] = []
+    for layer in ("v4", "v6"):
+        for protocol in (_IPPROTO_UDP, _IPPROTO_TCP):
+            specs.append(
+                Port53FilterSpec(
+                    layer=layer,
+                    protocol=protocol,
+                    remote_port=_PORT_53,
+                    luid=int(luid),
+                    display_name=RULE_NAME,
+                )
+            )
+    return specs
 
 
 def read_if_rows() -> list[IfRow] | None:
@@ -169,6 +286,7 @@ def read_if_rows() -> list[IfRow] | None:
                     if_type=int(row.Type),
                     hardware=bool(flags & _HARDWARE_BIT),
                     filter_interface=bool(flags & _FILTER_BIT),
+                    luid=int(row.InterfaceLuid),
                 )
             )
         return rows
@@ -215,42 +333,417 @@ def read_address_types() -> dict[str, int] | None:
     return found
 
 
-def _ps_exit_text(stdout: str, stderr: str) -> str:
-    parts: list[str] = []
-    out = (stdout or "").strip()
-    err = (stderr or "").strip()
-    if out:
-        parts.append("stdout=" + out)
-    if err:
-        parts.append("stderr=" + err)
-    return " ".join(parts)
+def _luid_by_alias(rows: list[IfRow]) -> dict[str, int]:
+    found: dict[str, int] = {}
+    for row in rows:
+        key = row.alias.strip().casefold()
+        if key and key not in found:
+            found[key] = int(row.luid)
+    return found
 
 
-def _decode_ps(raw: bytes | str | None) -> str:
-    if raw is None:
-        return ""
-    if isinstance(raw, bytes):
-        return raw.decode("utf-8", errors="replace")
-    return str(raw)
+def _fwpuclnt() -> ctypes.WinDLL:
+    dll = ctypes.WinDLL("fwpuclnt", use_last_error=True)
+    dll.FwpmEngineOpen0.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(FWPM_SESSION0),
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    dll.FwpmEngineOpen0.restype = wintypes.DWORD
+    dll.FwpmEngineClose0.argtypes = [wintypes.HANDLE]
+    dll.FwpmEngineClose0.restype = wintypes.DWORD
+    dll.FwpmFilterAdd0.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(FWPM_FILTER0),
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    dll.FwpmFilterAdd0.restype = wintypes.DWORD
+    dll.FwpmFilterDeleteById0.argtypes = [wintypes.HANDLE, ctypes.c_uint64]
+    dll.FwpmFilterDeleteById0.restype = wintypes.DWORD
+    dll.FwpmFilterCreateEnumHandle0.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    dll.FwpmFilterCreateEnumHandle0.restype = wintypes.DWORD
+    dll.FwpmFilterEnum0.argtypes = [
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.POINTER(ctypes.POINTER(FWPM_FILTER0))),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    dll.FwpmFilterEnum0.restype = wintypes.DWORD
+    dll.FwpmFilterDestroyEnumHandle0.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    dll.FwpmFilterDestroyEnumHandle0.restype = wintypes.DWORD
+    dll.FwpmFreeMemory0.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    dll.FwpmFreeMemory0.restype = None
+    return dll
 
 
-def _run_powershell(script: str) -> tuple[int, str]:
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    completed = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script,
-        ],
-        capture_output=True,
-        check=False,
-        creationflags=flags,
-        timeout=30,
+def _open_wfp_engine() -> tuple[ctypes.WinDLL, wintypes.HANDLE] | tuple[None, int]:
+    dll = _fwpuclnt()
+    session = FWPM_SESSION0()
+    # Сессия без DYNAMIC: фильтры живут до явного снятия, как прежние правила.
+    session.flags = 0
+    session.displayData.name = RULE_NAME
+    handle = wintypes.HANDLE()
+    status = int(
+        dll.FwpmEngineOpen0(
+            None, _RPC_C_AUTHN_WINNT, None, ctypes.byref(session), ctypes.byref(handle)
+        )
     )
-    detail = _ps_exit_text(_decode_ps(completed.stdout), _decode_ps(completed.stderr))
-    return int(completed.returncode), detail
+    if status != 0 or not handle.value:
+        return None, status or 1
+    return dll, handle
+
+
+def _close_wfp_engine(dll: ctypes.WinDLL, handle: wintypes.HANDLE) -> None:
+    dll.FwpmEngineClose0(handle)
+
+
+def _named_filter_ids(dll: ctypes.WinDLL, engine: wintypes.HANDLE) -> list[int] | None:
+    enum_handle = wintypes.HANDLE()
+    status = int(dll.FwpmFilterCreateEnumHandle0(engine, None, ctypes.byref(enum_handle)))
+    if status != 0:
+        return None
+    found: list[int] = []
+    try:
+        while True:
+            entries = ctypes.POINTER(ctypes.POINTER(FWPM_FILTER0))()
+            count = ctypes.c_uint32()
+            status = int(
+                dll.FwpmFilterEnum0(
+                    engine, enum_handle, 64, ctypes.byref(entries), ctypes.byref(count)
+                )
+            )
+            if status != 0:
+                return None
+            if count.value == 0:
+                break
+            try:
+                for index in range(int(count.value)):
+                    filt = entries[index].contents
+                    name = filt.displayData.name or ""
+                    if name == RULE_NAME:
+                        found.append(int(filt.filterId))
+            finally:
+                pointer = ctypes.cast(entries, ctypes.c_void_p)
+                dll.FwpmFreeMemory0(ctypes.byref(pointer))
+            if count.value < 64:
+                break
+        return found
+    finally:
+        dll.FwpmFilterDestroyEnumHandle0(engine, enum_handle)
+
+
+def _delete_wfp_named_filters() -> tuple[int, str]:
+    opened = _open_wfp_engine()
+    if opened[0] is None:
+        return int(opened[1]), "wfp engine open failed"
+    dll, engine = opened
+    try:
+        ids = _named_filter_ids(dll, engine)
+        if ids is None:
+            return 1, "wfp filter enum failed"
+        for filter_id in ids:
+            status = int(dll.FwpmFilterDeleteById0(engine, ctypes.c_uint64(filter_id)))
+            if status != 0:
+                return status, "wfp filter delete failed"
+        return 0, ""
+    finally:
+        _close_wfp_engine(dll, engine)
+
+
+def _wfp_filters_present() -> bool | None:
+    opened = _open_wfp_engine()
+    if opened[0] is None:
+        return None
+    dll, engine = opened
+    try:
+        ids = _named_filter_ids(dll, engine)
+        if ids is None:
+            return None
+        return bool(ids)
+    finally:
+        _close_wfp_engine(dll, engine)
+
+
+def _com_vtbl(obj: ctypes.c_void_p) -> ctypes.Array:
+    raw = ctypes.cast(int(obj.value or 0), ctypes.POINTER(ctypes.c_void_p))
+    return ctypes.cast(raw[0], ctypes.POINTER(ctypes.c_void_p))
+
+
+def _com_release(obj: ctypes.c_void_p) -> None:
+    if not obj.value:
+        return
+    release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(_com_vtbl(obj)[2])
+    release(obj)
+
+
+def _legacy_firewall_rule_present() -> bool | None:
+    ole32 = ctypes.OleDLL("ole32")
+    oleaut32 = ctypes.WinDLL("oleaut32")
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.HRESULT
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(GUID),
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = ctypes.HRESULT
+    oleaut32.SysAllocString.argtypes = [wintypes.LPCWSTR]
+    oleaut32.SysAllocString.restype = ctypes.c_void_p
+    oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+    oleaut32.SysFreeString.restype = None
+    init = int(ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED) & 0xFFFFFFFF)
+    if init not in {_S_OK, _S_FALSE, _RPC_E_CHANGED_MODE}:
+        return None
+    policy = ctypes.c_void_p()
+    rules = ctypes.c_void_p()
+    try:
+        hr = int(
+            ole32.CoCreateInstance(
+                ctypes.byref(_CLSID_NET_FW_POLICY2),
+                None,
+                _CLSCTX_INPROC_SERVER,
+                ctypes.byref(_IID_NET_FW_POLICY2),
+                ctypes.byref(policy),
+            )
+            & 0xFFFFFFFF
+        )
+        if hr != 0 or not policy.value:
+            return None
+        get_rules = ctypes.WINFUNCTYPE(
+            ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        )(_com_vtbl(policy)[18])
+        if int(get_rules(policy, ctypes.byref(rules)) & 0xFFFFFFFF) != 0 or not rules.value:
+            return None
+        item = ctypes.WINFUNCTYPE(
+            ctypes.HRESULT,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )(_com_vtbl(rules)[10])
+        name = oleaut32.SysAllocString(RULE_NAME)
+        rule = ctypes.c_void_p()
+        try:
+            hr = int(item(rules, name, ctypes.byref(rule)) & 0xFFFFFFFF)
+        except OSError as exc:
+            hr = int(getattr(exc, "winerror", 0) or 0) & 0xFFFFFFFF
+        finally:
+            oleaut32.SysFreeString(name)
+        if rule.value:
+            _com_release(rule)
+            return True
+        if hr in {_HRESULT_NOT_FOUND, 0x80070002}:
+            return False
+        return False if hr != 0 else None
+    except Exception:
+        return None
+    finally:
+        _com_release(rules)
+        _com_release(policy)
+        if init in {_S_OK, _S_FALSE}:
+            ole32.CoUninitialize()
+
+
+def _remove_legacy_firewall_rules() -> tuple[int, str]:
+    """Drop Stage 3 Windows Firewall rules of the same name. Missing is success."""
+    ole32 = ctypes.OleDLL("ole32")
+    oleaut32 = ctypes.WinDLL("oleaut32")
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.HRESULT
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(GUID),
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = ctypes.HRESULT
+    oleaut32.SysAllocString.argtypes = [wintypes.LPCWSTR]
+    oleaut32.SysAllocString.restype = ctypes.c_void_p
+    oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+    oleaut32.SysFreeString.restype = None
+    init = int(ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED) & 0xFFFFFFFF)
+    if init not in {_S_OK, _S_FALSE, _RPC_E_CHANGED_MODE}:
+        return init or 1, "com init failed"
+    policy = ctypes.c_void_p()
+    rules = ctypes.c_void_p()
+    try:
+        hr = int(
+            ole32.CoCreateInstance(
+                ctypes.byref(_CLSID_NET_FW_POLICY2),
+                None,
+                _CLSCTX_INPROC_SERVER,
+                ctypes.byref(_IID_NET_FW_POLICY2),
+                ctypes.byref(policy),
+            )
+            & 0xFFFFFFFF
+        )
+        if hr != 0 or not policy.value:
+            return hr or 1, "firewall policy missing"
+        get_rules = ctypes.WINFUNCTYPE(
+            ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        )(_com_vtbl(policy)[18])
+        hr = int(get_rules(policy, ctypes.byref(rules)) & 0xFFFFFFFF)
+        if hr != 0 or not rules.value:
+            return hr or 1, "firewall rules missing"
+        item = ctypes.WINFUNCTYPE(
+            ctypes.HRESULT,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )(_com_vtbl(rules)[10])
+        remove = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, ctypes.c_void_p)(
+            _com_vtbl(rules)[9]
+        )
+        for _ in range(64):
+            name = oleaut32.SysAllocString(RULE_NAME)
+            rule = ctypes.c_void_p()
+            try:
+                try:
+                    found = int(item(rules, name, ctypes.byref(rule)) & 0xFFFFFFFF)
+                except OSError:
+                    found = _HRESULT_NOT_FOUND
+                if rule.value:
+                    _com_release(rule)
+                    rule = ctypes.c_void_p()
+                if found != 0:
+                    return 0, ""
+                try:
+                    removed = int(remove(rules, name) & 0xFFFFFFFF)
+                except OSError as exc:
+                    removed = int(getattr(exc, "winerror", 1) or 1) & 0xFFFFFFFF
+                if removed != 0:
+                    return removed, "legacy firewall rule remove failed"
+            finally:
+                oleaut32.SysFreeString(name)
+        present = _legacy_firewall_rule_present()
+        if present is False:
+            return 0, ""
+        return 1, "legacy firewall rule still present"
+    except Exception as exc:
+        return 1, str(exc)[:200]
+    finally:
+        _com_release(rules)
+        _com_release(policy)
+        if init in {_S_OK, _S_FALSE}:
+            ole32.CoUninitialize()
+
+
+def _fill_condition_uint8(condition: FWPM_FILTER_CONDITION0, field: GUID, value: int) -> None:
+    condition.fieldKey = field
+    condition.matchType = _FWP_MATCH_EQUAL
+    condition.conditionValue.type = _FWP_UINT8
+    condition.conditionValue.uint8 = value
+
+
+def _fill_condition_uint16(condition: FWPM_FILTER_CONDITION0, field: GUID, value: int) -> None:
+    condition.fieldKey = field
+    condition.matchType = _FWP_MATCH_EQUAL
+    condition.conditionValue.type = _FWP_UINT16
+    condition.conditionValue.uint16 = value
+
+
+def _fill_condition_luid(
+    condition: FWPM_FILTER_CONDITION0, field: GUID, luid: ctypes.c_uint64
+) -> None:
+    condition.fieldKey = field
+    condition.matchType = _FWP_MATCH_EQUAL
+    condition.conditionValue.type = _FWP_UINT64
+    condition.conditionValue.uint64 = ctypes.addressof(luid)
+
+
+def _add_one_filter(
+    dll: ctypes.WinDLL, engine: wintypes.HANDLE, spec: Port53FilterSpec
+) -> tuple[int, int]:
+    conditions = (FWPM_FILTER_CONDITION0 * 3)()
+    luid = ctypes.c_uint64(int(spec.luid))
+    _fill_condition_uint8(conditions[0], _CONDITION_IP_PROTOCOL, int(spec.protocol))
+    _fill_condition_uint16(conditions[1], _CONDITION_IP_REMOTE_PORT, int(spec.remote_port))
+    _fill_condition_luid(conditions[2], _CONDITION_IP_LOCAL_INTERFACE, luid)
+    filt = FWPM_FILTER0()
+    filt.displayData.name = spec.display_name
+    filt.layerKey = _LAYER_BY_NAME[spec.layer]
+    filt.subLayerKey = _SUBLAYER_UNIVERSAL
+    filt.weight.type = _FWP_EMPTY
+    filt.numFilterConditions = 3
+    filt.filterCondition = ctypes.cast(conditions, ctypes.POINTER(FWPM_FILTER_CONDITION0))
+    filt.action.type = _FWP_ACTION_BLOCK
+    filter_id = ctypes.c_uint64(0)
+    status = int(
+        dll.FwpmFilterAdd0(engine, ctypes.byref(filt), None, ctypes.byref(filter_id))
+    )
+    return status, int(filter_id.value)
+
+
+def _add_filters_for_luid(
+    dll: ctypes.WinDLL, engine: wintypes.HANDLE, luid: int
+) -> tuple[bool, int, str]:
+    added: list[int] = []
+    for spec in port53_filter_specs(luid):
+        status, filter_id = _add_one_filter(dll, engine, spec)
+        if status != 0:
+            for item in added:
+                dll.FwpmFilterDeleteById0(engine, ctypes.c_uint64(item))
+            return False, status, "wfp filter add failed"
+        added.append(filter_id)
+    return True, 0, ""
+
+
+def _arm_port53_filters(aliases: list[str], rows: list[IfRow]) -> tuple[int, str, list[str]]:
+    """Add persistent WFP blocks. Skip an alias whose LUID cannot take a filter."""
+    luids = _luid_by_alias(rows)
+    opened = _open_wfp_engine()
+    if opened[0] is None:
+        return int(opened[1]), "wfp engine open failed", []
+    dll, engine = opened
+    armed: list[str] = []
+    last_status = 0
+    last_detail = ""
+    try:
+        for alias in aliases:
+            luid = int(luids.get(alias.casefold()) or 0)
+            if luid == 0:
+                continue
+            ok, status, detail = _add_filters_for_luid(dll, engine, luid)
+            if not ok:
+                last_status = status
+                last_detail = detail
+                continue
+            armed.append(alias)
+        if not armed:
+            return last_status or 1, last_detail or "port 53 block added no filter", []
+        return 0, "", armed
+    finally:
+        _close_wfp_engine(dll, engine)
+
+
+def _clear_port53_filters() -> tuple[int, str]:
+    wfp_code, wfp_detail = _delete_wfp_named_filters()
+    legacy_code, legacy_detail = _remove_legacy_firewall_rules()
+    if wfp_code != 0:
+        return wfp_code, wfp_detail
+    if legacy_code != 0:
+        return legacy_code, legacy_detail
+    return 0, ""
+
+
+def _port53_block_present() -> bool | None:
+    wfp = _wfp_filters_present()
+    legacy = _legacy_firewall_rule_present()
+    if wfp is True or legacy is True:
+        return True
+    if wfp is False and legacy is False:
+        return False
+    return None
 
 
 def arm_port53_block() -> list[str]:
@@ -265,55 +758,43 @@ def arm_port53_block() -> list[str]:
         if not aliases:
             helper_logger().warning("port 53 block skipped")
             return []
-        code, detail = _run_powershell(firewall_script(aliases, add=True))
-        if code != 0:
+        clear_code, clear_detail = _clear_port53_filters()
+        if clear_code != 0:
+            if clear_detail:
+                helper_logger().warning(
+                    "port 53 block failed code=%s %s", clear_code, clear_detail
+                )
+            else:
+                helper_logger().warning("port 53 block failed code=%s", clear_code)
+            return []
+        code, detail, armed = _arm_port53_filters(aliases, rows)
+        if code != 0 or not armed:
             if detail:
                 helper_logger().warning("port 53 block failed code=%s %s", code, detail)
             else:
                 helper_logger().warning("port 53 block failed code=%s", code)
             return []
         helper_logger().info("port 53 block armed")
-        return aliases
+        return armed
     except Exception:
         helper_logger().exception("port 53 block failed")
         return []
-
-
-def _port53_rule_query_script() -> str:
-    return (
-        "$rules = @(Get-NetFirewallRule -DisplayName "
-        f"'{RULE_NAME}' -ErrorAction SilentlyContinue)\n"
-        "if ($rules.Count -gt 0) { exit 0 } else { exit 1 }\n"
-    )
-
-
-def _port53_rules_present() -> bool | None:
-    """True when our rule exists. None when the query itself failed."""
-    try:
-        code, _detail = _run_powershell(_port53_rule_query_script())
-    except Exception:
-        return None
-    if code == 0:
-        return True
-    if code == 1:
-        return False
-    return None
 
 
 def _clear_absent_is_success(code: int, detail: str) -> bool:
     if code == 0:
         return True
     folded = (detail or "").casefold()
-    if "not found" in folded or "cmdletizationquery_notfound" in folded:
+    if "not found" in folded:
         return True
-    present = _port53_rules_present()
+    present = _port53_block_present()
     return present is False
 
 
 def clear_port53_block() -> None:
     """Remove the block. Safe when the rules are already gone."""
     try:
-        code, detail = _run_powershell(firewall_script([], add=False))
+        code, detail = _clear_port53_filters()
         if _clear_absent_is_success(code, detail):
             return
         if detail:
