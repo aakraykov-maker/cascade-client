@@ -18,7 +18,7 @@ import app as appmod
 import qt_ui
 import store
 from app import Controller
-from connection import Phase, RetryDecision
+from connection import PATH_DOWN_STREAK_SEC, Phase, RetryDecision
 from i18n import t
 from qt_host import QtWindowHost
 from qt_scheduler import QtScheduler
@@ -300,6 +300,37 @@ def _assert_helper_miss_needs_two() -> None:
         _close(host, application)
 
 
+def _assert_path_miss_does_not_stop() -> None:
+    host, application = _controller()
+    stops: list[str] = []
+    application._stop_after_loss = lambda key: stops.append(key)  # type: ignore[method-assign]
+    saved_clock = appmod.time.monotonic
+    clock = {"now": 5000.0}
+    appmod.time.monotonic = lambda: clock["now"]  # type: ignore[method-assign]
+    try:
+        _prime_tunnel(application)
+        application._apply_status(application._run_id, True, True, "unreachable")
+        expect(stops == [], "one path miss does not stop")
+        expect(application.link.phase is Phase.CONNECTED, "one path miss leaves the tunnel up")
+        clock["now"] += 10.0
+        application._apply_status(application._run_id, True, True, "unreachable")
+        clock["now"] += 10.0
+        application._apply_status(application._run_id, True, True, "unreachable")
+        expect(application.link.degraded is True, "three path misses show a poor link")
+        expect(application._detail_key == "link_degraded", "poor link uses the degraded notice")
+        clock["now"] += PATH_DOWN_STREAK_SEC
+        application._apply_status(application._run_id, True, True, "unreachable")
+        expect(stops == [], "a 30s path miss streak does not stop")
+        expect(application.link.phase is Phase.CONNECTED, "a 30s path miss streak leaves the tunnel up")
+        expect(application.process is True, "a 30s path miss streak keeps the process")
+        expect(application.link.degraded is True, "a 30s path miss streak stays degraded")
+        application._apply_status(application._run_id, True, False, "up")
+        expect(stops == ["health_engine_dead"], "engine death still stops after a path miss")
+    finally:
+        appmod.time.monotonic = saved_clock  # type: ignore[method-assign]
+        _close(host, application)
+
+
 def _assert_api_lost_needs_two() -> None:
     host, application = _controller()
     stops: list[str] = []
@@ -519,6 +550,7 @@ def main() -> int:
     _assert_hidden_probe_gate()
     _assert_power_flag()
     _assert_helper_miss_needs_two()
+    _assert_path_miss_does_not_stop()
     _assert_api_lost_needs_two()
     _assert_warmup_exception_finishes_boot()
     _assert_iface_gone_reconnects()

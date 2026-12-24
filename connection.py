@@ -489,7 +489,7 @@ class ConnectionMachine:
         return "hiccup"
 
     def note_probe(self, kind: str, now: float | None = None, *, jitter: float | None = None) -> str:
-        """`up`, `hiccup`, or `unreachable`. One miss stays connected. A 30s miss streak drops."""
+        """`up`, `hiccup`, or `unreachable`. Connected misses stay connected and may mark degraded."""
         if kind not in {"up", "hiccup", "unreachable"}:
             kind = "hiccup"
         if self.phase is Phase.CONNECTED:
@@ -503,10 +503,6 @@ class ConnectionMachine:
                 self._probe_miss_since = None
                 return "grace"
             self._probe_misses += 1
-            if self._probe_streak_elapsed(now) >= PATH_DOWN_STREAK_SEC:
-                self._fail("path_down")
-                self._arm_loss(now, jitter=jitter)
-                return "error"
             self._refresh_degraded()
             return "hiccup"
         if self.phase is Phase.DISCONNECTED or self.phase is Phase.ERROR:

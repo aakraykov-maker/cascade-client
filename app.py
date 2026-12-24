@@ -1232,9 +1232,7 @@ class Controller:
                 self._stop_after_loss(self.link.detail_key or IFACE_GONE_REASON)
             return
         self._probe_up = kind == "up"
-        if self.link.note_probe(kind, now=time.monotonic()) == "error":
-            self._stop_after_loss(self.link.detail_key)
-            return
+        self.link.note_probe(kind, now=time.monotonic())
         if reached and running:
             dns_state = str(payload.get("dns_state") or "unknown")
             api_ok = bool(payload.get("api_ok")) if "api_ok" in payload else True

@@ -73,7 +73,7 @@ def _assert_strings() -> None:
     expect(STATUS_INTERVAL_SEC == 5.0, "status every 5s")
     expect(HEALTH_INTERVAL_SEC == 60.0, "health every 60s")
     expect(PROBE_INTERVAL_SEC == 45.0, "probe every 45s")
-    expect(PATH_DOWN_STREAK_SEC == 30.0, "a miss streak drops at 30s")
+    expect(PATH_DOWN_STREAK_SEC == 30.0, "path miss streak is still measured at 30s")
     expect(PROBE_HICCUP_LIMIT == 3, "three samples are not the drop")
     expect(HELPER_MISS_LIMIT == 2, "two helper misses are a real loss")
     expect(t("link_degraded", "ru") == "Связь плохая", "degraded russian")
@@ -110,10 +110,12 @@ def _assert_machine() -> None:
     third = streak + (PROBE_HICCUP_LIMIT - 1) * STATUS_INTERVAL_SEC
     expect(machine.note_probe("hiccup", third) == "hiccup", "three misses stay connected")
     expect(machine.phase is Phase.CONNECTED, "three misses do not drop")
-    expect(machine.note_probe("hiccup", streak + PATH_DOWN_STREAK_SEC) == "error", "a 30s miss streak drops")
-    expect(machine.phase is Phase.ERROR, "drop is an error")
-    expect(machine.detail_key == "path_down", "repeated misses look like no network")
-    expect(machine.button_state() == "off", "error uses the off button")
+    expect(machine.degraded is True, "three misses mark degraded")
+    expect(machine.note_probe("hiccup", streak + PATH_DOWN_STREAK_SEC) == "hiccup", "a 30s miss streak stays connected")
+    expect(machine.phase is Phase.CONNECTED, "30s path miss does not drop")
+    expect(machine.detail_key != "path_down", "connected misses do not record path_down")
+    expect(machine.degraded is True, "30s path miss stays degraded")
+    expect(machine.button_state() == "on", "connected miss keeps the on button")
 
     machine = _connected()
     wifi = 2000.0
@@ -125,15 +127,26 @@ def _assert_machine() -> None:
         "third wifi loss stays connected",
     )
     expect(machine.phase is Phase.CONNECTED, "three wifi misses stay connected")
+    expect(machine.degraded is True, "three wifi misses mark degraded")
     expect(
-        machine.note_probe("unreachable", wifi + PATH_DOWN_STREAK_SEC) == "error",
-        "a 30s wifi miss streak drops",
+        machine.note_probe("unreachable", wifi + PATH_DOWN_STREAK_SEC) == "hiccup",
+        "a 30s wifi miss streak stays connected",
     )
-    expect(machine.detail_key == "path_down", "wifi text key")
-    expect(machine.note_probe("up") == "recovered", "path back")
-    expect(machine.phase is Phase.DISCONNECTED, "recovery allows connect")
-    expect(machine.recovery_key == "path_recovered", "recovery text")
-    expect(machine.request_connect() == "start", "connect after recovery")
+    expect(machine.phase is Phase.CONNECTED, "30s wifi miss does not drop")
+    expect(machine.detail_key != "path_down", "connected wifi miss does not record path_down")
+    expect(machine.note_probe("up") == "ok", "path back clears the miss")
+    expect(machine.phase is Phase.CONNECTED, "path recovery stays connected")
+    expect(machine.degraded is False, "path recovery clears degraded")
+
+    idle = ConnectionMachine()
+    idle.want_connected = True
+    expect(idle.note_probe("unreachable") == "error", "idle miss is path_down")
+    expect(idle.phase is Phase.ERROR, "idle path_down is an error")
+    expect(idle.detail_key == "path_down", "idle miss uses the wifi text key")
+    expect(idle.note_probe("up") == "recovered", "path back")
+    expect(idle.phase is Phase.DISCONNECTED, "recovery allows connect")
+    expect(idle.recovery_key == "path_recovered", "recovery text")
+    expect(idle.request_connect() == "start", "connect after recovery")
 
     machine = _connected()
     expect(machine.status_sample(reached=True, engine_running=False) == "error", "engine exit")
@@ -439,10 +452,11 @@ def _drop_path(machine: ConnectionMachine, now: float) -> None:
         )
     expect(machine.phase is Phase.CONNECTED, "three misses stay connected")
     expect(
-        machine.note_probe("unreachable", start + PATH_DOWN_STREAK_SEC) == "error",
-        "a 30s miss streak drops",
+        machine.note_probe("unreachable", start + PATH_DOWN_STREAK_SEC) == "hiccup",
+        "a 30s miss streak stays connected",
     )
-    expect(machine.detail_key == "path_down", "drop is path_down")
+    expect(machine.phase is Phase.CONNECTED, "30s path miss does not drop")
+    expect(machine.degraded is True, "30s path miss marks degraded")
 
 
 def _assert_reconnect_policy() -> None:
@@ -506,7 +520,9 @@ def _assert_reconnect_policy() -> None:
     machine.connect_succeeded(now)
     expect(machine.retry_delay_sec is None and machine.retry_due_at is None, "success clears the ladder")
     _drop_path(machine, now)
-    expect(machine.retry_delay_sec == float(RETRY_BACKOFF_SEC[0]), "the next loss starts again at 2s")
+    expect(machine.retry_delay_sec is None, "a connected path miss does not arm retry")
+    expect(machine.want_connected is True, "a path miss keeps the wish to stay connected")
+    expect(machine.status_sample(reached=True, engine_running=False) == "error", "engine death still drops")
     expect(machine.want_connected is True, "a loss keeps the wish to reconnect")
 
     waiting = ConnectionMachine()
@@ -562,8 +578,10 @@ def _assert_reconnect_policy() -> None:
     expect(degraded.degraded is False, "one path timeout is not yet degraded")
     expect(degraded.note_probe("hiccup", 15.0) == "hiccup", "second path timeout stays connected")
     expect(degraded.note_probe("hiccup", 20.0) == "hiccup", "third path timeout stays connected")
-    expect(degraded.phase is Phase.CONNECTED, "path pile-up does not drop before 30s")
+    expect(degraded.phase is Phase.CONNECTED, "path pile-up does not drop")
     expect(degraded.degraded is True, "repeated path timeouts mark degraded")
+    expect(degraded.note_probe("hiccup", 40.0) == "hiccup", "a 30s path timeout stays connected")
+    expect(degraded.phase is Phase.CONNECTED, "path pile-up still does not drop after 30s")
     expect(degraded.note_api_hiccup() == "degraded", "clash hiccup stays degraded")
     expect(degraded.phase is Phase.CONNECTED, "degraded does not leave connected")
     dns = _connected()
