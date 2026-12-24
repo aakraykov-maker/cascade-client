@@ -261,7 +261,6 @@ def _prime_tunnel(application: Controller) -> None:
     application._quitting = False
     application._stopping = False
     application.process = True
-    application._api_lost_streak = 0
     application.link.phase = Phase.DISCONNECTED
     application.link.detail_key = ""
     expect(application.link.request_connect() == "start", "health fixture connects")
@@ -331,11 +330,11 @@ def _assert_path_miss_does_not_stop() -> None:
         _close(host, application)
 
 
-def _assert_api_lost_needs_two() -> None:
+def _assert_api_lost_does_not_stop() -> None:
     host, application = _controller()
     stops: list[str] = []
     application._stop_after_loss = lambda key: stops.append(key)  # type: ignore[method-assign]
-    lost = {"ok": True, "healthy": False, "reason": "health_api_lost"}
+    lost = {"ok": True, "healthy": False, "reason": "health_api_lost", "api_ok": False}
     try:
         _prime_tunnel(application)
         application._apply_health(application._run_id, lost)
@@ -343,14 +342,17 @@ def _assert_api_lost_needs_two() -> None:
         expect(application.link.phase is Phase.CONNECTED, "one health_api_lost leaves the tunnel up")
         expect(application.process is True, "one health_api_lost keeps the process")
         application._apply_health(application._run_id, lost)
-        expect(stops == ["health_api_lost"], "two health_api_lost results stop")
+        expect(stops == [], "two health_api_lost results do not stop")
+        expect(application.link.phase is Phase.CONNECTED, "two health_api_lost results leave the tunnel up")
+        expect(application.process is True, "two health_api_lost results keep the process")
+        expect(application.link.degraded is True, "clash health miss marks a poor link")
 
         _prime_tunnel(application)
         stops.clear()
         application._apply_health(application._run_id, lost)
         application._apply_health(application._run_id, {"ok": True, "healthy": True})
         application._apply_health(application._run_id, lost)
-        expect(stops == [], "a healthy result breaks the api-lost streak")
+        expect(stops == [], "clash health misses still do not stop after recovery")
         expect(application.link.phase is Phase.CONNECTED, "one loss after recovery stays up")
 
         _prime_tunnel(application)
@@ -551,7 +553,7 @@ def main() -> int:
     _assert_power_flag()
     _assert_helper_miss_needs_two()
     _assert_path_miss_does_not_stop()
-    _assert_api_lost_needs_two()
+    _assert_api_lost_does_not_stop()
     _assert_warmup_exception_finishes_boot()
     _assert_iface_gone_reconnects()
     print("reconnect ui tests ok")

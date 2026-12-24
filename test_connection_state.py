@@ -155,10 +155,11 @@ def _assert_machine() -> None:
 
     machine = _connected()
     expect(
-        machine.health_check(engine_alive=True, api_ok=False, adapter_present=True) == "error",
-        "api health drop",
+        machine.health_check(engine_alive=True, api_ok=False, adapter_present=True) == "ok",
+        "clash api miss stays connected",
     )
-    expect(machine.detail_key == "health_api_lost", "api reason")
+    expect(machine.phase is Phase.CONNECTED, "clash api miss does not drop")
+    expect(machine.detail_key != "health_api_lost", "clash api miss is not a service loss")
     machine = _connected()
     expect(
         machine.health_check(engine_alive=True, api_ok=True, adapter_present=False) == "error",
@@ -167,6 +168,8 @@ def _assert_machine() -> None:
     expect(machine.detail_key == "health_adapter_gone", "adapter reason")
     healthy = judge_health(engine_alive=True, api_ok=True, adapter_present=True)
     expect(healthy.healthy and healthy.reason == "", "healthy triple")
+    clash_miss = judge_health(engine_alive=True, api_ok=False, adapter_present=True)
+    expect(clash_miss.healthy and clash_miss.reason == "", "clash miss is not a tunnel death")
 
     machine = _connected()
     machine.pending = "connect"

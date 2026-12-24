@@ -14,7 +14,6 @@ PROBE_INTERVAL_SEC = 45.0
 STATS_INTERVAL_SEC = 1.0
 PROBE_HICCUP_LIMIT = 3
 PATH_DOWN_STREAK_SEC = 30.0
-HEALTH_API_LOST_LIMIT = 2
 HELPER_MISS_LIMIT = 2
 DEGRADED_PATH_MISSES = PROBE_HICCUP_LIMIT
 DEGRADED_API_HICCUPS = 1
@@ -69,8 +68,6 @@ def judge_health(*, engine_alive: bool, api_ok: bool, adapter_present: bool) -> 
     """Health the helper can answer without opening a TUN in a unit test."""
     if not engine_alive:
         return HealthVerdict(False, "health_engine_dead")
-    if not api_ok:
-        return HealthVerdict(False, "health_api_lost")
     if not adapter_present:
         return HealthVerdict(False, "health_adapter_gone")
     return HealthVerdict(True, "")
@@ -576,7 +573,7 @@ class ConnectionMachine:
         return "error"
 
     def note_api_hiccup(self) -> str:
-        """Clash API hiccup while Connected. Does not drop; two health misses still do."""
+        """Clash API hiccup while Connected. Does not drop."""
         if self.phase is not Phase.CONNECTED:
             return "ignored"
         self._api_hiccups += 1

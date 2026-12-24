@@ -14,7 +14,6 @@ import version
 from client_log import gui_logger, log_degraded, log_drop_reason
 from connection import (
     DEGRADED_KEY,
-    HEALTH_API_LOST_LIMIT,
     HEALTH_INTERVAL_SEC,
     IFACE_GONE_REASON,
     PROBE_INTERVAL_SEC,
@@ -191,7 +190,6 @@ class Controller:
         self._uplink_up = False
         self._uplink_sampled_at = 0.0
         self._probe_up = False
-        self._api_lost_streak = 0
         self._stats_hiccups = 0
         self._reconnect_delay_sec = None
         self._show_msg = 0
@@ -754,7 +752,6 @@ class Controller:
         self._stopping = False
         self._watch_host = host
         self._watch_port = port
-        self._api_lost_streak = 0
         self._stats_hiccups = 0
         self._drop_reason = ""
         gui_logger().info("gui_reattach")
@@ -954,7 +951,6 @@ class Controller:
         self._watch_host = host
         self._watch_port = int(port)
         gui_logger().info("connect_ready host=%s port=%s", host, int(port))
-        self._api_lost_streak = 0
         self._stats_hiccups = 0
         self._drop_reason = ""
         self._show_detail("", "")
@@ -1263,23 +1259,18 @@ class Controller:
                 self._stop_after_loss(self.link.detail_key or IFACE_GONE_REASON)
             return
         if reply.get("healthy"):
-            self._api_lost_streak = 0
             engine_alive, api_ok, adapter = True, True, True
         else:
             reason = str(reply.get("reason") or "")
             if reason not in {"health_engine_dead", "health_api_lost", "health_adapter_gone"}:
                 reason = "health_engine_dead"
             if reason == "health_api_lost":
-                self._api_lost_streak += 1
                 self.link.note_api_hiccup()
                 self.link.note_dns_health(str(reply.get("dns_state") or "unknown"))
                 self._sync_degraded()
-                if self._api_lost_streak < HEALTH_API_LOST_LIMIT:
-                    return
-            else:
-                self._api_lost_streak = 0
+                return
             engine_alive = reason != "health_engine_dead"
-            api_ok = reason != "health_api_lost"
+            api_ok = True
             adapter = reason != "health_adapter_gone"
         if self.link.health_check(
             engine_alive=engine_alive,
