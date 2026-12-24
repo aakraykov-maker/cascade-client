@@ -61,6 +61,8 @@ def _connected() -> ConnectionMachine:
 
 def _assert_strings() -> None:
     expect(t("status_off", "ru") == "Отключено", "off")
+    expect(t("status_processing", "ru") == "Обработка", "processing")
+    expect(t("status_processing", "en") == "Processing", "processing english")
     expect(t("status_connecting", "ru") == "Подключение…", "connecting")
     expect(t("status_on", "ru") == "Подключено", "on")
     expect(t("status_stopping", "ru") == "Отключение…", "stopping")

@@ -145,6 +145,7 @@ class Controller:
             raise RuntimeError("apply_icon is required")
         if not callable(bind_close):
             raise RuntimeError("bind_close is required")
+        self._boot_pending = not skip_live_tun()
         self.ui = ui_cls(root, self)
         apply_icon()
         if store.LOAD_WARNING:
@@ -213,9 +214,7 @@ class Controller:
         self._ensure_always_tray()
         self.sched.after(int(PROBE_INTERVAL_SEC * 1000), self._tick_probe)
         skip_autoconnect = "--after-update" in sys.argv
-        self._boot_pending = False
-        if not skip_live_tun():
-            self._boot_pending = True
+        if self._boot_pending:
             self.sched.after(200, self._boot_session)
         elif (
             self.settings.get("autoconnect")
@@ -658,6 +657,7 @@ class Controller:
     def _boot_session(self) -> None:
         if self._quitting or skip_live_tun():
             self._boot_pending = False
+            self.ui.refresh_status()
             return
 
         def work() -> None:
@@ -709,6 +709,7 @@ class Controller:
             return
         if snapshot.get("reattach"):
             self._restore_connected_watch(snapshot)
+            self.ui.refresh_status()
             return
         if snapshot.get("running") and (
             snapshot.get("iface_gone") or not snapshot.get("adapter_present")
@@ -724,6 +725,7 @@ class Controller:
                     engine_alive=True, api_ok=True, adapter_present=False
                 )
                 self._stop_after_loss(self.link.detail_key or "health_adapter_gone")
+            self.ui.refresh_status()
             return
         skip_autoconnect = "--after-update" in sys.argv
         if (
@@ -732,6 +734,7 @@ class Controller:
             and not skip_autoconnect
         ):
             self.autoconnect()
+        self.ui.refresh_status()
 
     def _restore_connected_watch(self, snapshot: dict) -> None:
         """Restore Connected watch. Does not start a second engine."""

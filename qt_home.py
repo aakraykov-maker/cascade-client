@@ -247,9 +247,17 @@ class HomePage(QWidget):
         label.setText(text)
         label.setAccessibleName(text)
 
+    def _boot_pending(self) -> bool:
+        return bool(getattr(self.controller, "_boot_pending", False))
+
+    def refresh_status(self) -> None:
+        self._apply_status()
+
     def _apply_status(self) -> None:
         lang = self._lang()
         key = status_key(self._connect_state, stop_noted=self._stop_noted)
+        if self._connect_state == "off" and self._boot_pending():
+            key = "status_processing"
         self._set_text(self.statusLabel, t(key, lang))
         if self._connect_state == "on":
             role = "reach"

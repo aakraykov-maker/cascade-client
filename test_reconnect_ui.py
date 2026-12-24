@@ -105,6 +105,8 @@ def _silence_modals(application: Controller, seen: list[str]) -> None:
 def _assert_strings() -> None:
     expect(t("reconnect_wait", "ru") == "Переподключение через N с…", "russian wait string")
     expect(t("reconnect_wait", "en") == "Reconnecting in N s…", "english wait string")
+    expect(t("status_processing", "ru") == "Обработка", "russian boot wait string")
+    expect(t("status_processing", "en") == "Processing", "english boot wait string")
 
 
 def _assert_autoconnect_and_connect() -> None:
@@ -424,6 +426,71 @@ def _wait_stop(application: Controller) -> None:
     _pump(lambda: not application._stopping and not application._busy)
 
 
+def _assert_boot_status() -> None:
+    saved_skip = appmod.skip_live_tun
+    host = None
+    application = None
+    empty = {
+        "reattach": False,
+        "running": False,
+        "adapter_present": False,
+        "iface_gone": False,
+        "api_ok": False,
+        "dns_state": "unknown",
+    }
+    try:
+        appmod.skip_live_tun = lambda: False  # type: ignore[assignment]
+        host, application = _controller()
+        application.sched.cancel_all()
+        lang = get_language()
+        expect(application._boot_pending is True, "launch leaves boot pending")
+        expect(
+            application.ui.home.statusLabel.text() == t("status_processing", lang),
+            "boot wait shows processing",
+        )
+        if lang == "ru":
+            expect(application.ui.home.statusLabel.text() == "Обработка", "russian boot wait")
+        application.ui.draw_connect("connecting")
+        expect(
+            application.ui.home.statusLabel.text() == t("status_connecting", lang),
+            "connecting wins over boot wait",
+        )
+        application.ui.draw_connect("on")
+        expect(
+            application.ui.home.statusLabel.text() == t("status_on", lang),
+            "connected wins over boot wait",
+        )
+        application.ui.draw_connect("off")
+        application.settings["autoconnect"] = False
+        application._boot_done(empty)
+        expect(application._boot_pending is False, "idle boot clears pending")
+        expect(
+            application.ui.home.statusLabel.text() == t("status_off", lang),
+            "idle after boot shows disconnected",
+        )
+        application._boot_pending = True
+        application.ui.refresh_status()
+        application._boot_done(
+            {
+                "reattach": True,
+                "running": True,
+                "adapter_present": True,
+                "iface_gone": False,
+                "api_ok": True,
+                "dns_state": "ok",
+            }
+        )
+        expect(application.link.phase is Phase.CONNECTED, "reattach boot is connected")
+        expect(
+            application.ui.home.statusLabel.text() == t("status_on", lang),
+            "reattach boot shows connected",
+        )
+    finally:
+        appmod.skip_live_tun = saved_skip  # type: ignore[assignment]
+        if host is not None and application is not None:
+            _close(host, application)
+
+
 def _assert_warmup_exception_finishes_boot() -> None:
     host, application = _controller()
     saved_skip = appmod.skip_live_tun
@@ -458,6 +525,10 @@ def _assert_warmup_exception_finishes_boot() -> None:
         expect(
             not (application._busy or application.process is not None or application._boot_pending),
             "warmup exception does not leave connect blocked",
+        )
+        expect(
+            application.ui.home.statusLabel.text() == t("status_off", get_language()),
+            "idle after boot shows disconnected",
         )
     finally:
         appmod.skip_live_tun = saved_skip  # type: ignore[assignment]
@@ -554,6 +625,7 @@ def main() -> int:
     _assert_helper_miss_needs_two()
     _assert_path_miss_does_not_stop()
     _assert_api_lost_does_not_stop()
+    _assert_boot_status()
     _assert_warmup_exception_finishes_boot()
     _assert_iface_gone_reconnects()
     print("reconnect ui tests ok")

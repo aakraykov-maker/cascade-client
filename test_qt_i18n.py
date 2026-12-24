@@ -6,6 +6,7 @@ from i18n import t
 
 
 PAIRS: dict[str, tuple[str, str]] = {
+    "status_processing": ("Обработка", "Processing"),
     "nav_servers": ("Серверы", "Servers"),
     "nav_direct": ("Напрямую", "Direct"),
     "tray_cancel": ("Отменить подключение", "Cancel connection"),

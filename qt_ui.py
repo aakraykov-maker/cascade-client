@@ -695,6 +695,9 @@ class CascadeQtUI(QWidget):
     def set_reach_lamp(self, ok: bool, connecting: bool | None = None) -> None:
         self.home.set_reach_lamp(ok, connecting)
 
+    def refresh_status(self) -> None:
+        self.home.refresh_status()
+
     def draw_connect(self, connected: bool | str) -> None:
         self.home.draw_connect(connected)
         state = self.home._connect_state

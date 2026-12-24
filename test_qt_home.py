@@ -136,6 +136,18 @@ def main() -> int:
     _assert(page.reachDot.width() == 16 and page.reachDot.height() == 16, "reach size")
     _assert(page.reachDot.accessibleName() != "", "reach accessibleName")
     _assert(page.statusLabel.text() == t("status_off", lang), "idle status")
+    controller._boot_pending = True
+    page.refresh_status()
+    _assert(page.statusLabel.text() == t("status_processing", lang), "boot wait status")
+    _assert(page.statusLabel.text() == "Обработка" or lang != "ru", "russian boot wait is Обработка")
+    page.draw_connect("connecting")
+    _assert(page.statusLabel.text() == t("status_connecting", lang), "boot wait does not hide connecting")
+    page.draw_connect("on")
+    _assert(page.statusLabel.text() == t("status_on", lang), "boot wait does not hide connected")
+    page.draw_connect("off")
+    controller._boot_pending = False
+    page.refresh_status()
+    _assert(page.statusLabel.text() == t("status_off", lang), "idle status after boot")
     _assert(page.speedLabel.text() == format_speed_line(0, 0, lang), "idle speed")
     _assert(page.sessionLabel.text() == format_session_line(0, 0, 0, lang), "idle session")
     _assert(page.configNameLabel.text() == t("no_config", lang), "idle config")
