@@ -203,15 +203,15 @@ def main() -> int:
             session = EngineSession()
             ping = handle_message(session, {"op": "ping", "auth": secret})
             expect(ping.get("ok") is True, "ping ok")
-            expect(ping.get("proto") == 4, "ping proto")
-            expect(HELPER_PROTO == 4, "helper proto constant")
+            expect(ping.get("proto") == 5, "ping proto")
+            expect(HELPER_PROTO == 5, "helper proto constant")
             expect(
-                _ping_is_current({"ok": True, "proto": 3, "version": APP_VERSION}) is False,
+                _ping_is_current({"ok": True, "proto": 4, "version": APP_VERSION}) is False,
                 "stale proto is not current",
             )
             expect(
-                _ping_is_current({"ok": True, "proto": 4, "version": APP_VERSION}) is True,
-                "proto 4 is current",
+                _ping_is_current({"ok": True, "proto": 5, "version": APP_VERSION}) is True,
+                "proto 5 is current",
             )
             expect(ping.get("version") == APP_VERSION, "ping version")
             expect(set(ping) == {"ok", "proto", "version"}, "ping shape")
@@ -507,10 +507,10 @@ def main() -> int:
     expect("Popen" not in install, "install does not start a session-only helper")
     expect("_allow_helper_task_on_battery" not in helper_src, "no battery patch on the hot path")
     expect("Set-ScheduledTask" not in helper_src, "no powershell task patch")
-    expect("SO_EXCLUSIVEADDRUSE" in helper_src, "exclusive listen")
+    expect("PipeServer(" in helper_src, "helper listens on a named pipe")
     expect("SO_REUSEADDR" not in helper_src, "exclusive bind is not shared")
     expect("multiprocessing" not in helper_src, "no multiprocessing pipe")
-    expect("127.0.0.1" in helper_src, "loopback helper")
+    expect(".bind(" not in helper_src, "helper no longer listens on TCP")
     expect('"/End"' in helper_src, "dead helper is ended")
     run_existing = _method(helper_src, "try_run_existing_task")
     expect("_task_is_running" in run_existing, "end only a stuck running task")
@@ -658,7 +658,6 @@ def main() -> int:
     expect("request_exit" in reap, "dead GUI exits helper process")
     req = _method(helper_src, "request_exit")
     expect("exit_serve" in req, "request_exit ends serve loop")
-    expect("listen_sock" in req, "request_exit unblocks accept")
     expect("self.stop()" in req, "request_exit drops tunnel")
     expect("end_helper_task" in _method(helper_src, "stop_helper_process"), "GUI stop ends task")
     expect("_terminate_pid" in _method(helper_src, "stop_helper_process"), "leftover helper process is ended")

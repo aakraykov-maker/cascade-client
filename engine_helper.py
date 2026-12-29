@@ -53,11 +53,12 @@ from engine import (
     tun_adapter_present,
     wait_until_ready,
 )
+from helper_pipe import Pipe, PipeServer, connect_pipe, pipe_exists, pipe_name, server_pid
 from version import APP_VERSION
 
-HELPER_HOST = "127.0.0.1"
-HELPER_PORT = 41791
-HELPER_PROTO = 4
+LEGACY_HELPER_ADDR = ("127.0.0.1", 41791)
+HELPER_PROTO = 5
+EVENT_INTERVAL_SEC = 1.0
 AUTH_TOKEN = "DarkMCascadeEngine"
 TASK_NAME = "DarkMCascadeEngine"
 READY_WAIT_SEC = 25.0
@@ -402,37 +403,118 @@ def end_helper_task() -> None:
     _schtasks(["/End", "/TN", TASK_NAME])
 
 
-def _send_json(sock: socket.socket, payload: dict) -> None:
-    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n"
-    sock.sendall(raw)
+class _Channel:
+    """One persistent pipe to the helper. Replies match by id; events go to the subscriber."""
 
+    def __init__(self, pipe: Pipe) -> None:
+        self.pipe = pipe
+        self.alive = True
+        self._lock = threading.Lock()
+        self._next = 0
+        self._waiting: dict[int, list] = {}
+        threading.Thread(target=self._read, name="cascade-pipe", daemon=True).start()
 
-def _recv_json(sock: socket.socket) -> dict:
-    buf = b""
-    while b"\n" not in buf:
-        chunk = sock.recv(4096)
-        if not chunk:
+    def _read(self) -> None:
+        try:
+            while True:
+                message = self.pipe.recv()
+                if message.get("event") == "state":
+                    listener = _event_listener
+                    if listener is not None:
+                        listener(message)
+                    continue
+                with self._lock:
+                    slot = self._waiting.pop(message.get("id"), None)
+                if slot is not None:
+                    slot[1] = message.get("reply")
+                    slot[0].set()
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            self.alive = False
+            waiting, self._waiting = self._waiting, {}
+        for slot in waiting.values():
+            slot[0].set()
+        self.pipe.close()
+
+    def call(self, body: dict, timeout: float) -> dict:
+        slot = [threading.Event(), None]
+        with self._lock:
+            if not self.alive:
+                raise OSError("helper closed")
+            self._next += 1
+            key = self._next
+            self._waiting[key] = slot
+        try:
+            self.pipe.send({"id": key, "body": body})
+            if not slot[0].wait(timeout):
+                raise TimeoutError("helper timeout")
+        finally:
+            with self._lock:
+                self._waiting.pop(key, None)
+        if not isinstance(slot[1], dict):
             raise OSError("helper closed")
-        buf += chunk
-        if len(buf) > MAX_MESSAGE_BYTES:
-            raise OSError("helper message too large")
-    line = buf.split(b"\n", 1)[0]
-    data = json.loads(line.decode("utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError("helper reply is not an object")
-    return data
+        return slot[1]
+
+
+_channel: _Channel | None = None
+_channel_lock = threading.Lock()
+_event_listener = None
+_pipe_path: str | None = None
+
+
+def helper_pipe_name() -> str:
+    global _pipe_path
+    if _pipe_path is None:
+        _pipe_path = pipe_name()
+    return _pipe_path
+
+
+def _open_channel(timeout: float) -> _Channel:
+    global _channel
+    with _channel_lock:
+        if _channel is not None and _channel.alive:
+            return _channel
+        pipe = connect_pipe(helper_pipe_name(), MAX_MESSAGE_BYTES, timeout=min(timeout, 1.0))
+        image = _process_image_path(server_pid(pipe))
+        if not image or _norm_image_path(image) != helper_image_path():
+            pipe.close()
+            raise OSError("foreign helper pipe")
+        channel = _Channel(pipe)
+        _channel = channel
+    if _event_listener is not None:
+        try:
+            channel.call({"op": "subscribe", "auth": read_install_secret() or ""}, timeout)
+        except OSError:
+            channel.close()
+            raise
+    return channel
 
 
 def _call_once(payload: dict, timeout: float, auth: str) -> dict:
-    sock = socket.create_connection((HELPER_HOST, HELPER_PORT), timeout=timeout)
+    body = dict(payload)
+    body["auth"] = auth
+    return _open_channel(timeout).call(body, timeout)
+
+
+def subscribe_helper(listener) -> bool:
+    """Receive pushed helper state on the persistent pipe. Reconnects when needed."""
+    global _event_listener
+    _event_listener = listener
+    with _channel_lock:
+        channel = _channel if _channel is not None and _channel.alive else None
     try:
-        sock.settimeout(timeout)
-        body = dict(payload)
-        body["auth"] = auth
-        _send_json(sock, body)
-        return _recv_json(sock)
-    finally:
-        sock.close()
+        if channel is None:
+            _open_channel(2.5)
+            return True
+        reply = channel.call({"op": "subscribe", "auth": read_install_secret() or ""}, 2.5)
+        return bool(reply.get("ok"))
+    except OSError:
+        return False
 
 
 def _ping_is_current(reply: object) -> bool:
@@ -459,12 +541,29 @@ def ping_helper(timeout: float = 1.0) -> bool:
     return helper_is_current(timeout)
 
 
-def helper_port_open(timeout: float = 0.4) -> bool:
+def _legacy_helper_open(timeout: float = 0.4) -> bool:
     try:
-        with socket.create_connection((HELPER_HOST, HELPER_PORT), timeout=timeout):
+        with socket.create_connection(LEGACY_HELPER_ADDR, timeout=timeout):
             return True
     except OSError:
         return False
+
+
+def _quit_legacy_helper(timeout: float = 4.0) -> None:
+    """Ask a pre-pipe helper on TCP 41791 to exit."""
+    for auth in _auths_for("quit"):
+        try:
+            with socket.create_connection(LEGACY_HELPER_ADDR, timeout=timeout) as sock:
+                sock.sendall(json.dumps({"op": "quit", "auth": auth}).encode("utf-8") + b"\n")
+                reply = json.loads(sock.recv(4096).split(b"\n", 1)[0] or b"{}")
+        except (OSError, ValueError):
+            return
+        if isinstance(reply, dict) and reply.get("error") != "denied":
+            return
+
+
+def helper_port_open(timeout: float = 0.4) -> bool:
+    return pipe_exists(helper_pipe_name()) or _legacy_helper_open(timeout)
 
 
 def wait_for_helper(timeout: float = READY_WAIT_SEC) -> bool:
@@ -648,7 +747,6 @@ class EngineSession:
         self.supervisor: EngineSupervisor | None = None
         self.watch_pid: int | None = None
         self.exit_serve = False
-        self.listen_sock: socket.socket | None = None
         self._lock = threading.Lock()
         self.monitor: ClashMonitor | None = None
         self.clean = False
@@ -656,13 +754,6 @@ class EngineSession:
     def request_exit(self) -> None:
         with self._lock:
             self.exit_serve = True
-            sock = self.listen_sock
-            self.listen_sock = None
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
         self.stop()
 
     def start(self, config_path: Path) -> HelperStart:
@@ -1182,6 +1273,8 @@ def handle_message(session: EngineSession, message: object) -> dict:
         return reply
     if op == "stats":
         return _stats_reply(session)
+    if op == "subscribe":
+        return {"ok": True}
     if op == "health":
         return _health_reply(session)
     return {"ok": False, "error": "unknown op"}
@@ -1289,14 +1382,57 @@ def _health_reply(session: EngineSession) -> dict:
     }
 
 
-def _serve_conn(session: EngineSession, conn: socket.socket) -> None:
+def _state_event(session: EngineSession) -> dict:
+    health = _health_reply(session)
+    stats = _stats_reply(session)
+    status = {"ok": True, "running": bool(stats.get("running"))}
+    for key in ("iface_gone", "api_ok", "dns_ok", "dns_state", "adapter_present"):
+        status[key] = health.get(key)
+    return {"event": "state", "status": status, "stats": stats, "health": health}
+
+
+def _push_events(session: EngineSession, conn: Pipe, closed: threading.Event) -> None:
+    while not closed.wait(EVENT_INTERVAL_SEC):
+        try:
+            conn.send(_state_event(session))
+        except OSError:
+            return
+
+
+def _answer(session: EngineSession, conn: Pipe, key: object, body: object) -> None:
     try:
-        conn.settimeout(120.0)
-        message = _recv_json(conn)
-        _send_json(conn, handle_message(session, message))
-    except (OSError, ValueError, json.JSONDecodeError):
+        reply = handle_message(session, body)
+    except (OSError, ValueError):
+        helper_logger().exception("helper connection")
+        reply = {"ok": False, "error": "helper error"}
+    try:
+        conn.send({"id": key, "reply": reply})
+    except OSError:
+        pass
+    _watch_gui(session)
+
+
+def _serve_conn(session: EngineSession, conn: Pipe) -> None:
+    closed = threading.Event()
+    pushing = False
+    try:
+        while True:
+            message = conn.recv()
+            key, body = message.get("id"), message.get("body")
+            if isinstance(body, dict) and body.get("op") == "subscribe":
+                reply = handle_message(session, body)
+                if reply.get("ok") and not pushing:
+                    pushing = True
+                    threading.Thread(target=_push_events, args=(session, conn, closed), daemon=True).start()
+                conn.send({"id": key, "reply": reply})
+                continue
+            threading.Thread(target=_answer, args=(session, conn, key, body), daemon=True).start()
+    except OSError:
+        pass
+    except ValueError:
         helper_logger().exception("helper connection")
     finally:
+        closed.set()
         conn.close()
         _watch_gui(session)
 
@@ -1320,16 +1456,10 @@ def serve() -> int:
         helper_logger().error("helper secret acl failed")
         return 1
     session = EngineSession()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
     try:
-        sock.bind((HELPER_HOST, HELPER_PORT))
+        server = PipeServer(helper_pipe_name(), MAX_MESSAGE_BYTES)
     except OSError:
-        sock.close()
         return 0 if helper_is_current() else 1
-    sock.listen(8)
-    sock.settimeout(1.0)
-    session.listen_sock = sock
     stop_engine_images()
     clear_port53_block()
     clear_ipv6_block()
@@ -1340,26 +1470,14 @@ def serve() -> int:
             with session._lock:
                 if session.exit_serve:
                     break
-            try:
-                conn, addr = sock.accept()
-            except socket.timeout:
+            conn = server.accept(1.0)
+            if conn is None:
                 _watch_gui(session)
                 continue
-            except OSError:
-                with session._lock:
-                    if session.exit_serve:
-                        break
-                raise
-            if addr[0] != "127.0.0.1":
-                conn.close()
-                _watch_gui(session)
-                continue
-            threading.Thread(
-                target=_serve_conn, args=(session, conn), daemon=True
-            ).start()
+            threading.Thread(target=_serve_conn, args=(session, conn), daemon=True).start()
     finally:
+        server.close()
         session.stop()
-        sock.close()
     return 0
 
 
@@ -1523,6 +1641,8 @@ def _terminate_pid(pid: int) -> None:
 
 def stop_helper_process(*, timeout: float = 12.0) -> dict:
     """Stop the tunnel, then exit the helper process so install files are not held."""
+    if _legacy_helper_open():
+        _quit_legacy_helper(min(4.0, timeout))
     reply = helper_call({"op": "quit"}, timeout=timeout, retry=False)
     if not reply.get("ok"):
         helper_call({"op": "stop"}, timeout=min(8.0, timeout), retry=False)
@@ -1564,6 +1684,11 @@ def _await_helper_ping(timeout: float) -> dict | None:
 
 def retire_other_helper() -> bool:
     """Quit a helper whose proto or version is not this build. True when a slow current helper answered."""
+    if _legacy_helper_open():
+        _quit_legacy_helper()
+        end_helper_task()
+        wait_for_helper_gone(4.0)
+        return False
     if not helper_port_open() and not _task_is_running():
         return False
     reply = _await_helper_ping(SLOW_HELPER_WAIT_SEC)

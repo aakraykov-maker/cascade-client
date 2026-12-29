@@ -43,6 +43,7 @@ from engine_helper import (
     request_install_helper,
     retire_other_helper,
     stop_helper_process,
+    subscribe_helper,
     task_definition_current,
     teardown_vpn_session,
     try_run_existing_task,
@@ -196,6 +197,7 @@ class Controller:
         self._stats_hiccups = 0
         self._stats_polled_at = 0.0
         self._watch_busy: set[str] = set()
+        self._helper_event: tuple[float, dict] = (0.0, {})
         self._reconnect_delay_sec = None
         self._show_msg = 0
         self._tray_poll_armed = False
@@ -1158,9 +1160,21 @@ class Controller:
         )
 
     def _arm_watch(self, run_id: int) -> None:
+        self._helper_event = (0.0, {})
+        self._watch_once("subscribe", lambda: subscribe_helper(self._on_helper_event))
         self.sched.after(int(STATS_INTERVAL_SEC * 1000), lambda rid=run_id: self._stats_tick(rid))
         self.sched.after(int(STATUS_INTERVAL_SEC * 1000), lambda rid=run_id: self._status_tick(rid))
         self.sched.after(int(HEALTH_INTERVAL_SEC * 1000), lambda rid=run_id: self._health_tick(rid))
+
+    def _on_helper_event(self, event: dict) -> None:
+        self._helper_event = (time.monotonic(), event)
+
+    def _pushed(self, kind: str) -> dict:
+        at, event = self._helper_event
+        part = event.get(kind)
+        if not at or time.monotonic() - at > STATUS_INTERVAL_SEC or not isinstance(part, dict):
+            return {"ok": False, "error": "helper silent"}
+        return part
 
     def _watch_once(self, kind: str, work) -> None:
         """Run one request of this kind at a time. A busy kind skips the tick."""
@@ -1179,15 +1193,10 @@ class Controller:
     def _stats_tick(self, run_id: int) -> None:
         if not self._connected_watch(run_id):
             return
-
-        def work() -> None:
-            reply = helper_call({"op": "stats"}, timeout=4.0, retry=False)
-            self._post_ui(lambda: self._apply_stats(run_id, reply))
-
         now = time.monotonic()
         if self._window_visible() or now - self._stats_polled_at >= STATS_HIDDEN_INTERVAL_SEC:
             self._stats_polled_at = now
-            self._watch_once("stats", work)
+            self._apply_stats(run_id, self._pushed("stats"))
         try:
             self.sched.after(int(STATS_INTERVAL_SEC * 1000), lambda rid=run_id: self._stats_tick(rid))
         except (ValueError, RuntimeError):
@@ -1221,7 +1230,9 @@ class Controller:
         host, port = self._watch_host, self._watch_port
 
         def work() -> None:
-            reply = helper_call({"op": "status"}, timeout=2.5, retry=False)
+            reply = self._pushed("status")
+            if not reply.get("ok"):
+                subscribe_helper(self._on_helper_event)
             reached = bool(reply.get("ok")) and "running" in reply
             running = bool(reply.get("running")) if reached else None
             # TUN живёт, пока жив движок: медленный helper не повод рвать туннель.
@@ -1276,11 +1287,7 @@ class Controller:
         if not self._connected_watch(run_id):
             return
 
-        def work() -> None:
-            reply = helper_call({"op": "health"}, timeout=3.0, retry=False)
-            self._post_ui(lambda: self._apply_health(run_id, reply))
-
-        self._watch_once("health", work)
+        self._apply_health(run_id, self._pushed("health"))
         try:
             self.sched.after(int(HEALTH_INTERVAL_SEC * 1000), lambda rid=run_id: self._health_tick(rid))
         except (ValueError, RuntimeError):
