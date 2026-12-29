@@ -228,7 +228,7 @@ def _assert_configs() -> None:
             tun = conf["inbounds"][0]
             expect(tun["strict_route"] is False, "strict_route stays false")
             expect("stack" not in tun, "stack is not set")
-            expect(conf["log"]["level"] == "warn", "public log level stays warn")
+            expect(conf["log"]["level"] == "info", "test log level is info")
             expect(conf["route"]["rules"][0].get("action") == "sniff", "sniff is first")
             expect(
                 conf["route"]["rules"][1] == {"port": 53, "action": "hijack-dns"},

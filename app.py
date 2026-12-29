@@ -29,6 +29,7 @@ from engine import (
     VlessProfile,
     _uplink_ipv4,
     ensure_engine,
+    is_hysteria2,
     parse_profile_text,
     probe_server_kind,
     bypass_start_entries,
@@ -836,19 +837,27 @@ class Controller:
         bypass_domains: object,
         bypass_cidrs: object,
     ) -> dict:
-        return helper_call(
-            {
-                "op": "start",
-                "host": profile.host,
-                "port": int(profile.port),
-                "uuid": profile.uuid,
-                "bypass": list(bypass_names),
-                "lan_direct": bool(lan_direct),
-                "bypass_domains": bypass_domains,
-                "bypass_cidrs": bypass_cidrs,
-            },
-            timeout=40.0,
-        )
+        body: dict = {
+            "op": "start",
+            "host": profile.host,
+            "port": int(profile.port),
+            "bypass": list(bypass_names),
+            "lan_direct": bool(lan_direct),
+            "bypass_domains": bypass_domains,
+            "bypass_cidrs": bypass_cidrs,
+        }
+        if is_hysteria2(profile):
+            body["protocol"] = "hysteria2"
+            body["password"] = profile.password
+            body["sni"] = profile.sni
+            body["insecure"] = bool(profile.insecure)
+            body["pinSHA256"] = profile.pin_sha256
+            if profile.obfs:
+                body["obfs"] = profile.obfs
+                body["obfs_password"] = profile.obfs_password
+        else:
+            body["uuid"] = profile.uuid
+        return helper_call(body, timeout=40.0)
 
     def _stop_engine(self) -> None:
         teardown_vpn_session(timeout=20.0)

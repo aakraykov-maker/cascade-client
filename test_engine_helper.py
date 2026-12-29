@@ -203,15 +203,15 @@ def main() -> int:
             session = EngineSession()
             ping = handle_message(session, {"op": "ping", "auth": secret})
             expect(ping.get("ok") is True, "ping ok")
-            expect(ping.get("proto") == 5, "ping proto")
-            expect(HELPER_PROTO == 5, "helper proto constant")
+            expect(ping.get("proto") == 6, "ping proto")
+            expect(HELPER_PROTO == 6, "helper proto constant")
             expect(
-                _ping_is_current({"ok": True, "proto": 4, "version": APP_VERSION}) is False,
+                _ping_is_current({"ok": True, "proto": 5, "version": APP_VERSION}) is False,
                 "stale proto is not current",
             )
             expect(
-                _ping_is_current({"ok": True, "proto": 5, "version": APP_VERSION}) is True,
-                "proto 5 is current",
+                _ping_is_current({"ok": True, "proto": 6, "version": APP_VERSION}) is True,
+                "proto 6 is current",
             )
             expect(ping.get("version") == APP_VERSION, "ping version")
             expect(set(ping) == {"ok", "proto", "version"}, "ping shape")
@@ -417,6 +417,41 @@ def main() -> int:
                 json.dumps(start_config_document(ip_fields), indent=2) == json.dumps(ip_built, indent=2),
                 "plain ip config matches",
             )
+            hy2_pin = "00:" * 31 + "00"
+            hy2_body = _good_start(
+                secret,
+                protocol="hysteria2",
+                password="hy2-unit-auth",
+                sni="example.invalid",
+                insecure=True,
+                pinSHA256=hy2_pin,
+            )
+            hy2_body.pop("uuid")
+            hy2_fields = parse_start_message(hy2_body)
+            expect(not isinstance(hy2_fields, str), "hy2 start fields pass")
+            expect(hy2_fields.protocol == "hysteria2", "hy2 protocol stored")
+            expect(hy2_fields.password == "hy2-unit-auth", "hy2 password stored")
+            expect(hy2_fields.sni == "example.invalid", "hy2 sni stored")
+            expect(hy2_fields.insecure is True, "hy2 insecure stored")
+            expect(hy2_fields.pin_sha256 == hy2_pin, "hy2 pin stored")
+            hy2_doc = start_config_document(hy2_fields)
+            hy2_proxy = next(item for item in hy2_doc["outbounds"] if item.get("tag") == "proxy")
+            expect(hy2_proxy.get("type") == "hysteria2", "hy2 outbound type")
+            expect(hy2_proxy.get("password") == "hy2-unit-auth", "hy2 outbound password")
+            tls = hy2_proxy.get("tls") or {}
+            expect(tls.get("enabled") is True, "hy2 tls enabled")
+            expect(tls.get("server_name") == "example.invalid", "hy2 sni on tls")
+            expect(tls.get("insecure") is True, "hy2 insecure on tls")
+            expect("certificate_public_key_sha256" not in tls, "cert pin is not a public-key hash")
+            expect(hy2_doc["inbounds"][0].get("type") == "tun", "hy2 keeps tun")
+            bad_pin = dict(hy2_body)
+            bad_pin["pinSHA256"] = "not-a-hash"
+            expect(parse_start_message(bad_pin) == ERR_FIELDS, "bad hy2 pin rejected")
+            missing_password = dict(hy2_body)
+            missing_password.pop("password")
+            expect(parse_start_message(missing_password) == ERR_FIELDS, "hy2 without password rejected")
+            vless_insecure = parse_start_message(_good_start(secret, insecure=True))
+            expect(vless_insecure == ERR_FIELDS, "vless rejects insecure")
         finally:
             set_helper_root(None)
     xml = helper_task_xml(r"CASCADE-TEST\user")

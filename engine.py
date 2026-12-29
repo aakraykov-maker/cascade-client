@@ -1,4 +1,4 @@
-"""sing-box sidecar for this cascade: plain VLESS TCP and TUN.
+"""sing-box sidecar for this cascade: plain VLESS TCP, Hysteria2, and TUN.
 
 Binary: official sing-box v1.14.7 windows-amd64 from
 https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-windows-amd64.zip
@@ -66,12 +66,27 @@ def _t(key: str) -> str:
     return t(key, get_language())
 
 
+PROTOCOL_VLESS = "vless"
+PROTOCOL_HY2 = "hysteria2"
+
+
 @dataclass(frozen=True)
 class VlessProfile:
     host: str
     port: int
     uuid: str
     remark: str
+    protocol: str = PROTOCOL_VLESS
+    password: str = ""
+    sni: str = ""
+    insecure: bool = False
+    pin_sha256: str = ""
+    obfs: str = ""
+    obfs_password: str = ""
+
+
+def is_hysteria2(profile: VlessProfile) -> bool:
+    return profile.protocol == PROTOCOL_HY2
 
 
 def app_dir() -> Path:
@@ -102,6 +117,17 @@ def _looks_like_uuid(value: str) -> bool:
     )
 
 
+def _looks_like_pin(value: str) -> bool:
+    compact = value.replace(":", "").replace("-", "").strip()
+    if len(compact) != 64:
+        return False
+    return all(ch in "0123456789abcdefABCDEF" for ch in compact)
+
+
+def _truthy_query(value: str) -> bool:
+    return value.strip().lower() in {"1", "true", "yes"}
+
+
 def _host_value(host: str) -> str:
     return (host or "").strip()
 
@@ -127,6 +153,44 @@ def parse_vless_link(raw: str) -> VlessProfile:
         raise ProfileError(_t("err_tcp"))
     remark = unquote(parsed.fragment or "") or _t("default_name")
     return VlessProfile(host=host, port=int(port), uuid=uid, remark=remark)
+
+
+def parse_hy2_link(raw: str) -> VlessProfile:
+    text = raw.strip()
+    parsed = urlparse(text)
+    if parsed.scheme.lower() not in ("hysteria2", "hy2"):
+        raise ProfileError(_t("err_need_link"))
+    password = unquote(parsed.username or "")
+    host = _host_value(parsed.hostname or "")
+    port = parsed.port or 0
+    if not password or not host or not port:
+        raise ProfileError(_t("err_link_parts"))
+    query = parse_qs(parsed.query)
+    sni = unquote((query.get("sni") or [""])[0])
+    insecure = _truthy_query((query.get("insecure") or ["0"])[0])
+    pin = unquote((query.get("pinSHA256") or query.get("pinsha256") or [""])[0])
+    if pin and not _looks_like_pin(pin):
+        raise ProfileError(_t("err_hy2_pin"))
+    obfs = unquote((query.get("obfs") or [""])[0])
+    obfs_password = unquote((query.get("obfs-password") or [""])[0])
+    if obfs and obfs.lower() != "salamander":
+        raise ProfileError(_t("err_hy2_obfs"))
+    if obfs and not obfs_password:
+        raise ProfileError(_t("err_hy2_obfs"))
+    remark = unquote(parsed.fragment or "") or _t("default_name")
+    return VlessProfile(
+        host=host,
+        port=int(port),
+        uuid="",
+        remark=remark,
+        protocol=PROTOCOL_HY2,
+        password=password,
+        sni=sni,
+        insecure=insecure,
+        pin_sha256=pin,
+        obfs=obfs,
+        obfs_password=obfs_password,
+    )
 
 
 def _vnext_user(outbound: dict) -> tuple[str, int, str]:
@@ -176,8 +240,11 @@ def parse_profile_text(raw: str) -> VlessProfile:
     text = raw.strip()
     if not text:
         raise ProfileError(_t("err_empty"))
-    if text.lower().startswith("vless://"):
+    folded = text.lower()
+    if folded.startswith("vless://"):
         return parse_vless_link(text)
+    if folded.startswith("hysteria2://") or folded.startswith("hy2://"):
+        return parse_hy2_link(text)
     return parse_xray_json(text)
 
 
@@ -1739,6 +1806,48 @@ def singbox_log_level() -> str:
     return "info" if client_log.full_destination_logs() else "warn"
 
 
+def _hy2_tls(profile: VlessProfile) -> dict:
+    # pinSHA256 — хеш сертификата; sing-box 1.14.7 умеет только хеш публичного ключа.
+    tls: dict = {"enabled": True}
+    sni = (profile.sni or "").strip() or (profile.host or "").strip()
+    if sni:
+        tls["server_name"] = sni
+    if profile.insecure:
+        tls["insecure"] = True
+    return tls
+
+
+def _proxy_outbound(profile: VlessProfile, server_cidr: str | None) -> dict:
+    if is_hysteria2(profile):
+        proxy: dict = {
+            "type": "hysteria2",
+            "tag": "proxy",
+            "server": profile.host,
+            "server_port": profile.port,
+            "password": profile.password,
+            "tls": _hy2_tls(profile),
+        }
+        if profile.obfs:
+            proxy["obfs"] = {
+                "type": profile.obfs,
+                "password": profile.obfs_password,
+            }
+        if server_cidr is None:
+            proxy["domain_resolver"] = "local"
+        return proxy
+    proxy = {
+        "type": "vless",
+        "tag": "proxy",
+        "server": profile.host,
+        "server_port": profile.port,
+        "uuid": profile.uuid,
+        "packet_encoding": "xudp",
+    }
+    if server_cidr is None:
+        proxy["domain_resolver"] = "local"
+    return proxy
+
+
 def build_singbox_config(
     profile: VlessProfile,
     bypass_paths: list | None = None,
@@ -1788,16 +1897,7 @@ def build_singbox_config(
     if full_paths:
         # Полный путь: два foo.exe из разных папок не смешиваются.
         rules.append({"process_path": full_paths, "outbound": "direct"})
-    proxy: dict = {
-        "type": "vless",
-        "tag": "proxy",
-        "server": profile.host,
-        "server_port": profile.port,
-        "uuid": profile.uuid,
-        "packet_encoding": "xudp",
-    }
-    if server_cidr is None:
-        proxy["domain_resolver"] = "local"
+    proxy = _proxy_outbound(profile, server_cidr)
     return {
         "log": {"level": singbox_log_level(), "timestamp": True},
         "dns": _dns_document(profile, domains),

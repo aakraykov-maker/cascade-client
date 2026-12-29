@@ -51,6 +51,13 @@ def main() -> int:
     expect(got == DUMMY, "first vless line")
     expect(SECOND not in got, "second line absent")
     expect(first_vless_line("  hello  ") == "hello", "plain fallback")
+    hy2 = "hysteria2://hy2-unit-auth@example.invalid:41821/?insecure=1#mylaptop"
+    expect(first_vless_line(f'note\n{hy2}\n') == hy2, "first hysteria2 line")
+    expect(
+        first_vless_line("hy2://hy2-unit-auth@example.invalid:1#x")
+        == "hy2://hy2-unit-auth@example.invalid:1#x",
+        "hy2 alias line",
+    )
 
     source = Path(__file__).with_name("qt_paste.py").read_text(encoding="utf-8")
     expect("SetWindowLongPtrW" not in source, "source has no SetWindowLongPtrW")

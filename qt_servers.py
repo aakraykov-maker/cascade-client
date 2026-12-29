@@ -74,6 +74,14 @@ def _endpoint(body: object) -> tuple[str, int] | None:
     return host, int(port)
 
 
+def _udp_profile(item: Mapping[str, object]) -> bool:
+    body = item.get("body")
+    if not isinstance(body, str):
+        return False
+    scheme = urlparse(body.strip()).scheme.lower()
+    return scheme in {"hysteria2", "hy2"}
+
+
 def _connected_id(controller: object) -> str:
     """Active profile id while a session is held. Empty when nothing is connected."""
     if getattr(controller, "process", None) is None:
@@ -158,6 +166,8 @@ class ProfileRow(QWidget):
         on_confirm,
         on_keep,
         parent: QWidget | None = None,
+        *,
+        udp: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("profileRow")
@@ -168,12 +178,18 @@ class ProfileRow(QWidget):
         self._pid = pid
         self._on_select = on_select
         self._ms: float | None = None
+        self._udp = bool(udp)
 
         self._name = QLabel(name, self)
         self._name.setObjectName("profileName")
         self._name.setAccessibleName(name)
         self._name.setTextFormat(Qt.TextFormat.PlainText)
         self._name.installEventFilter(self)
+
+        self._udp_mark = QLabel(self)
+        self._udp_mark.setObjectName("profileUdp")
+        self._udp_mark.setTextFormat(Qt.TextFormat.PlainText)
+        self._udp_mark.setVisible(self._udp)
 
         self._dot = LatencyDot(self)
         self._latency = QLabel("", self)
@@ -198,6 +214,7 @@ class ProfileRow(QWidget):
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(8)
         layout.addWidget(self._name, 1)
+        layout.addWidget(self._udp_mark, 0)
         layout.addWidget(self._dot, 0)
         layout.addWidget(self._latency, 0)
         layout.addWidget(self._question, 0)
@@ -222,6 +239,9 @@ class ProfileRow(QWidget):
         self._confirm.setText(t("delete_config"))
         self._keep.setText(t("keep_server"))
         self._question.setText(t("delete_connected"))
+        self._udp_mark.setText(t("protocol_udp"))
+        self._udp_mark.setAccessibleName("protocol_udp")
+        self._udp_mark.setVisible(self._udp)
         self.set_latency(self._ms)
 
     def set_active(self, active: bool) -> None:
@@ -232,6 +252,9 @@ class ProfileRow(QWidget):
         )
         self._name.setStyleSheet(
             f"background-color: transparent; color: {TOKENS['text']}; border: none;"
+        )
+        self._udp_mark.setStyleSheet(
+            f"background-color: transparent; color: {TOKENS['muted']}; border: none;"
         )
         self._latency.setStyleSheet(
             f"background-color: transparent; color: {TOKENS['text']}; border: none;"
@@ -608,6 +631,7 @@ class ServersPage(QWidget):
                 self._on_confirm,
                 self._on_keep,
                 self.profileList,
+                udp=_udp_profile(item),
             )
             active = pid == self._active_id and pid != ""
             row.set_active(active)

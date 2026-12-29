@@ -40,7 +40,10 @@ from engine import (
     ClashMonitor,
     EngineSupervisor,
     ReadinessReason,
+    PROTOCOL_HY2,
+    PROTOCOL_VLESS,
     VlessProfile,
+    _looks_like_pin,
     _looks_like_uuid,
     attach_clash_api,
     build_singbox_config,
@@ -57,7 +60,7 @@ from helper_pipe import Pipe, PipeServer, connect_pipe, owned_by_admin, pipe_exi
 from version import APP_VERSION
 
 LEGACY_HELPER_ADDR = ("127.0.0.1", 41791)
-HELPER_PROTO = 5
+HELPER_PROTO = 6
 EVENT_INTERVAL_SEC = 1.0
 AUTH_TOKEN = "DarkMCascadeEngine"
 TASK_NAME = "DarkMCascadeEngine"
@@ -83,6 +86,12 @@ _START_KEYS = {
     "host",
     "port",
     "uuid",
+    "protocol",
+    "password",
+    "insecure",
+    "pinSHA256",
+    "obfs",
+    "obfs_password",
     "bypass",
     "lan_direct",
     "security",
@@ -96,7 +105,21 @@ _START_KEYS = {
     "bypass_cidrs",
 }
 _PLAIN_SECURITY = {"", "none", "0"}
-_OPTIONAL_LIMITS = {"security": 32, "type": 32, "sni": 253, "fp": 64, "pbk": 128, "sid": 128, "flow": 64}
+_HY2_SECURITY = {"", "none", "0", "tls"}
+_OPTIONAL_LIMITS = {
+    "security": 32,
+    "type": 32,
+    "sni": 253,
+    "fp": 64,
+    "pbk": 128,
+    "sid": 128,
+    "flow": 64,
+    "protocol": 32,
+    "password": 256,
+    "pinSHA256": 128,
+    "obfs": 32,
+    "obfs_password": 256,
+}
 _HOST_RE = re.compile(
     r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
@@ -960,6 +983,26 @@ class StartFields:
     lan_direct: bool
     bypass_domains: list[str]
     bypass_cidrs: list[str]
+    protocol: str = PROTOCOL_VLESS
+    password: str = ""
+    sni: str = ""
+    insecure: bool = False
+    pin_sha256: str = ""
+    obfs: str = ""
+    obfs_password: str = ""
+
+
+def _start_protocol(value: object) -> str | None:
+    if value is None or value == "":
+        return PROTOCOL_VLESS
+    if not isinstance(value, str):
+        return None
+    folded = value.casefold()
+    if folded == PROTOCOL_VLESS:
+        return PROTOCOL_VLESS
+    if folded in {PROTOCOL_HY2, "hy2"}:
+        return PROTOCOL_HY2
+    return None
 
 
 def parse_start_message(message: dict) -> StartFields | str:
@@ -975,11 +1018,12 @@ def parse_start_message(message: dict) -> StartFields | str:
     lan_direct = message.get("lan_direct")
     domains_raw = _required_string_list(message.get("bypass_domains"))
     cidrs_raw = _required_string_list(message.get("bypass_cidrs"))
+    protocol = _start_protocol(message.get("protocol"))
     if host is None:
         return ERR_FIELDS
-    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+    if protocol is None:
         return ERR_FIELDS
-    if not isinstance(uid, str) or not _looks_like_uuid(uid):
+    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
         return ERR_FIELDS
     if not isinstance(bypass, list) or any(not _valid_bypass_entry(item) for item in bypass):
         return ERR_FIELDS
@@ -996,14 +1040,66 @@ def parse_start_message(message: dict) -> StartFields | str:
             return ERR_FIELDS
     security = message.get("security")
     kind = message.get("type")
-    if security is not None and str(security).casefold() not in _PLAIN_SECURITY:
+    hy2 = protocol == PROTOCOL_HY2
+    allowed_security = _HY2_SECURITY if hy2 else _PLAIN_SECURITY
+    if security is not None and str(security).casefold() not in allowed_security:
         return ERR_FIELDS
-    if kind is not None and str(kind).casefold() not in {"", "tcp"}:
+    allowed_type = {"", "udp"} if hy2 else {"", "tcp"}
+    if kind is not None and str(kind).casefold() not in allowed_type:
         return ERR_FIELDS
-    for name in ("sni", "fp", "pbk", "sid", "flow"):
+    extra_names = ("fp", "pbk", "sid", "flow") if hy2 else ("sni", "fp", "pbk", "sid", "flow")
+    for name in extra_names:
         extra = message.get(name)
         if extra:
             return ERR_FIELDS
+    insecure_raw = message.get("insecure")
+    pin = message.get("pinSHA256")
+    password = message.get("password")
+    sni = message.get("sni") if isinstance(message.get("sni"), str) else ""
+    obfs = message.get("obfs") if isinstance(message.get("obfs"), str) else ""
+    obfs_password = message.get("obfs_password") if isinstance(message.get("obfs_password"), str) else ""
+    if hy2:
+        if not isinstance(password, str) or not password:
+            return ERR_FIELDS
+        if uid is None or uid == "":
+            uid = ""
+        elif not isinstance(uid, str) or not _looks_like_uuid(uid):
+            return ERR_FIELDS
+        if insecure_raw is None:
+            insecure = False
+        elif insecure_raw is True:
+            insecure = True
+        elif insecure_raw is False:
+            insecure = False
+        else:
+            return ERR_FIELDS
+        if pin in (None, ""):
+            pin_text = ""
+        elif isinstance(pin, str) and _looks_like_pin(pin):
+            pin_text = pin
+        else:
+            return ERR_FIELDS
+        if obfs and obfs.lower() != "salamander":
+            return ERR_FIELDS
+        if obfs and not obfs_password:
+            return ERR_FIELDS
+        if obfs_password and not obfs:
+            return ERR_FIELDS
+    else:
+        if not isinstance(uid, str) or not _looks_like_uuid(uid):
+            return ERR_FIELDS
+        if password:
+            return ERR_FIELDS
+        if insecure_raw not in (None, False):
+            return ERR_FIELDS
+        insecure = False
+        if pin not in (None, ""):
+            return ERR_FIELDS
+        pin_text = ""
+        if obfs or obfs_password:
+            return ERR_FIELDS
+        sni = ""
+        password = ""
     return StartFields(
         host=host,
         port=port,
@@ -1012,11 +1108,33 @@ def parse_start_message(message: dict) -> StartFields | str:
         lan_direct=lan_direct,
         bypass_domains=domains,
         bypass_cidrs=cidrs,
+        protocol=protocol,
+        password=password or "",
+        sni=sni or "",
+        insecure=insecure,
+        pin_sha256=pin_text,
+        obfs=obfs,
+        obfs_password=obfs_password,
     )
 
 
 def start_config_document(fields: StartFields) -> dict:
-    profile = VlessProfile(host=fields.host, port=fields.port, uuid=fields.uuid, remark="")
+    if fields.protocol == PROTOCOL_HY2:
+        profile = VlessProfile(
+            host=fields.host,
+            port=fields.port,
+            uuid="",
+            remark="",
+            protocol=PROTOCOL_HY2,
+            password=fields.password,
+            sni=fields.sni,
+            insecure=fields.insecure,
+            pin_sha256=fields.pin_sha256,
+            obfs=fields.obfs,
+            obfs_password=fields.obfs_password,
+        )
+    else:
+        profile = VlessProfile(host=fields.host, port=fields.port, uuid=fields.uuid, remark="")
     return build_singbox_config(
         profile,
         fields.bypass,

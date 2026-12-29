@@ -15,7 +15,10 @@ FORBIDDEN_NAMES = {
     "github_token.txt",
 }
 FORBIDDEN_SUFFIXES = {".key", ".env"}
-PROFILE_MARK = re.compile(rb"vless://[0-9a-fA-F]{8}-")
+PROFILE_MARK = re.compile(
+    rb"(?:vless://[0-9a-fA-F]{8}-|(?:hysteria2|hy2)://\S+@)",
+    re.I,
+)
 DUMMY_VLESS = b"vless://00000000-0000-0000-0000-000000000000@"
 
 

@@ -36,7 +36,8 @@ def paste_action(vk: int, *, control: bool, shift: bool) -> str | None:
 def first_vless_line(raw: str) -> str:
     for line in raw.splitlines():
         text = line.strip().strip('"').strip("'")
-        if text.lower().startswith("vless://"):
+        folded = text.lower()
+        if folded.startswith(("vless://", "hysteria2://", "hy2://")):
             return text
     return raw.strip()
 

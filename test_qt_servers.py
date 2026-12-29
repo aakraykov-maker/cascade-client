@@ -452,6 +452,28 @@ def main() -> int:
     got = dialog.accept_link()
     _check(got == first_vless_line(quoted) == DUMMY, f"accept helper returned {got!r}")
     _check(dialog.result() == AddLinkDialog.DialogCode.Accepted, "accept helper did not accept")
+
+    hy2_body = (
+        "hysteria2://00000000-0000-4000-8000-000000000099@example.invalid:41821/"
+        "?insecure=1#mylaptop"
+    )
+    page.render_profiles(
+        [
+            {"id": "v1", "name": "North", "body": NORTH},
+            {"id": "u1", "name": "mylaptop", "body": hy2_body},
+        ],
+        "u1",
+    )
+    app.processEvents()
+    udp_row = _row(page, "u1")
+    tcp_row = _row(page, "v1")
+    _check(udp_row is not None and tcp_row is not None, "udp render missing rows")
+    _check(udp_row.findChild(QLabel, "profileName").text() == "mylaptop", "hy2 name is not the fragment")
+    udp_mark = udp_row.findChild(QLabel, "profileUdp")
+    tcp_mark = tcp_row.findChild(QLabel, "profileUdp")
+    _check(udp_mark is not None and udp_mark.isVisible(), "udp mark hidden")
+    _check(udp_mark.text() == t("protocol_udp"), "udp mark text")
+    _check(tcp_mark is not None and not tcp_mark.isVisible(), "vless row shows udp")
     return 0
 
 

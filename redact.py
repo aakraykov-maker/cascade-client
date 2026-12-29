@@ -8,6 +8,7 @@ _UUID = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
 _VLESS = re.compile(r"vless://\S+", re.I)
+_HY2 = re.compile(r"(?:hysteria2|hy2)://\S+", re.I)
 _PEM_PRIVATE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.DOTALL,
@@ -69,6 +70,7 @@ def redact_secrets(text: str) -> str:
     """Strip keys, links, passwords, tokens, and UUIDs. Leaves IPs and hosts."""
     out = _PEM_PRIVATE.sub("[redacted-key]", text)
     out = _VLESS.sub("vless://[redacted]", out)
+    out = _HY2.sub(lambda match: match.group(0).split("://", 1)[0] + "://[redacted]", out)
     out = _SECRET_FIELD.sub(r"\1[redacted]", out)
     out = _BEARER.sub("Bearer [redacted]", out)
     out = _UUID.sub("[redacted-id]", out)

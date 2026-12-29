@@ -35,6 +35,16 @@ def main() -> int:
             pass
         else:
             raise SystemExit("fail: settings.json must be refused")
+        (src / "settings.json").unlink()
+        (src / "_internal" / "leak.txt").write_bytes(
+            b"hysteria2://hy2-unit-auth@203.0.113.10:41821/?insecure=1#x"
+        )
+        try:
+            pack_payload(src, dest)
+        except SystemExit:
+            pass
+        else:
+            raise SystemExit("fail: hysteria2 link must be refused")
     print("pack payload tests ok")
     return 0
 

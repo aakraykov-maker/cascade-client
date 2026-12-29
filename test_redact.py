@@ -28,6 +28,13 @@ def main() -> int:
     out = redact_text(sample)
     expect("00000000" not in out, "uuid masked")
     expect("vless://[redacted]" in out, "vless masked")
+    hy2_out = redact_text(
+        "hysteria2://hy2-unit-auth@203.0.113.10:41821/?insecure=1 "
+        "hy2://hy2-unit-auth@203.0.113.10:1"
+    )
+    expect("hy2-unit-auth" not in hy2_out, "hy2 password masked")
+    expect("hysteria2://[redacted]" in hy2_out, "hysteria2 masked")
+    expect("hy2://[redacted]" in hy2_out, "hy2 alias masked")
     expect("203.0.113.10" not in out, "ipv4 masked")
     expect("2001:db8::1" not in out, "ipv6 masked")
     expect("[redacted-id]" in out, "uuid placeholder")
