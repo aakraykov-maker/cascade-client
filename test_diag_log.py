@@ -49,17 +49,19 @@ def _read_log(root: Path, name: str) -> str:
 
 
 def _assert_version_gate() -> None:
-    expect(APP_VERSION == "0.1.5releasetest.5", "APP_VERSION is the test build")
-    expect(is_test_version(APP_VERSION), "test APP_VERSION is a test version")
+    expect(APP_VERSION == "0.1.6release", "APP_VERSION is the public build")
+    expect(not is_test_version(APP_VERSION), "public APP_VERSION is not a test version")
     expect(not is_test_version("0.1.2release"), "0.1.2release is not a test version")
     expect(not is_test_version("0.1.3release"), "0.1.3release is not a test version")
     expect(not is_test_version("0.1.4release"), "0.1.4release is not a test version")
     expect(not is_test_version("0.1.5release"), "0.1.5release is not a test version")
+    expect(not is_test_version("0.1.6release"), "0.1.6release is not a test version")
     expect(is_test_version("0.1.2releasetest.1"), "0.1.2releasetest.1 stays a test version")
     expect(is_test_version("0.1.3releasetest.6"), "0.1.3releasetest.6 stays a test version")
     expect(is_test_version("0.1.4releasetest.3"), "0.1.4releasetest.3 stays a test version")
-    expect(full_destination_logs(), "test APP_VERSION turns full destination logs on")
-    expect(singbox_log_level() == "info", "test APP_VERSION raises sing-box log detail")
+    expect(is_test_version("0.1.5releasetest.5"), "0.1.5releasetest.5 stays a test version")
+    expect(not full_destination_logs(), "public APP_VERSION keeps full destination logs off")
+    expect(singbox_log_level() == "warn", "public APP_VERSION keeps sing-box log at warn")
     conf = build_singbox_config(
         VlessProfile(
             host="example.invalid",
@@ -69,7 +71,7 @@ def _assert_version_gate() -> None:
         ),
         [],
     )
-    expect(conf["log"]["level"] == "info", "test config log level is info")
+    expect(conf["log"]["level"] == "warn", "public config log level stays warn")
     with patch.object(client_log.version, "APP_VERSION", "0.1.2release"):
         expect(not is_test_version("0.1.2release"), "stable string stays not a test version")
         expect(not full_destination_logs(), "stable APP_VERSION keeps redacted logs")
@@ -126,8 +128,8 @@ def _assert_version_gate() -> None:
     with patch.object(client_log.version, "APP_VERSION", "0.1.4releasetest.3"):
         expect(full_destination_logs(), "test APP_VERSION still turns full destination logs on")
         expect(singbox_log_level() == "info", "test APP_VERSION still raises sing-box log detail")
-    expect(full_destination_logs(), "APP_VERSION patch does not stick")
-    expect(singbox_log_level() == "info", "test log level returns after the patch")
+    expect(not full_destination_logs(), "APP_VERSION patch does not stick")
+    expect(singbox_log_level() == "warn", "public log level returns after the patch")
 
 
 def _assert_redaction_modes() -> None:
@@ -165,11 +167,13 @@ def _assert_redaction_modes() -> None:
         expect("[redacted-ip]" in public, "0.1.5release ip placeholder")
         expect("sample-pass" not in public, "0.1.5release still strips password")
         expect("vless://[redacted]" in public, "0.1.5release still strips vless")
-    current = redact_log_text(_SAMPLE)
-    expect(_HOST in current, "current test build keeps host")
-    expect(_IP in current, "current test build keeps ip")
-    expect("sample-pass" not in current, "current test build still strips password")
-    expect("vless://[redacted]" in current, "current test build still strips vless")
+    public = redact_log_text(_SAMPLE)
+    expect(_HOST not in public, "public mode redacts host")
+    expect(_IP not in public, "public mode redacts ip")
+    expect("[redacted-host]" in public, "public host placeholder")
+    expect("[redacted-ip]" in public, "public ip placeholder")
+    expect("sample-pass" not in public, "public mode still strips password")
+    expect("vless://[redacted]" in public, "public mode still strips vless")
     with patch.object(client_log.version, "APP_VERSION", "0.1.4releasetest.3"):
         opened = redact_log_text(_SAMPLE)
         expect(_HOST in opened, "test mode keeps host")
