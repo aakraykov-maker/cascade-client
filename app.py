@@ -1391,9 +1391,21 @@ class Controller:
             return
         self._taskbar_min = False
 
+    def _hide_ui_for_quit(self) -> None:
+        try:
+            self.root.withdraw()
+        except (ValueError, RuntimeError):
+            pass
+        tray = getattr(self.root, "_qt_tray", None)
+        if tray is not None:
+            try:
+                tray.hide()
+            except (RuntimeError, ValueError):
+                pass
+        self._destroy_tray_hwnd()
+
     def _shutdown_helper_and_tunnel(self) -> None:
-        teardown_vpn_session(timeout=20.0)
-        stop_helper_process(timeout=12.0)
+        stop_helper_process(timeout=25.0)
 
     def _request_stop_and_destroy(self) -> None:
         if self._destroy_posted:
@@ -1405,6 +1417,7 @@ class Controller:
         self.process = None
         self._after_disconnect = None
         self.link.pending = None
+        self._hide_ui_for_quit()
 
         def work() -> None:
             try:

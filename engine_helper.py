@@ -56,7 +56,7 @@ from engine import (
     tun_adapter_present,
     wait_until_ready,
 )
-from helper_pipe import Pipe, PipeServer, connect_pipe, owned_by_admin, pipe_exists, pipe_name, server_pid
+from helper_pipe import Pipe, PipeServer, client_pid, connect_pipe, owned_by_admin, pipe_exists, pipe_name, server_pid
 from version import APP_VERSION
 
 LEGACY_HELPER_ADDR = ("127.0.0.1", 41791)
@@ -576,19 +576,22 @@ def _legacy_helper_open(timeout: float = 0.4) -> bool:
 
 def _quit_legacy_helper(timeout: float = 4.0) -> None:
     """Ask a pre-pipe helper on TCP 41791 to exit."""
-    for auth in _auths_for("quit"):
+    auths = [auth for auth in (read_install_secret() or "", AUTH_TOKEN) if auth]
+    for auth in auths:
         try:
             with socket.create_connection(LEGACY_HELPER_ADDR, timeout=timeout) as sock:
                 sock.sendall(json.dumps({"op": "quit", "auth": auth}).encode("utf-8") + b"\n")
                 reply = json.loads(sock.recv(4096).split(b"\n", 1)[0] or b"{}")
         except (OSError, ValueError):
-            return
+            continue
         if isinstance(reply, dict) and reply.get("error") != "denied":
             return
 
 
 def helper_port_open(timeout: float = 0.4) -> bool:
-    return pipe_exists(helper_pipe_name()) or _legacy_helper_open(timeout)
+    if pipe_exists(helper_pipe_name()):
+        return True
+    return _legacy_helper_open(timeout)
 
 
 def wait_for_helper(timeout: float = READY_WAIT_SEC) -> bool:
@@ -775,10 +778,14 @@ class EngineSession:
         self._lock = threading.Lock()
         self.monitor: ClashMonitor | None = None
         self.clean = False
+        self.server: PipeServer | None = None
 
     def request_exit(self) -> None:
         with self._lock:
             self.exit_serve = True
+            server = self.server
+        if server is not None:
+            server.close()
         self.stop()
 
     def start(self, config_path: Path) -> HelperStart:
@@ -910,10 +917,7 @@ def _same_secret(given: str, expected: str) -> bool:
 
 
 def _authorized(message: dict) -> bool:
-    op = str(message.get("op") or "")
     given = str(message.get("auth") or "")
-    if op in {"quit", "stop"} and _same_secret(given, AUTH_TOKEN):
-        return True
     return _same_secret(given, read_install_secret() or "")
 
 
@@ -1533,6 +1537,9 @@ def _answer(session: EngineSession, conn: Pipe, key: object, body: object) -> No
 
 
 def _serve_conn(session: EngineSession, conn: Pipe) -> None:
+    if not _pipe_client_allowed(client_pid(conn)):
+        conn.close()
+        return
     closed = threading.Event()
     pushing = False
     try:
@@ -1581,6 +1588,7 @@ def serve() -> int:
     except OSError as exc:
         helper_logger().warning("helper pipe unavailable %s", exc)
         return 0 if helper_is_current() else 1
+    session.server = server
     stop_engine_images()
     clear_port53_block()
     clear_ipv6_block()
@@ -1641,6 +1649,16 @@ def _norm_image_path(path: str) -> str:
 
 def helper_image_path() -> str:
     return _norm_image_path(helper_command()[0])
+
+
+def _pipe_client_allowed(pid: int) -> bool:
+    """Same Cascade image as this helper. From source: this interpreter."""
+    if pid <= 0:
+        return False
+    image = _process_image_path(pid)
+    if not image:
+        return False
+    return _norm_image_path(image) == helper_image_path()
 
 
 def _process_image_path(pid: int) -> str:
@@ -1760,13 +1778,11 @@ def _terminate_pid(pid: int) -> None:
         kernel32.CloseHandle(handle)
 
 
-def stop_helper_process(*, timeout: float = 12.0) -> dict:
-    """Stop the tunnel, then exit the helper process so install files are not held."""
-    if _legacy_helper_open():
-        _quit_legacy_helper(min(4.0, timeout))
+def stop_helper_process(*, timeout: float = 25.0) -> dict:
+    """Ask the helper to exit after tunnel cleanup. Kill leftovers so install files are not held."""
+    if not pipe_exists(helper_pipe_name()) and _legacy_helper_open():
+        _quit_legacy_helper(timeout)
     reply = helper_call({"op": "quit"}, timeout=timeout, retry=False)
-    if not reply.get("ok"):
-        helper_call({"op": "stop"}, timeout=min(8.0, timeout), retry=False)
     end_helper_task()
     me = os.getpid()
     for pid in _helper_pids():
@@ -1779,10 +1795,10 @@ def stop_helper_process(*, timeout: float = 12.0) -> dict:
 def wait_for_helper_gone(timeout: float) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if not helper_port_open(0.3):
+        if not helper_port_open(0.05) and not _helper_pids():
             return True
-        time.sleep(0.2)
-    return not helper_port_open(0.3)
+        time.sleep(0.05)
+    return not helper_port_open(0.05) and not _helper_pids()
 
 
 def _await_helper_ping(timeout: float) -> dict | None:
@@ -1805,7 +1821,7 @@ def _await_helper_ping(timeout: float) -> dict | None:
 
 def retire_other_helper() -> bool:
     """Quit a helper whose proto or version is not this build. True when a slow current helper answered."""
-    if _legacy_helper_open():
+    if not pipe_exists(helper_pipe_name()) and _legacy_helper_open():
         _quit_legacy_helper()
         end_helper_task()
         wait_for_helper_gone(4.0)
@@ -1826,13 +1842,8 @@ def recover_stale_path(*, timeout: float = 8.0) -> dict:
     return helper_call({"op": "recover"}, timeout=timeout, retry=False)
 
 
-def _auths_for(op: str) -> list[str]:
-    secret = read_install_secret() or ""
-    if op in {"quit", "stop"}:
-        if secret:
-            return [secret, AUTH_TOKEN]
-        return [AUTH_TOKEN]
-    return [secret]
+def _auths_for(_op: str) -> list[str]:
+    return [read_install_secret() or ""]
 
 
 def helper_call(payload: dict, timeout: float = 60.0, *, retry: bool = True) -> dict:

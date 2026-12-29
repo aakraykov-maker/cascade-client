@@ -18,7 +18,7 @@ def main(argv: list[str] | None = None) -> int:
         return serve()
     if "--stop-helper" in args:
         teardown_vpn_session(timeout=20.0)
-        stop_helper_process(timeout=12.0)
+        stop_helper_process(timeout=25.0)
         return 0
     if "--install-helper" in args:
         return install_helper_elevated()

@@ -259,7 +259,11 @@ def stop_image_pids(exe: Path) -> None:
 
 def unlock_install_exe(install_dir: Path) -> None:
     """Stop leftover install-dir Cascade.exe (helper) so the new files can replace it."""
-    stop_image_pids(Path(install_dir) / "Cascade.exe")
+    exe = Path(install_dir) / "Cascade.exe"
+    stop_image_pids(exe)
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline and pids_for_image(exe):
+        time.sleep(0.05)
 
 
 def _finish_install(

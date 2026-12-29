@@ -27,6 +27,9 @@ _k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, c
 _k32.CreateFileW.restype = wintypes.HANDLE
 _k32.GetCurrentProcess.restype = wintypes.HANDLE
 _k32.GetNamedPipeServerProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)]
+_k32.GetNamedPipeClientProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)]
+_k32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+_k32.CancelIoEx.restype = wintypes.BOOL
 _k32.LocalFree.argtypes = [ctypes.c_void_p]
 _adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
 _adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
@@ -71,9 +74,11 @@ def pipe_name() -> str:
     return rf"\\.\pipe\DarkMCascade-{current_user_sid()}"
 
 
-def pipe_sddl(sid: str) -> str:
-    # Средний уровень целостности нужен, чтобы обычный GUI мог писать в канал повышенного helper.
-    return f"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})S:(ML;;NW;;;ME)"
+def pipe_sddl(sid: str, *, create_instance: bool = False) -> str:
+    # Пользователю — connect/read/write без FILE_CREATE_PIPE_INSTANCE; SY/BA создают экземпляры.
+    # Средний IL, чтобы обычный GUI мог писать в канал повышенного helper.
+    rights = "0x12019f" if create_instance else "0x12019b"
+    return f"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{rights};;;{sid})S:(ML;;NW;;;ME)"
 
 
 class Pipe:
@@ -102,20 +107,26 @@ class Pipe:
         return data
 
     def close(self) -> None:
-        self._conn.close()
+        try:
+            self._conn.close()
+        except OSError:
+            pass
 
 
 class PipeServer:
     def __init__(self, name: str, limit: int) -> None:
         self.name = name
         self._limit = limit
-        sddl = pipe_sddl(current_user_sid())
+        sid = current_user_sid()
+        sddl = pipe_sddl(sid)
         self._closed = False
+        self._lock = threading.Lock()
         try:
             self._use_sddl("O:BA" + sddl)
             self._pending: int | None = self._new(first=True)
         except OSError:
-            self._use_sddl(sddl)
+            # Без повышения нет ACE BA: нужен FILE_CREATE_PIPE_INSTANCE на SID пользователя.
+            self._use_sddl(pipe_sddl(sid, create_instance=True))
             self._pending = self._new(first=True)
 
     def _use_sddl(self, sddl: str) -> None:
@@ -132,30 +143,67 @@ class PipeServer:
         return handle
 
     def accept(self, timeout: float = 1.0) -> Pipe | None:
+        if self._closed:
+            return None
         if self._pending is None:
             raise OSError("pipe server closed")
         handle = self._pending
         try:
             ov = _winapi.ConnectNamedPipe(handle, overlapped=True)
         except OSError as exc:
-            if exc.winerror != _winapi.ERROR_NO_DATA:
-                raise
+            if self._closed or exc.winerror == _winapi.ERROR_NO_DATA:
+                return None
+            raise
         else:
             if _winapi.WaitForSingleObject(ov.event, int(timeout * 1000)) != _winapi.WAIT_OBJECT_0:
-                ov.cancel()
-            _, err = ov.GetOverlappedResult(True)
-            if err == _winapi.ERROR_OPERATION_ABORTED:
+                try:
+                    ov.cancel()
+                except OSError:
+                    pass
+            try:
+                _, err = ov.GetOverlappedResult(True)
+            except OSError:
+                return None
+            if err == _winapi.ERROR_OPERATION_ABORTED or self._closed:
                 return None
             if err:
                 raise ctypes.WinError(err)
-        self._pending = None if self._closed else self._new()
-        return Pipe(handle, self._limit)
+        with self._lock:
+            if self._closed:
+                if self._pending is handle:
+                    self._pending = None
+                    try:
+                        _winapi.CloseHandle(handle)
+                    except OSError:
+                        pass
+                return None
+            self._pending = None
+            try:
+                self._pending = self._new()
+            except OSError:
+                try:
+                    _winapi.CloseHandle(handle)
+                except OSError:
+                    pass
+                if self._closed:
+                    return None
+                raise
+            return Pipe(handle, self._limit)
 
     def close(self) -> None:
-        self._closed = True
-        if self._pending is not None:
-            _winapi.CloseHandle(self._pending)
+        with self._lock:
+            self._closed = True
+            pending = self._pending
             self._pending = None
+        if pending is not None:
+            try:
+                _k32.CancelIoEx(pending, None)
+            except OSError:
+                pass
+            try:
+                _winapi.CloseHandle(pending)
+            except OSError:
+                pass
 
 
 def pipe_exists(name: str) -> bool:
@@ -202,5 +250,12 @@ def owned_by_admin(pipe: Pipe) -> bool:
 def server_pid(pipe: Pipe) -> int:
     pid = wintypes.ULONG()
     if not _k32.GetNamedPipeServerProcessId(pipe.handle, ctypes.byref(pid)):
+        return 0
+    return int(pid.value)
+
+
+def client_pid(pipe: Pipe) -> int:
+    pid = wintypes.ULONG()
+    if not _k32.GetNamedPipeClientProcessId(pipe.handle, ctypes.byref(pid)):
         return 0
     return int(pid.value)

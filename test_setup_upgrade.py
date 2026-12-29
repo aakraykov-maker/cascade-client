@@ -193,6 +193,8 @@ def test_decide_actions() -> None:
     expect("CASCADE_SETUP_TEST" in src, "tests skip process stop")
     expect("def stop_installed_helper" in src, "setup stops leftover helper")
     expect("list_engine_pids" in src, "setup stops leftover sing-box")
+    expect("connect_pipe" not in src, "setup does not talk on the helper pipe")
+    expect("list_cascade_exe_pids" in src[src.find("def stop_installed_helper") :], "elevated setup ends the helper process")
     expect('_helper_op("stop")' in src, "setup drops tunnel before helper end")
     expect('_helper_op("quit")' in src, "setup asks helper process to exit")
     expect(

@@ -10,6 +10,7 @@ MUTEX_NAME = "Local\\DarkM.CascadeClient.GUI"
 SHOW_MESSAGE = "DarkM.CascadeClient.Show"
 TRAY_CLASS = "CascadeClientTrayWnd"
 AFTER_UPDATE_WAIT_SEC = 10.0
+SHUTDOWN_WAIT_SEC = 30.0
 
 _ERROR_ALREADY_EXISTS = 183
 _RETRY_PAUSE_SEC = 0.05
@@ -24,16 +25,28 @@ def register_show_message() -> int:
 
 def claim_gui_mutex(*, after_update: bool) -> int:
     """Owned mutex handle, or 0 after the running GUI was asked to show."""
-    deadline = time.monotonic() + (AFTER_UPDATE_WAIT_SEC if after_update else 0.0)
-    while True:
+    handle = _create_mutex(MUTEX_NAME)
+    if handle:
+        return handle
+    wait_sec = AFTER_UPDATE_WAIT_SEC if after_update else 0.0
+    if not _tray_window_exists():
+        wait_sec = max(wait_sec, SHUTDOWN_WAIT_SEC)
+    deadline = time.monotonic() + wait_sec
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        time.sleep(min(_RETRY_PAUSE_SEC, max(0.0, remaining)))
         handle = _create_mutex(MUTEX_NAME)
         if handle:
             return handle
-        if not after_update or time.monotonic() >= deadline:
-            _signal_existing(TRAY_CLASS)
-            return 0
-        remaining = deadline - time.monotonic()
-        time.sleep(min(_RETRY_PAUSE_SEC, max(0.0, remaining)))
+    _signal_existing(TRAY_CLASS)
+    return 0
+
+
+def _tray_window_exists() -> bool:
+    user32 = ctypes.windll.user32
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    return bool(user32.FindWindowW(TRAY_CLASS, None))
 
 
 def _create_mutex(name: str) -> int:

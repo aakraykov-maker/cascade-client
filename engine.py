@@ -1373,11 +1373,11 @@ class EngineSupervisor:
             _close_handle(job)
         waiter = self._waiter
         if waiter is not None and waiter is not threading.current_thread():
-            waiter.join(timeout=8)
+            waiter.join(timeout=1)
         handle = self.process_handle
         if handle and self.alive():
             _k32.TerminateProcess(handle, 1)
-            _k32.WaitForSingleObject(handle, 3000)
+            _k32.WaitForSingleObject(handle, 1000)
             self.alive()
         if handle:
             _close_handle(handle)
@@ -1782,11 +1782,6 @@ def _uninstall_wintun_devnode(name: str) -> None:
 
 def _drop_named_tun(name: str) -> tuple[tuple[str, ...], ...]:
     commands = leftover_tun_commands(name)
-    if not tun_name_reserved(name):
-        return ()
-    deadline = time.monotonic() + 1.5
-    while time.monotonic() < deadline and tun_name_reserved(name):
-        time.sleep(0.05)
     if not tun_name_reserved(name):
         return ()
     if tun_adapter_present(name):

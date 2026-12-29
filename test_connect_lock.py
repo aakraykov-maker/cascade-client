@@ -71,6 +71,7 @@ def main() -> int:
     expect("wait_for_pid(parent_pid)" in updater_src, "frozen apply waits for old UI")
     expect("def unlock_install_exe" in updater_src, "apply unlocks leftover helper exe")
     expect("unlock_install_exe(install_dir)" in updater_src, "unlock before copy")
+    expect("pids_for_image(exe)" in updater_src, "updater waits until helper pids are gone")
     helper_src = ROOT.joinpath("engine_helper.py").read_text(encoding="utf-8")
     expect("stop_engine_images" in helper_src, "close still clears leftover sing-box")
 

@@ -160,6 +160,10 @@ def main() -> int:
         )
     if not any(tun_name_reserved(name) for name in drop_names):
         expect(drop_leftover_tun(apply=True) == (), "nothing reserved skips cleanup")
+    engine_src = Path(__file__).with_name("engine.py").read_text(encoding="utf-8")
+    drop_src = engine_src[engine_src.find("def _drop_named_tun") : engine_src.find("def drop_leftover_tun")]
+    expect("1.5" not in drop_src, "no fixed 1.5s leftover wait")
+    expect("_uninstall_wintun_devnode" in drop_src, "leftover wintun device is still uninstalled")
     expect(idle["log"]["level"] == "info", "test log level is info")
     with patch.object(client_log.version, "APP_VERSION", "0.1.2release"):
         stable = build_singbox_config(_sample(), [])

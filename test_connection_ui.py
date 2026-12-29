@@ -95,7 +95,7 @@ def _hold_stop(gate: threading.Event) -> None:
         return {"ok": True}
 
     appmod.teardown_vpn_session = hold_stop  # type: ignore[assignment]
-    appmod.stop_helper_process = lambda **_kwargs: {"ok": True}  # type: ignore[assignment]
+    appmod.stop_helper_process = hold_stop  # type: ignore[assignment]
 
 
 def _assert_tray_during_connect() -> None:
@@ -169,10 +169,27 @@ def _assert_quit_does_not_block() -> None:
     gate = threading.Event()
     _hold_stop(gate)
     host, app = _controller()
+    host.widget.show()
+    host._state = "normal"
+
+    class _Tray:
+        def __init__(self) -> None:
+            self.visible = True
+
+        def hide(self) -> None:
+            self.visible = False
+
+        def isVisible(self) -> bool:
+            return self.visible
+
+    tray = _Tray()
+    host._qt_tray = tray
     started = time.monotonic()
     app._quit_from_tray()
     elapsed = time.monotonic() - started
     expect(elapsed < 0.5, "quit returns before teardown finishes")
+    expect(not host.widget.isVisible(), "window hides immediately")
+    expect(not tray.isVisible(), "tray hides immediately")
     expect(_alive(host), "window stays up while teardown runs")
     gate.set()
     _pump(lambda: not _alive(host))

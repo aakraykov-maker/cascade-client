@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -32,6 +33,21 @@ def _assert_pipe() -> None:
     sid = helper_pipe.current_user_sid()
     sddl = helper_pipe.pipe_sddl(sid)
     expect(sid in sddl and "WD" not in sddl and "AN" not in sddl, "pipe is limited to this user")
+    expect(f"GA;;;{sid}" not in sddl, "user ace is not generic all")
+    expect(f"0x12019b;;;{sid}" in sddl, "user ace is connect and read/write")
+    expect("S:(ML;;NW;;;ME)" in sddl, "medium integrity can write to the elevated pipe")
+    expect(eh._pipe_client_allowed(os.getpid()), "this interpreter may use the pipe")
+    foreign = subprocess.Popen(
+        ["cmd.exe", "/c", "ping -n 8 127.0.0.1 >nul"],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        expect(not eh._pipe_client_allowed(foreign.pid), "cmd.exe is not cascade")
+        with patch.object(eh, "_process_image_path", return_value=r"C:\Temp\CascadeSetup.exe"):
+            expect(not eh._pipe_client_allowed(foreign.pid), "CascadeSetup.exe name is not trusted")
+    finally:
+        foreign.kill()
+        foreign.wait(timeout=5)
     server = helper_pipe.PipeServer(eh.helper_pipe_name(), eh.MAX_MESSAGE_BYTES)
     session = eh.EngineSession()
     done = threading.Event()
@@ -40,10 +56,10 @@ def _assert_pipe() -> None:
     try:
         expect(eh.helper_is_current(), "ping over the pipe")
         eh._channel.close()
-        with patch.object(eh, "owned_by_admin", return_value=True), patch.object(eh, "_process_image_path", return_value=""):
+        with patch.object(eh, "owned_by_admin", return_value=True):
             expect(eh.helper_is_current(), "elevated helper pipe is trusted without its image path")
         eh._channel.close()
-        with patch.object(eh, "owned_by_admin", return_value=False), patch.object(eh, "_process_image_path", return_value=""):
+        with patch.object(eh, "owned_by_admin", return_value=False), patch.object(eh, "server_pid", return_value=0):
             expect(not eh.helper_is_current(), "unknown pipe owner is refused")
         expect(eh.helper_is_current(), "ping again")
         channel = eh._channel
@@ -70,6 +86,7 @@ def _assert_pipe() -> None:
             eh._channel.close()
         done.set()
         worker.join(2.0)
+    expect("GetNamedPipeClientProcessId" in Path(helper_pipe.__file__).read_text(encoding="utf-8"), "pipe records the client pid")
     expect(not helper_pipe.pipe_exists(eh.helper_pipe_name()), "pipe is gone after shutdown")
     expect(not eh.helper_is_current(0.3), "missing helper is not current")
 
@@ -112,6 +129,27 @@ def _assert_legacy_replaced(version: str) -> None:
         expect(not eh.helper_port_open(), "old helper is gone")
 
 
+def _assert_quit_unblocks_accept() -> None:
+    server = helper_pipe.PipeServer(eh.helper_pipe_name(), eh.MAX_MESSAGE_BYTES)
+    session = eh.EngineSession()
+    session.server = server
+    done = threading.Event()
+    started = time.monotonic()
+
+    def waiter() -> None:
+        server.accept(5.0)
+        done.set()
+
+    worker = threading.Thread(target=waiter, daemon=True)
+    worker.start()
+    time.sleep(0.05)
+    with patch.object(eh.EngineSession, "stop"):
+        session.request_exit()
+    expect(done.wait(1.0), "request_exit unblocks pipe accept")
+    expect(time.monotonic() - started < 1.5, "accept did not wait the full timeout")
+    worker.join(1.0)
+
+
 def main() -> int:
     with TemporaryDirectory(prefix="cascade-pipe-") as raw:
         root = Path(raw)
@@ -121,6 +159,7 @@ def main() -> int:
         try:
             with patch.object(eh, "LEGACY_HELPER_ADDR", ("127.0.0.1", 9)), patch.object(eh, "EVENT_INTERVAL_SEC", 0.1):
                 _assert_pipe()
+                _assert_quit_unblocks_accept()
             for version in ("0.1.5release", "0.1.5releasetest.3"):
                 _assert_legacy_replaced(version)
         finally:

@@ -178,6 +178,7 @@ def test_names_and_untouched_modules() -> None:
     expect(gui_instance.SHOW_MESSAGE == "DarkM.CascadeClient.Show", "show message")
     expect(gui_instance.TRAY_CLASS == "CascadeClientTrayWnd", "tray class")
     expect(gui_instance.AFTER_UPDATE_WAIT_SEC == 10.0, "after-update wait")
+    expect(gui_instance.SHUTDOWN_WAIT_SEC == 30.0, "shutdown relaunch wait")
     gui_src = ROOT.joinpath("gui_main.py").read_text(encoding="utf-8")
     expect(gui_src.count("claim_gui_mutex") == 2, "mutex only on the gui entry")
     app_src = ROOT.joinpath("app.py").read_text(encoding="utf-8")
@@ -216,7 +217,7 @@ def test_entries_skip_mutex() -> None:
         helper_main.serve = lambda: 31
         helper_main.install_helper_elevated = lambda: 32
         helper_main.teardown_vpn_session = lambda timeout=20.0: hits.append(("teardown", timeout))
-        helper_main.stop_helper_process = lambda timeout=12.0: hits.append(("stop", timeout))
+        helper_main.stop_helper_process = lambda timeout=25.0: hits.append(("stop", timeout))
         updater_main.apply_main = lambda argv=None: 34
 
         sys.argv = ["Cascade.exe", "--engine-helper"]
@@ -225,7 +226,7 @@ def test_entries_skip_mutex() -> None:
         expect(helper_main.main() == 32, "install-helper")
         sys.argv = ["Cascade.exe", "--stop-helper"]
         expect(helper_main.main() == 0, "stop-helper")
-        expect(hits == [("teardown", 20.0), ("stop", 12.0)], "stop-helper stubs")
+        expect(hits == [("teardown", 20.0), ("stop", 25.0)], "stop-helper stubs")
         sys.argv = ["Cascade.exe", "--apply-payload", "zip"]
         expect(updater_main.main() == 34, "apply-payload")
         sys.argv = ["Cascade.exe", "--apply-extracted", "dir"]
@@ -335,6 +336,39 @@ def test_after_update_retries() -> None:
         gui_instance.TRAY_CLASS = saved_class
 
 
+def test_relaunch_waits_when_tray_gone() -> None:
+    saved_mutex, saved_class, mutex_name, tray_class = _use_private_names("QuitWait")
+    gui_instance.MUTEX_NAME = mutex_name
+    gui_instance.TRAY_CLASS = tray_class
+    first = 0
+    second = 0
+    released = threading.Event()
+    try:
+        first = gui_instance.claim_gui_mutex(after_update=False)
+        expect(first != 0, "holder owns the mutex")
+        expect(not gui_instance._tray_window_exists(), "no tray means shutdown wait")
+
+        def drop() -> None:
+            time.sleep(0.2)
+            _close_handle(first)
+            released.set()
+
+        threading.Thread(target=drop, daemon=True).start()
+        started = time.monotonic()
+        second = gui_instance.claim_gui_mutex(after_update=False)
+        elapsed = time.monotonic() - started
+        expect(second != 0, "relaunch took the mutex once the quitting instance exited")
+        expect(elapsed >= 0.1, "relaunch retried instead of returning immediately")
+        expect(elapsed < gui_instance.SHUTDOWN_WAIT_SEC, "relaunch did not burn the whole window")
+    finally:
+        if second:
+            _close_handle(second)
+        if first and not released.is_set():
+            _close_handle(first)
+        gui_instance.MUTEX_NAME = saved_mutex
+        gui_instance.TRAY_CLASS = saved_class
+
+
 def _controller_with_show_window():
     store.save_settings = lambda _settings: None  # type: ignore[assignment]
     qt_ui.save_settings = store.save_settings  # type: ignore[assignment]
@@ -379,6 +413,7 @@ def main() -> int:
     test_main_second_instance_exits_0()
     test_second_instance_posts_show()
     test_after_update_retries()
+    test_relaunch_waits_when_tray_gone()
     test_wndproc_sets_show_only()
     print("gui instance tests ok")
     return 0
