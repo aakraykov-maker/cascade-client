@@ -164,7 +164,7 @@ def main() -> int:
     drop_src = engine_src[engine_src.find("def _drop_named_tun") : engine_src.find("def drop_leftover_tun")]
     expect("1.5" not in drop_src, "no fixed 1.5s leftover wait")
     expect("_uninstall_wintun_devnode" in drop_src, "leftover wintun device is still uninstalled")
-    expect(idle["log"]["level"] == "info", "test log level is info")
+    expect(idle["log"]["level"] == "warn", "public log level stays warn")
     with patch.object(client_log.version, "APP_VERSION", "0.1.2release"):
         stable = build_singbox_config(_sample(), [])
         expect(stable["log"]["level"] == "warn", "stable log level stays warn")
@@ -180,6 +180,9 @@ def main() -> int:
     with patch.object(client_log.version, "APP_VERSION", "0.1.6release"):
         current = build_singbox_config(_sample(), [])
         expect(current["log"]["level"] == "warn", "0.1.6release log level stays warn")
+    with patch.object(client_log.version, "APP_VERSION", "0.1.7release"):
+        current = build_singbox_config(_sample(), [])
+        expect(current["log"]["level"] == "warn", "0.1.7release log level stays warn")
     expect("stack" not in tun, "tun stack stays at the sing-box default")
     expect(idle["route"]["rules"][0].get("action") == "sniff", "sniff runs first so DoH names are visible")
     expect(idle["inbounds"][0].get("dns_mode") == "hijack", "tun dns mode is hijack")
