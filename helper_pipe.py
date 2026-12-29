@@ -32,6 +32,8 @@ _adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTE
 _adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
 _adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
 _adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+_adv.GetSecurityInfo.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+_adv.GetSecurityInfo.restype = wintypes.DWORD
 
 _INVALID = wintypes.HANDLE(-1).value
 
@@ -50,16 +52,19 @@ def current_user_sid() -> str:
         buf = ctypes.create_string_buffer(size.value)
         if not _adv.GetTokenInformation(token, 1, buf, size, ctypes.byref(size)):
             raise ctypes.WinError(ctypes.get_last_error())
-        sid = ctypes.c_void_p.from_buffer(buf).value
-        text = wintypes.LPWSTR()
-        if not _adv.ConvertSidToStringSidW(sid, ctypes.byref(text)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            return str(text.value)
-        finally:
-            _k32.LocalFree(text)
+        return _sid_text(ctypes.c_void_p.from_buffer(buf).value)
     finally:
         _winapi.CloseHandle(token.value)
+
+
+def _sid_text(sid: int | None) -> str:
+    text = wintypes.LPWSTR()
+    if not _adv.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return str(text.value)
+    finally:
+        _k32.LocalFree(text)
 
 
 def pipe_name() -> str:
@@ -68,7 +73,7 @@ def pipe_name() -> str:
 
 def pipe_sddl(sid: str) -> str:
     # Средний уровень целостности нужен, чтобы обычный GUI мог писать в канал повышенного helper.
-    return f"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{_CLIENT_ACCESS:x};;;{sid})S:(ML;;NW;;;ME)"
+    return f"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})S:(ML;;NW;;;ME)"
 
 
 class Pipe:
@@ -104,12 +109,20 @@ class PipeServer:
     def __init__(self, name: str, limit: int) -> None:
         self.name = name
         self._limit = limit
+        sddl = pipe_sddl(current_user_sid())
+        self._closed = False
+        try:
+            self._use_sddl("O:BA" + sddl)
+            self._pending: int | None = self._new(first=True)
+        except OSError:
+            self._use_sddl(sddl)
+            self._pending = self._new(first=True)
+
+    def _use_sddl(self, sddl: str) -> None:
         sd = ctypes.c_void_p()
-        if not _adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(pipe_sddl(current_user_sid()), 1, ctypes.byref(sd), None):
+        if not _adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
             raise ctypes.WinError(ctypes.get_last_error())
         self._sa = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), sd, False)
-        self._pending: int | None = self._new(first=True)
-        self._closed = False
 
     def _new(self, first: bool = False) -> int:
         flags = _PIPE_ACCESS_DUPLEX | _FILE_FLAG_OVERLAPPED | (_FILE_FLAG_FIRST_PIPE_INSTANCE if first else 0)
@@ -172,6 +185,18 @@ def connect_pipe(name: str, limit: int, timeout: float = 1.0) -> Pipe:
         _winapi.CloseHandle(handle)
         raise
     return Pipe(handle, limit)
+
+
+def owned_by_admin(pipe: Pipe) -> bool:
+    """True when only an elevated process could have created this pipe."""
+    owner = ctypes.c_void_p()
+    sd = ctypes.c_void_p()
+    if _adv.GetSecurityInfo(pipe.handle, 6, 1, ctypes.byref(owner), None, None, None, ctypes.byref(sd)):
+        return False
+    try:
+        return _sid_text(owner.value) in {"S-1-5-32-544", "S-1-5-18"}
+    finally:
+        _k32.LocalFree(sd)
 
 
 def server_pid(pipe: Pipe) -> int:

@@ -39,6 +39,13 @@ def _assert_pipe() -> None:
     worker.start()
     try:
         expect(eh.helper_is_current(), "ping over the pipe")
+        eh._channel.close()
+        with patch.object(eh, "owned_by_admin", return_value=True), patch.object(eh, "_process_image_path", return_value=""):
+            expect(eh.helper_is_current(), "elevated helper pipe is trusted without its image path")
+        eh._channel.close()
+        with patch.object(eh, "owned_by_admin", return_value=False), patch.object(eh, "_process_image_path", return_value=""):
+            expect(not eh.helper_is_current(), "unknown pipe owner is refused")
+        expect(eh.helper_is_current(), "ping again")
         channel = eh._channel
         status = eh.helper_call({"op": "status"}, timeout=2.0, retry=False)
         expect(status.get("ok") is True and status.get("running") is False, "status over the pipe")

@@ -53,7 +53,7 @@ from engine import (
     tun_adapter_present,
     wait_until_ready,
 )
-from helper_pipe import Pipe, PipeServer, connect_pipe, pipe_exists, pipe_name, server_pid
+from helper_pipe import Pipe, PipeServer, connect_pipe, owned_by_admin, pipe_exists, pipe_name, server_pid
 from version import APP_VERSION
 
 LEGACY_HELPER_ADDR = ("127.0.0.1", 41791)
@@ -480,10 +480,12 @@ def _open_channel(timeout: float) -> _Channel:
         if _channel is not None and _channel.alive:
             return _channel
         pipe = connect_pipe(helper_pipe_name(), MAX_MESSAGE_BYTES, timeout=min(timeout, 1.0))
-        image = _process_image_path(server_pid(pipe))
-        if not image or _norm_image_path(image) != helper_image_path():
-            pipe.close()
-            raise OSError("foreign helper pipe")
+        # Обычный GUI не может открыть процесс S4U-helper, поэтому проверяем владельца канала.
+        if not owned_by_admin(pipe):
+            image = _process_image_path(server_pid(pipe))
+            if not image or _norm_image_path(image) != helper_image_path():
+                pipe.close()
+                raise OSError("foreign helper pipe")
         channel = _Channel(pipe)
         _channel = channel
     if _event_listener is not None:
@@ -1458,7 +1460,8 @@ def serve() -> int:
     session = EngineSession()
     try:
         server = PipeServer(helper_pipe_name(), MAX_MESSAGE_BYTES)
-    except OSError:
+    except OSError as exc:
+        helper_logger().warning("helper pipe unavailable %s", exc)
         return 0 if helper_is_current() else 1
     stop_engine_images()
     clear_port53_block()

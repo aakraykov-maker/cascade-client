@@ -17,6 +17,7 @@ from pathlib import Path
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from helper_pipe import connect_pipe, owned_by_admin, pipe_exists, pipe_name
 from uninstall_stub import write_uninstall_cmd
 from version import (
     VERSION_FILENAME,
@@ -318,7 +319,37 @@ HELPER_AUTH = "DarkMCascadeEngine"
 HELPER_TASK = "DarkMCascadeEngine"
 
 
+def _pipe_helper_op(op: str, timeout: float) -> bool:
+    """Send op to a named-pipe helper. False when no such helper is listening."""
+    name = pipe_name()
+    if not pipe_exists(name):
+        return False
+    try:
+        pipe = connect_pipe(name, 1_000_000)
+    except OSError:
+        return False
+
+    def exchange() -> None:
+        try:
+            pipe.send({"id": 1, "body": {"op": op, "auth": HELPER_AUTH}})
+            pipe.recv()
+        except (OSError, ValueError):
+            pass
+
+    if not owned_by_admin(pipe):
+        pipe.close()
+        return False
+    worker = threading.Thread(target=exchange, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if not worker.is_alive():
+        pipe.close()
+    return True
+
+
 def _helper_op(op: str, timeout: float = 8.0) -> None:
+    if sys.platform == "win32" and _pipe_helper_op(op, timeout):
+        return
     payload = json.dumps({"op": op, "auth": HELPER_AUTH}, ensure_ascii=False).encode("utf-8") + b"\n"
     try:
         sock = socket.create_connection((HELPER_HOST, HELPER_PORT), timeout=3.0)
