@@ -29,16 +29,15 @@ from dns_guard import (
 )
 from connection import (
     IFACE_GONE_REASON,
-    combine_rates,
     dns_health_from_lines,
     judge_health,
     local_health_ok,
-    rate_from_totals,
 )
 from engine import (
     LEGACY_TUN_NAMES,
     READY_DEADLINE_SEC,
     TUN_INTERFACE_NAME,
+    ClashMonitor,
     EngineSupervisor,
     ReadinessReason,
     VlessProfile,
@@ -47,11 +46,8 @@ from engine import (
     build_singbox_config,
     bypass_start_entries,
     check_config,
-    clash_version_ok,
     drop_leftover_tun,
     may_steal_default_route,
-    read_clash_dns_recent,
-    read_clash_stats,
     reserve_loopback_port,
     stop_engine_images,
     tun_adapter_present,
@@ -653,9 +649,7 @@ class EngineSession:
         self.exit_serve = False
         self.listen_sock: socket.socket | None = None
         self._lock = threading.Lock()
-        self.stat_down = -1
-        self.stat_up = -1
-        self.stat_at = 0.0
+        self.monitor: ClashMonitor | None = None
 
     def request_exit(self) -> None:
         with self._lock:
@@ -749,9 +743,9 @@ class EngineSession:
     def _stop_locked(self) -> None:
         sup = self.supervisor
         self.supervisor = None
-        self.stat_down = -1
-        self.stat_up = -1
-        self.stat_at = 0.0
+        if self.monitor is not None:
+            self.monitor.stop()
+            self.monitor = None
         if sup is not None:
             helper_logger().info("engine_stop")
             sup.stop()
@@ -1187,81 +1181,48 @@ def handle_message(session: EngineSession, message: object) -> dict:
     return {"ok": False, "error": "unknown op"}
 
 
-def _session_api(session: EngineSession) -> tuple[bool, int, str]:
+def _session_stats(session: EngineSession) -> dict | None:
+    """Cached Clash numbers. Starts the one monitor loop for this engine on first use."""
     with session._lock:
         sup = session.supervisor
-        if sup is None:
-            return False, 0, ""
-        alive = sup.alive()
-        return alive, int(sup.api_port), str(sup.api_secret)
+        if sup is None or not sup.alive():
+            return None
+        if session.monitor is None:
+            session.monitor = ClashMonitor(int(sup.api_port), str(sup.api_secret))
+            session.monitor.start()
+        return session.monitor.snapshot()
 
 
 def _stats_reply(session: EngineSession) -> dict:
     """Numbers only. The bearer is not copied into the reply or the log."""
-    alive, port, secret = _session_api(session)
-    zeros = {
-        "ok": True,
-        "running": False,
-        "hiccup": False,
-        "up_bps": 0,
-        "down_bps": 0,
-        "upload_total": 0,
-        "download_total": 0,
-    }
-    if not alive:
-        return zeros
-    try:
-        stats = read_clash_stats(port, secret)
-    except OSError:
-        helper_logger().warning("clash stats unavailable")
+    stats = _session_stats(session)
+    if stats is None:
         return {
             "ok": True,
-            "running": True,
-            "hiccup": True,
-            "speed_known": False,
+            "running": False,
+            "hiccup": False,
             "up_bps": 0,
             "down_bps": 0,
             "upload_total": 0,
             "download_total": 0,
         }
-    upload_total = int(stats["upload_total"])
-    download_total = int(stats["download_total"])
-    stream = None
-    if stats["speed_known"]:
-        stream = (int(stats["up_bps"]), int(stats["down_bps"]))
-    now = time.monotonic()
-    with session._lock:
-        delta = None
-        if session.stat_at > 0 and session.stat_down >= 0:
-            delta = rate_from_totals(
-                previous_down=session.stat_down,
-                previous_up=session.stat_up,
-                down=download_total,
-                up=upload_total,
-                elapsed=now - session.stat_at,
-            )
-        up_bps, down_bps, speed_known = combine_rates(stream=stream, delta=delta)
-        session.stat_down = download_total
-        session.stat_up = upload_total
-        session.stat_at = now
     return {
         "ok": True,
         "running": True,
-        "hiccup": False,
-        "speed_known": speed_known,
-        "up_bps": up_bps,
-        "down_bps": down_bps,
-        "upload_total": upload_total,
-        "download_total": download_total,
+        "hiccup": not stats["ok"],
+        "speed_known": stats["speed_known"],
+        "up_bps": stats["up_bps"],
+        "down_bps": stats["down_bps"],
+        "upload_total": stats["upload_total"],
+        "download_total": stats["download_total"],
     }
 
 
-def _dns_state(session: EngineSession, port: int, secret: str) -> str:
+def _dns_state(session: EngineSession, clash: bool | None) -> str:
     with session._lock:
         sup = session.supervisor
         lines = sup.recent_stderr() if sup is not None else []
     logged = dns_health_from_lines(lines)
-    clash = read_clash_dns_recent(port, secret) if port else None
     if logged == "fail":
         return "fail"
     if clash is True or logged == "ok":
@@ -1272,8 +1233,8 @@ def _dns_state(session: EngineSession, port: int, secret: str) -> str:
 
 
 def _local_signals(session: EngineSession) -> dict:
-    alive, port, secret = _session_api(session)
-    if not alive:
+    stats = _session_stats(session)
+    if stats is None:
         return {
             "iface_gone": False,
             "api_ok": False,
@@ -1281,15 +1242,14 @@ def _local_signals(session: EngineSession) -> dict:
             "dns_state": "unknown",
             "adapter_present": False,
         }
-    api_ok = clash_version_ok(port, secret)
     adapter = tun_adapter_present(TUN_INTERFACE_NAME)
     with session._lock:
         sup = session.supervisor
         iface_gone = bool(sup is not None and sup.tun_iface_gone())
-    dns_state = _dns_state(session, port, secret)
+    dns_state = _dns_state(session, stats["dns"])
     return {
         "iface_gone": iface_gone,
-        "api_ok": api_ok,
+        "api_ok": bool(stats["ok"]),
         "dns_ok": local_health_ok(api_ok=True, dns_state=dns_state),
         "dns_state": dns_state,
         "adapter_present": adapter,
@@ -1297,7 +1257,7 @@ def _local_signals(session: EngineSession) -> dict:
 
 
 def _health_reply(session: EngineSession) -> dict:
-    alive, _port, _secret = _session_api(session)
+    alive = _session_stats(session) is not None
     signals = _local_signals(session)
     if not alive:
         verdict = judge_health(engine_alive=False, api_ok=False, adapter_present=False)
@@ -1335,8 +1295,21 @@ def _serve_conn(session: EngineSession, conn: socket.socket) -> None:
         _watch_gui(session)
 
 
+def _normal_priority() -> None:
+    # Задача планировщика запускает helper с пониженным приоритетом, и движок его наследует.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    me = wintypes.HANDLE(kernel32.GetCurrentProcess())
+    kernel32.SetPriorityClass(me, 0x20)
+    memory = wintypes.ULONG(5)
+    kernel32.SetProcessInformation(me, 0, ctypes.byref(memory), ctypes.sizeof(memory))
+    io = wintypes.ULONG(2)
+    ctypes.WinDLL("ntdll").NtSetInformationProcess(me, 33, ctypes.byref(io), ctypes.sizeof(io))
+
+
 def serve() -> int:
     helper_logger().info("helper listen")
+    _normal_priority()
     if not ensure_install_secret():
         helper_logger().error("helper secret acl failed")
         return 1

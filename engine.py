@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import enum
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -1334,127 +1335,121 @@ def attach_clash_api(config_path: Path, *, port: int, secret: str) -> None:
     config_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def _clash_body(
-    port: int,
-    path: str,
-    secret: str,
-    *,
-    timeout: float,
-    limit: int,
-    hold_open: bool,
-) -> bytes:
-    """One Clash GET. The bearer stays on this socket and is never logged.
-
-    /traffic is a stream: keep reading until the deadline and return every
-    chunk received. A one-shot read that stops at the first newline misses
-    the sample sing-box emits about a second later.
-    """
-    sock = socket.create_connection(("127.0.0.1", int(port)), timeout=timeout)
-    try:
-        sock.settimeout(timeout)
-        request = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: 127.0.0.1:{int(port)}\r\n"
-            f"Authorization: Bearer {secret}\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-        )
-        sock.sendall(request.encode("ascii"))
-        data = b""
-        deadline = time.monotonic() + timeout
-        while len(data) < limit + 4096 and time.monotonic() < deadline:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            sock.settimeout(remaining)
-            try:
-                piece = sock.recv(2048)
-            except socket.timeout:
-                break
-            if not piece:
-                break
-            data += piece
-            head, sep, body = data.partition(b"\r\n\r\n")
-            if not sep:
-                continue
-            if hold_open:
-                continue
-            for line in head.split(b"\r\n"):
-                if line.lower().startswith(b"content-length:"):
-                    try:
-                        need = int(line.split(b":", 1)[1].strip())
-                    except ValueError:
-                        need = 0
-                    if need >= 0 and len(body) >= min(need, limit):
-                        return _clash_checked(head, body[:limit])
-        head, sep, body = data.partition(b"\r\n\r\n")
-        if not sep:
-            raise OSError("clash stats unavailable")
-        return _clash_checked(head, body[:limit])
-    finally:
-        sock.close()
+CLASH_BODY_LIMIT = 32 * 1024 * 1024
+CLASH_TOTALS_SEC = 5.0
 
 
-def _clash_checked(head: bytes, body: bytes) -> bytes:
-    line = head.split(b"\r\n", 1)[0]
-    parts = line.split()
-    if len(parts) < 2 or parts[1] != b"200":
-        raise OSError("clash stats unavailable")
-    return body
-
-
-def read_clash_stats(port: int, secret: str, *, timeout: float = 1.3) -> dict[str, int | bool]:
-    """Speed from the /traffic stream and session bytes from /connections. No TUN.
-
-    An empty or still-open /traffic stream is not a successful zero rate when
-    /connections shows bytes already moved. speed_known is false in that case.
-    """
+def _clash_get(port: int, path: str, secret: str, timeout: float) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+    """One Clash GET on loopback. The bearer stays on this connection and is never logged."""
     if port <= 0 or port > 65535 or not secret:
         raise OSError("clash stats unavailable")
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
     try:
-        totals_raw = _clash_body(
-            port, "/connections", secret, timeout=min(0.8, timeout), limit=262144, hold_open=False
-        )
-    except OSError:
+        conn.request("GET", path, headers={"Authorization": f"Bearer {secret}"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise OSError("clash stats unavailable")
+        return conn, response
+    except (OSError, http.client.HTTPException):
+        conn.close()
         raise OSError("clash stats unavailable") from None
-    totals = parse_clash_connections(totals_raw)
+
+
+def read_clash_connections(port: int, secret: str, *, timeout: float = 3.0) -> tuple[int, int, bool | None]:
+    """(download bytes, upload bytes, recent DNS answer) from one /connections read."""
+    conn, response = _clash_get(port, "/connections", secret, timeout)
+    try:
+        raw = response.read(CLASH_BODY_LIMIT + 1)
+    except (OSError, http.client.HTTPException):
+        raise OSError("clash stats unavailable") from None
+    finally:
+        conn.close()
+    if len(raw) > CLASH_BODY_LIMIT:
+        raise OSError("clash stats unavailable")
+    totals = parse_clash_connections(raw)
     if totals is None:
         raise OSError("clash stats unavailable")
-    download_total, upload_total = totals
-    traffic: tuple[int, int] | None = None
-    try:
-        traffic_raw = _clash_body(
-            port, "/traffic", secret, timeout=timeout, limit=8192, hold_open=True
-        )
-        traffic = parse_clash_traffic(traffic_raw)
-    except OSError:
-        traffic = None
-    if traffic is None:
-        # No object yet. Do not pretend the rate is a measured zero.
-        up_bps, down_bps, speed_known = 0, 0, False
-    else:
-        up_bps, down_bps = traffic
-        speed_known = True
-    return {
-        "up_bps": up_bps,
-        "down_bps": down_bps,
-        "upload_total": upload_total,
-        "download_total": download_total,
-        "speed_known": speed_known,
-    }
+    return totals[0], totals[1], clash_dns_recent(raw)
 
 
-def read_clash_dns_recent(port: int, secret: str, *, timeout: float = 0.6) -> bool | None:
-    """Local Clash /connections DNS answers. None if the API did not answer."""
-    if port <= 0 or port > 65535 or not secret:
-        return None
-    try:
-        raw = _clash_body(
-            port, "/connections", secret, timeout=timeout, limit=262144, hold_open=False
-        )
-    except OSError:
-        return None
-    return clash_dns_recent(raw)
+class ClashMonitor:
+    """Background stats for one engine: a single /traffic stream plus periodic totals."""
+
+    def __init__(self, port: int, secret: str) -> None:
+        self._port = int(port)
+        self._secret = str(secret)
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._rate: tuple[int, int] | None = None
+        self._down = 0
+        self._up = 0
+        self._dns: bool | None = None
+        self._ok = True
+        self._totals_at = 0.0
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, name="cascade-clash", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            up, down = self._rate or (0, 0)
+            return {
+                "ok": self._ok,
+                "speed_known": self._rate is not None,
+                "up_bps": up,
+                "down_bps": down,
+                "upload_total": self._up,
+                "download_total": self._down,
+                "dns": self._dns,
+            }
+
+    def _mark(self, ok: bool) -> None:
+        with self._lock:
+            was, self._ok = self._ok, ok
+        if was and not ok and not self._stop.is_set():
+            helper_logger().warning("clash stats unavailable")
+
+    def _refresh_totals(self) -> None:
+        now = time.monotonic()
+        if self._totals_at and now - self._totals_at < CLASH_TOTALS_SEC:
+            return
+        self._totals_at = now
+        down, up, dns = read_clash_connections(self._port, self._secret)
+        with self._lock:
+            self._down, self._up, self._dns = down, up, dns
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            conn = None
+            try:
+                self._refresh_totals()
+                conn, response = _clash_get(self._port, "/traffic", self._secret, 5.0)
+                while not self._stop.is_set():
+                    line = response.readline(4096)
+                    if not line:
+                        break
+                    sample = parse_clash_traffic(line)
+                    if sample is None:
+                        continue
+                    with self._lock:
+                        self._rate = sample
+                        self._up += sample[0]
+                        self._down += sample[1]
+                    self._refresh_totals()
+                    self._mark(True)
+            except (OSError, http.client.HTTPException, ValueError):
+                pass
+            finally:
+                if conn is not None:
+                    conn.close()
+            if self._stop.is_set():
+                break
+            self._mark(False)
+            self._totals_at = 0.0
+            self._stop.wait(2.0)
 
 
 def clash_version_ok(port: int, secret: str) -> bool:

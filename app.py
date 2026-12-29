@@ -17,6 +17,7 @@ from connection import (
     HEALTH_INTERVAL_SEC,
     IFACE_GONE_REASON,
     PROBE_INTERVAL_SEC,
+    STATS_HIDDEN_INTERVAL_SEC,
     STATS_INTERVAL_SEC,
     STATUS_INTERVAL_SEC,
     ConnectionMachine,
@@ -193,6 +194,8 @@ class Controller:
         self._uplink_sampled_at = 0.0
         self._probe_up = False
         self._stats_hiccups = 0
+        self._stats_polled_at = 0.0
+        self._watch_busy: set[str] = set()
         self._reconnect_delay_sec = None
         self._show_msg = 0
         self._tray_poll_armed = False
@@ -1153,6 +1156,20 @@ class Controller:
         self.sched.after(int(STATUS_INTERVAL_SEC * 1000), lambda rid=run_id: self._status_tick(rid))
         self.sched.after(int(HEALTH_INTERVAL_SEC * 1000), lambda rid=run_id: self._health_tick(rid))
 
+    def _watch_once(self, kind: str, work) -> None:
+        """Run one request of this kind at a time. A busy kind skips the tick."""
+        if kind in self._watch_busy:
+            return
+        self._watch_busy.add(kind)
+
+        def run() -> None:
+            try:
+                work()
+            finally:
+                self._watch_busy.discard(kind)
+
+        threading.Thread(target=run, daemon=True).start()
+
     def _stats_tick(self, run_id: int) -> None:
         if not self._connected_watch(run_id):
             return
@@ -1161,7 +1178,10 @@ class Controller:
             reply = helper_call({"op": "stats"}, timeout=4.0, retry=False)
             self._post_ui(lambda: self._apply_stats(run_id, reply))
 
-        threading.Thread(target=work, daemon=True).start()
+        now = time.monotonic()
+        if self._window_visible() or now - self._stats_polled_at >= STATS_HIDDEN_INTERVAL_SEC:
+            self._stats_polled_at = now
+            self._watch_once("stats", work)
         try:
             self.sched.after(int(STATS_INTERVAL_SEC * 1000), lambda rid=run_id: self._stats_tick(rid))
         except (ValueError, RuntimeError):
@@ -1207,7 +1227,7 @@ class Controller:
                 lambda: self._apply_status(run_id, reached, running, kind, reply, tunnel_alive)
             )
 
-        threading.Thread(target=work, daemon=True).start()
+        self._watch_once("status", work)
         try:
             self.sched.after(int(STATUS_INTERVAL_SEC * 1000), lambda rid=run_id: self._status_tick(rid))
         except (ValueError, RuntimeError):
@@ -1254,7 +1274,7 @@ class Controller:
             reply = helper_call({"op": "health"}, timeout=3.0, retry=False)
             self._post_ui(lambda: self._apply_health(run_id, reply))
 
-        threading.Thread(target=work, daemon=True).start()
+        self._watch_once("health", work)
         try:
             self.sched.after(int(HEALTH_INTERVAL_SEC * 1000), lambda rid=run_id: self._health_tick(rid))
         except (ValueError, RuntimeError):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import random
-import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,11 +33,9 @@ from connection import (
     judge_health,
     parse_clash_connections,
     parse_clash_traffic,
-    combine_rates,
-    rate_from_totals,
     should_probe_idle,
 )
-from engine import read_clash_stats
+from engine import ClashMonitor, read_clash_connections
 from engine_helper import AUTH_TOKEN, EngineSession, handle_message, set_helper_root
 from i18n import t
 
@@ -267,25 +264,39 @@ def _assert_parse() -> None:
 
 
 class _ClashHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    traffic_opens = 0
+
+    def _chunk(self, data: bytes) -> None:
+        self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+        self.wfile.flush()
+
     def do_GET(self) -> None:
+        self.close_connection = True
         if self.headers.get("Authorization", "") != f"Bearer {TOKEN}":
             self.send_response(401)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         path = self.path.split("?", 1)[0]
-        if path == "/traffic":
-            body = b'{"up":100,"down":250}\n'
-        elif path == "/connections":
-            body = b'{"downloadTotal":5000,"uploadTotal":1500,"connections":[]}'
-        else:
-            self.send_response(404)
-            self.end_headers()
-            return
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            if path == "/traffic":
+                _ClashHandler.traffic_opens += 1
+                for _ in range(50):
+                    self._chunk(b'{"up":100,"down":250}\n')
+                    time.sleep(0.05)
+            elif path == "/connections":
+                rows = [{"id": "x" * 400, "metadata": {"destinationPort": "53"}, "download": 5}] * 800
+                body = json.dumps({"connections": rows, "downloadTotal": 5000, "uploadTotal": 1500}).encode()
+                for start in range(0, len(body), 4096):
+                    self._chunk(body[start:start + 4096])
+            self.wfile.write(b"0\r\n\r\n")
+        except OSError:
+            return
 
     def log_message(self, _fmt: str, *_args: object) -> None:
         return
@@ -293,155 +304,33 @@ class _ClashHandler(BaseHTTPRequestHandler):
 
 def _assert_fake_clash() -> None:
     server = ThreadingHTTPServer(("127.0.0.1", 0), _ClashHandler)
+    server.daemon_threads = True
     port = int(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    monitor = ClashMonitor(port, TOKEN)
     try:
-        stats = read_clash_stats(port, TOKEN, timeout=1.0)
-        expect(stats["up_bps"] == 100 and stats["down_bps"] == 250, "traffic rates")
-        expect(stats["download_total"] == 5000 and stats["upload_total"] == 1500, "session bytes")
-        expect("secret" not in stats, "stats reply has no secret field")
+        expect(read_clash_connections(port, TOKEN) == (5000, 1500, True), "large chunked totals")
         failed = False
         try:
-            read_clash_stats(port, "wrong-token", timeout=1.0)
+            read_clash_connections(port, "wrong-token")
         except OSError:
             failed = True
         expect(failed, "bad bearer is not stats")
+        monitor.start()
+        deadline = time.monotonic() + 3.0
+        while monitor.snapshot()["download_total"] < 5000 + 250 * 5 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        stats = monitor.snapshot()
+        expect(stats["ok"] and stats["speed_known"], "monitor has a rate")
+        expect(stats["up_bps"] == 100 and stats["down_bps"] == 250, "traffic rates")
+        expect(stats["download_total"] >= 5000 + 250 * 5, "session bytes follow the stream")
+        expect(_ClashHandler.traffic_opens == 1, "one traffic stream")
     finally:
+        monitor.stop()
         server.shutdown()
         server.server_close()
-
-
-def _assert_open_traffic_stream() -> None:
-    """A Clash /traffic stream stays open. The reader must not wait for it to end."""
-    line = b'{"up":4,"down":5}\n'
-    chunk = b"1c\r\n" + line + b"\r\n"
-    traffic = (
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n" + chunk
-    )
-    totals = b'{"downloadTotal":3,"uploadTotal":2,"connections":[]}'
-    connections = (
-        b"HTTP/1.1 200 OK\r\nContent-Length: "
-        + str(len(totals)).encode("ascii")
-        + b"\r\nConnection: close\r\n\r\n"
-        + totals
-    )
-    ready = threading.Event()
-    port_box: list[int] = []
-
-    def serve() -> None:
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        sock.listen(4)
-        port_box.append(int(sock.getsockname()[1]))
-
-        def one() -> None:
-            conn, _addr = sock.accept()
-            try:
-                data = b""
-                while b"\r\n\r\n" not in data:
-                    piece = conn.recv(1024)
-                    if not piece:
-                        break
-                    data += piece
-                path = data.split(b" ", 2)[1]
-                if path.startswith(b"/traffic"):
-                    conn.sendall(traffic)
-                    time.sleep(1.5)
-                else:
-                    conn.sendall(connections)
-            finally:
-                conn.close()
-
-        workers = [threading.Thread(target=one, daemon=True) for _ in range(2)]
-        for worker in workers:
-            worker.start()
-        ready.set()
-        for worker in workers:
-            worker.join(timeout=3)
-        sock.close()
-
-    thread = threading.Thread(target=serve, daemon=True)
-    thread.start()
-    expect(ready.wait(2.0), "chunk server ready")
-    started = time.monotonic()
-    stats = read_clash_stats(port_box[0], TOKEN, timeout=0.6)
-    elapsed = time.monotonic() - started
-    expect(elapsed < 1.2, "open traffic stream does not block the stats read")
-    expect(stats["up_bps"] == 4 and stats["down_bps"] == 5, "chunked traffic sample")
-    expect(stats["download_total"] == 3 and stats["upload_total"] == 2, "totals beside the stream")
-
-
-def _raw_pair(traffic: bytes, connections: bytes, *, hold_traffic: float) -> dict:
-    ready = threading.Event()
-    port_box: list[int] = []
-
-    def serve() -> None:
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        sock.listen(4)
-        port_box.append(int(sock.getsockname()[1]))
-
-        def one() -> None:
-            conn, _addr = sock.accept()
-            try:
-                data = b""
-                while b"\r\n\r\n" not in data:
-                    piece = conn.recv(1024)
-                    if not piece:
-                        break
-                    data += piece
-                path = data.split(b" ", 2)[1]
-                if path.startswith(b"/traffic"):
-                    conn.sendall(traffic)
-                    if hold_traffic:
-                        time.sleep(hold_traffic)
-                else:
-                    conn.sendall(connections)
-            finally:
-                conn.close()
-
-        workers = [threading.Thread(target=one, daemon=True) for _ in range(2)]
-        for worker in workers:
-            worker.start()
-        ready.set()
-        for worker in workers:
-            worker.join(timeout=3)
-        sock.close()
-
-    thread = threading.Thread(target=serve, daemon=True)
-    thread.start()
-    expect(ready.wait(2.0), "raw clash server ready")
-    return read_clash_stats(port_box[0], TOKEN, timeout=0.8)
-
-
-def _assert_stream_not_stuck_at_zero() -> None:
-    line_zero = b'{"up":0,"down":0}\n'
-    line_live = b'{"up":80,"down":400}\n'
-    chunk = b"15\r\n" + line_zero + b"\r\n" + b"16\r\n" + line_live + b"\r\n"
-    traffic = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk
-    totals = b'{"downloadTotal":9000,"uploadTotal":1200,"connections":[]}'
-    connections = (
-        b"HTTP/1.1 200 OK\r\nContent-Length: "
-        + str(len(totals)).encode("ascii")
-        + b"\r\nConnection: close\r\n\r\n"
-        + totals
-    )
-    stats = _raw_pair(traffic, connections, hold_traffic=1.5)
-    expect(stats["speed_known"] is True, "a real traffic sample is a known rate")
-    expect(stats["up_bps"] == 80 and stats["down_bps"] == 400, "later stream sample wins")
-    expect(stats["download_total"] == 9000 and stats["upload_total"] == 1200, "session bytes from connections")
-
-    empty = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
-    quiet = _raw_pair(empty, connections, hold_traffic=1.5)
-    expect(quiet["download_total"] == 9000, "bytes survive an empty traffic stream")
-    expect(quiet["speed_known"] is False, "empty stream is not a measured zero")
-    rated = rate_from_totals(previous_down=0, previous_up=0, down=9000, up=1200, elapsed=1.0)
-    expect(rated == (1200, 9000), "totals become a rate once two samples exist")
-    blended = combine_rates(stream=(0, 0), delta=rated)
-    expect(blended[2] is True and blended[0] == 1200 and blended[1] == 9000, "a zero stream does not hide moved bytes")
-    expect(combine_rates(stream=None, delta=None) == (0, 0, False), "no sample is not a known zero")
-    app_src = __import__("pathlib").Path(__file__).resolve().parent.joinpath("app.py").read_text(encoding="utf-8")
+    app_src = Path(__file__).resolve().parent.joinpath("app.py").read_text(encoding="utf-8")
     expect("uplink=True" in app_src, "connected probe checks the uplink")
 
 
@@ -634,8 +523,6 @@ def main() -> int:
     _assert_reconnect_policy()
     _assert_parse()
     _assert_fake_clash()
-    _assert_open_traffic_stream()
-    _assert_stream_not_stuck_at_zero()
     _assert_helper_stats_shape()
     print("connection state tests ok")
     return 0

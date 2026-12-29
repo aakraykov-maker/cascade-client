@@ -12,6 +12,7 @@ STATUS_INTERVAL_SEC = 5.0
 HEALTH_INTERVAL_SEC = 60.0
 PROBE_INTERVAL_SEC = 45.0
 STATS_INTERVAL_SEC = 1.0
+STATS_HIDDEN_INTERVAL_SEC = 10.0
 PROBE_HICCUP_LIMIT = 3
 PATH_DOWN_STREAK_SEC = 30.0
 HELPER_MISS_LIMIT = 2
@@ -141,36 +142,6 @@ def local_health_ok(*, api_ok: bool, dns_state: str) -> bool:
     if not api_ok:
         return False
     return dns_state != "fail"
-
-
-def combine_rates(
-    *,
-    stream: tuple[int, int] | None,
-    delta: tuple[int, int] | None,
-) -> tuple[int, int, bool]:
-    """(up bytes/s, down bytes/s, known). A zero stream sample does not hide bytes that moved."""
-    if stream is None and delta is None:
-        return (0, 0, False)
-    stream_up, stream_down = stream if stream is not None else (0, 0)
-    delta_up, delta_down = delta if delta is not None else (0, 0)
-    return (max(stream_up, delta_up), max(stream_down, delta_down), True)
-
-
-def rate_from_totals(
-    *,
-    previous_down: int,
-    previous_up: int,
-    down: int,
-    up: int,
-    elapsed: float,
-) -> tuple[int, int] | None:
-    """Bytes/s since the previous sample. None until two samples exist."""
-    if elapsed <= 0 or previous_down < 0 or previous_up < 0:
-        return None
-    return (
-        int(max(0.0, (up - previous_up) / elapsed)),
-        int(max(0.0, (down - previous_down) / elapsed)),
-    )
 
 
 def should_probe_idle(*, window_visible: bool, busy: bool, tunnel_up: bool) -> bool:
