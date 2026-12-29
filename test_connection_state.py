@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from connection import (
     HEALTH_INTERVAL_SEC,
     HELPER_MISS_LIMIT,
+    HELPER_SLOW_MISS_LIMIT,
     PATH_DOWN_STREAK_SEC,
     clash_dns_recent,
     dns_health_from_lines,
@@ -94,6 +95,25 @@ def _assert_machine() -> None:
     expect(machine.detail_key == "health_api_lost", "helper death uses the service-lost reason")
     expect(machine.want_connected is True, "helper death keeps the wish to reconnect")
     expect(machine.retry_delay_sec is None, "helper death does not arm path_down backoff")
+
+    machine = _connected()
+    for _ in range(HELPER_SLOW_MISS_LIMIT - 1):
+        expect(
+            machine.status_sample(reached=False, engine_running=None, tunnel_alive=True) == "hiccup",
+            "slow helper with a live tunnel stays connected",
+        )
+    expect(machine.phase is Phase.CONNECTED, "live tunnel survives helper misses")
+    expect(
+        machine.status_sample(reached=False, engine_running=None, tunnel_alive=True) == "error",
+        "a long helper silence still drops",
+    )
+    machine = _connected()
+    for _ in range(3):
+        machine.status_sample(reached=False, engine_running=None, tunnel_alive=True)
+    expect(
+        machine.status_sample(reached=False, engine_running=None, tunnel_alive=False) == "error",
+        "a vanished tunnel drops on the next miss",
+    )
 
     machine = _connected()
     expect(machine.status_sample(reached=False, engine_running=None) == "hiccup", "helper miss stays independent of path_down")

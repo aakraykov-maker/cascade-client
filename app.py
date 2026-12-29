@@ -32,6 +32,7 @@ from engine import (
     probe_server_kind,
     bypass_start_entries,
     strip_terminal_color,
+    tun_adapter_present,
 )
 from bypass_rules import split_entries
 from engine_helper import (
@@ -1197,10 +1198,14 @@ class Controller:
             reply = helper_call({"op": "status"}, timeout=2.5, retry=False)
             reached = bool(reply.get("ok")) and "running" in reply
             running = bool(reply.get("running")) if reached else None
+            # TUN живёт, пока жив движок: медленный helper не повод рвать туннель.
+            tunnel_alive = not reached and tun_adapter_present()
             kind = "up"
             if host:
                 kind = probe_server_kind(host, port, timeout=2.0, uplink=True)
-            self._post_ui(lambda: self._apply_status(run_id, reached, running, kind, reply))
+            self._post_ui(
+                lambda: self._apply_status(run_id, reached, running, kind, reply, tunnel_alive)
+            )
 
         threading.Thread(target=work, daemon=True).start()
         try:
@@ -1215,10 +1220,13 @@ class Controller:
         running: bool | None,
         kind: str,
         reply: dict | None = None,
+        tunnel_alive: bool = False,
     ) -> None:
         if not self._connected_watch(run_id):
             return
-        sample = self.link.status_sample(reached=reached, engine_running=running)
+        sample = self.link.status_sample(
+            reached=reached, engine_running=running, tunnel_alive=tunnel_alive
+        )
         if not reached:
             gui_logger().info("helper_miss count=%s", self.link.helper_miss_count)
         gui_logger().info("probe_kind=%s", kind)

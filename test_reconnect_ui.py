@@ -289,6 +289,9 @@ def _assert_helper_miss_needs_two() -> None:
 
         _prime_tunnel(application)
         stops.clear()
+        for _ in range(4):
+            application._apply_status(application._run_id, False, None, "up", {}, True)
+        expect(stops == [], "helper misses with a live tunnel do not stop")
         application._apply_status(application._run_id, True, False, "up")
         expect(stops == ["health_engine_dead"], "engine death still stops at once")
 

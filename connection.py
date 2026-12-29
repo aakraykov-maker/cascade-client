@@ -15,6 +15,7 @@ STATS_INTERVAL_SEC = 1.0
 PROBE_HICCUP_LIMIT = 3
 PATH_DOWN_STREAK_SEC = 30.0
 HELPER_MISS_LIMIT = 2
+HELPER_SLOW_MISS_LIMIT = 12
 DEGRADED_PATH_MISSES = PROBE_HICCUP_LIMIT
 DEGRADED_API_HICCUPS = 1
 DEGRADED_DNS_FAILS = 2
@@ -464,13 +465,16 @@ class ConnectionMachine:
             self.detail_key = ""
         return "idle"
 
-    def status_sample(self, *, reached: bool, engine_running: bool | None) -> str:
-        """Helper status on the 5s tick. One miss stays connected. Two consecutive misses drop."""
+    def status_sample(
+        self, *, reached: bool, engine_running: bool | None, tunnel_alive: bool = False
+    ) -> str:
+        """Helper status on the 5s tick. Two misses drop; a live tunnel waits about a minute."""
         if self.phase is not Phase.CONNECTED:
             return "ignored"
         if not reached:
             self._helper_misses += 1
-            if self._helper_misses < HELPER_MISS_LIMIT:
+            limit = HELPER_SLOW_MISS_LIMIT if tunnel_alive else HELPER_MISS_LIMIT
+            if self._helper_misses < limit:
                 return "hiccup"
             self._fail("health_api_lost")
             return "error"
