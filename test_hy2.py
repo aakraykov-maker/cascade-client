@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import socket
 import subprocess
@@ -23,6 +24,8 @@ from redact import redact_text
 
 DUMMY_ID = "00000000-0000-4000-8000-000000000099"
 DUMMY_PIN = "00:" * 31 + "00"
+DUMMY_SPKI = "aa" * 32
+DUMMY_SPKI_B64 = base64.b64encode(bytes.fromhex(DUMMY_SPKI)).decode("ascii")
 HY2_LINK = (
     f"hysteria2://{DUMMY_ID}@example.invalid:41821/"
     f"?sni=example.invalid&insecure=1&pinSHA256={DUMMY_PIN}#mylaptop"
@@ -30,6 +33,10 @@ HY2_LINK = (
 HY2_ALIAS = (
     f"hy2://{DUMMY_ID}@example.invalid:41821/"
     f"?sni=example.invalid&insecure=1&pinSHA256={DUMMY_PIN}#mylaptop"
+)
+HY2_PINNED = (
+    f"hysteria2://{DUMMY_ID}@example.invalid:41821/"
+    f"?sni=example.invalid&insecure=1&spkiPin={DUMMY_SPKI}#mylaptop"
 )
 VLESS_LINK = (
     "vless://00000000-0000-4000-8000-000000000000@example.invalid:443#admin"
@@ -60,9 +67,16 @@ def _assert_parse() -> None:
     expect(profile.sni == "example.invalid", "hy2 sni")
     expect(profile.insecure is True, "hy2 insecure")
     expect(profile.pin_sha256 == DUMMY_PIN, "hy2 pin stored")
+    expect(profile.spki_pin == "", "old link has no spkiPin")
     alias = parse_profile_text(HY2_ALIAS)
     expect(alias.protocol == "hysteria2", "hy2 alias protocol")
     expect(alias.remark == "mylaptop", "hy2 alias remark is the fragment")
+    pinned = parse_profile_text(HY2_PINNED)
+    expect(pinned.spki_pin == DUMMY_SPKI, "spkiPin stored lowercase")
+    upper = parse_profile_text(
+        f"hysteria2://{DUMMY_ID}@example.invalid:41821/?spkiPin={'AA' * 32}#x"
+    )
+    expect(upper.spki_pin == DUMMY_SPKI, "spkiPin lowercased")
     vless = parse_profile_text(VLESS_LINK)
     expect(vless.protocol == "vless", "vless protocol unchanged")
     expect(vless.uuid.endswith("000"), "vless uuid")
@@ -75,6 +89,14 @@ def _assert_parse() -> None:
         pass
     else:
         raise SystemExit("fail: bad pin must raise")
+    try:
+        parse_profile_text(
+            f"hysteria2://{DUMMY_ID}@example.invalid:41821/?spkiPin=zz#x"
+        )
+    except ProfileError:
+        pass
+    else:
+        raise SystemExit("fail: bad spkiPin must raise")
 
 
 def _assert_outbound() -> None:
@@ -86,7 +108,13 @@ def _assert_outbound() -> None:
     tls = proxy.get("tls") or {}
     expect(tls.get("enabled") is True, "tls enabled")
     expect(tls.get("insecure") is True, "insecure only from the link")
-    expect("certificate_public_key_sha256" not in tls, "pin is not a public-key hash")
+    expect("certificate_public_key_sha256" not in tls, "old pin is not a public-key hash")
+    pinned_tls = build_singbox_config(parse_profile_text(HY2_PINNED), [])["outbounds"][0]["tls"]
+    expect(
+        pinned_tls.get("certificate_public_key_sha256") == [DUMMY_SPKI_B64],
+        "spkiPin becomes public-key sha256",
+    )
+    expect("insecure" not in pinned_tls, "pinned tls omits insecure")
     expect(conf["inbounds"][0].get("type") == "tun", "tun inbound kept")
     expect(conf["route"]["final"] == "proxy", "final proxy")
     with TemporaryDirectory(prefix="cascade-hy2-tun-") as raw:
@@ -140,7 +168,6 @@ def _assert_helper() -> None:
         "password": DUMMY_ID,
         "sni": "example.invalid",
         "insecure": True,
-        "pinSHA256": DUMMY_PIN,
         "bypass": [],
         "lan_direct": False,
         "bypass_domains": [],
@@ -151,8 +178,19 @@ def _assert_helper() -> None:
     doc = start_config_document(hy2_fields)
     proxy = next(item for item in doc["outbounds"] if item.get("tag") == "proxy")
     expect(proxy.get("type") == "hysteria2", "helper builds hy2 outbound")
-    expect("certificate_public_key_sha256" not in (proxy.get("tls") or {}), "helper does not pin SPKI")
-    expect(parse_start_message({**hy2, "pinSHA256": "zz"}) == ERR_FIELDS, "helper rejects bad pin")
+    expect("certificate_public_key_sha256" not in (proxy.get("tls") or {}), "helper does not pin without spkiPin")
+    expect((proxy.get("tls") or {}).get("insecure") is True, "helper keeps insecure without pin")
+    expect(parse_start_message({**hy2, "pinSHA256": DUMMY_PIN}) == ERR_FIELDS, "helper drops pinSHA256")
+    pinned_fields = parse_start_message({**hy2, "spkiPin": DUMMY_SPKI, "insecure": True})
+    expect(not isinstance(pinned_fields, str), "hy2 start with spkiPin parses")
+    pinned_doc = start_config_document(pinned_fields)
+    pinned_tls = next(item for item in pinned_doc["outbounds"] if item.get("tag") == "proxy")["tls"]
+    expect(
+        pinned_tls.get("certificate_public_key_sha256") == [DUMMY_SPKI_B64],
+        "helper pins SPKI",
+    )
+    expect("insecure" not in pinned_tls, "helper omits insecure when pinned")
+    expect(parse_start_message({**hy2, "spkiPin": "zz"}) == ERR_FIELDS, "helper rejects bad spkiPin")
 
 
 def _mixed_config(mixed_port: int, sink_port: int) -> dict:

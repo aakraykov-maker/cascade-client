@@ -43,7 +43,7 @@ from engine import (
     PROTOCOL_HY2,
     PROTOCOL_VLESS,
     VlessProfile,
-    _looks_like_pin,
+    _looks_like_spki_pin,
     _looks_like_uuid,
     attach_clash_api,
     build_singbox_config,
@@ -89,7 +89,7 @@ _START_KEYS = {
     "protocol",
     "password",
     "insecure",
-    "pinSHA256",
+    "spkiPin",
     "obfs",
     "obfs_password",
     "bypass",
@@ -116,7 +116,7 @@ _OPTIONAL_LIMITS = {
     "flow": 64,
     "protocol": 32,
     "password": 256,
-    "pinSHA256": 128,
+    "spkiPin": 64,
     "obfs": 32,
     "obfs_password": 256,
 }
@@ -987,7 +987,7 @@ class StartFields:
     password: str = ""
     sni: str = ""
     insecure: bool = False
-    pin_sha256: str = ""
+    spki_pin: str = ""
     obfs: str = ""
     obfs_password: str = ""
 
@@ -1053,7 +1053,7 @@ def parse_start_message(message: dict) -> StartFields | str:
         if extra:
             return ERR_FIELDS
     insecure_raw = message.get("insecure")
-    pin = message.get("pinSHA256")
+    pin = message.get("spkiPin")
     password = message.get("password")
     sni = message.get("sni") if isinstance(message.get("sni"), str) else ""
     obfs = message.get("obfs") if isinstance(message.get("obfs"), str) else ""
@@ -1075,8 +1075,8 @@ def parse_start_message(message: dict) -> StartFields | str:
             return ERR_FIELDS
         if pin in (None, ""):
             pin_text = ""
-        elif isinstance(pin, str) and _looks_like_pin(pin):
-            pin_text = pin
+        elif isinstance(pin, str) and _looks_like_spki_pin(pin):
+            pin_text = pin.strip().lower()
         else:
             return ERR_FIELDS
         if obfs and obfs.lower() != "salamander":
@@ -1112,7 +1112,7 @@ def parse_start_message(message: dict) -> StartFields | str:
         password=password or "",
         sni=sni or "",
         insecure=insecure,
-        pin_sha256=pin_text,
+        spki_pin=pin_text,
         obfs=obfs,
         obfs_password=obfs_password,
     )
@@ -1129,7 +1129,7 @@ def start_config_document(fields: StartFields) -> dict:
             password=fields.password,
             sni=fields.sni,
             insecure=fields.insecure,
-            pin_sha256=fields.pin_sha256,
+            spki_pin=fields.spki_pin,
             obfs=fields.obfs,
             obfs_password=fields.obfs_password,
         )

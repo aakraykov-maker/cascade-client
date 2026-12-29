@@ -349,9 +349,11 @@ def main() -> int:
     paste = page.findChild(QPushButton, "pasteClipboard")
     _check(paste is not None and not paste.isVisible(), "empty-state paste stayed with servers")
 
-    QTest.mouseClick(idle_name, Qt.MouseButton.LeftButton)
+    QTest.mouseClick(idle_row, Qt.MouseButton.LeftButton)
     app.processEvents()
     _check(controller.selected == ["p1"], f"select recorded {controller.selected}")
+    proto_idle = idle_row.findChild(QLabel, "profileProtocol")
+    _check(proto_idle is not None and not proto_idle.isVisible(), "row without a link shows a protocol")
 
     delete_p2 = None
     for button in page.profileList.findChildren(QPushButton):
@@ -469,11 +471,19 @@ def main() -> int:
     tcp_row = _row(page, "v1")
     _check(udp_row is not None and tcp_row is not None, "udp render missing rows")
     _check(udp_row.findChild(QLabel, "profileName").text() == "mylaptop", "hy2 name is not the fragment")
-    udp_mark = udp_row.findChild(QLabel, "profileUdp")
-    tcp_mark = tcp_row.findChild(QLabel, "profileUdp")
-    _check(udp_mark is not None and udp_mark.isVisible(), "udp mark hidden")
-    _check(udp_mark.text() == t("protocol_udp"), "udp mark text")
-    _check(tcp_mark is not None and not tcp_mark.isVisible(), "vless row shows udp")
+    udp_mark = udp_row.findChild(QLabel, "profileProtocol")
+    tcp_mark = tcp_row.findChild(QLabel, "profileProtocol")
+    _check(udp_mark is not None and udp_mark.isVisible(), "hys2 mark hidden")
+    _check(udp_mark.text() == t("protocol_hys2"), "hys2 mark text")
+    _check(udp_mark.accessibleName() == "protocol_hys2", "hys2 mark name")
+    _check(tcp_mark is not None and tcp_mark.isVisible(), "vless mark hidden")
+    _check(tcp_mark.text() == t("protocol_vless"), "vless mark text")
+    _check(tcp_mark.accessibleName() == "protocol_vless", "vless mark name")
+    _check(udp_row.property("active") is True, "hy2 row is not the active profile")
+    _check(tcp_row.property("active") is False, "vless row stayed marked active")
+    QTest.mouseClick(tcp_row, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    _check(controller.selected[-1:] == ["v1"], "protocol row click did not select")
     return 0
 
 

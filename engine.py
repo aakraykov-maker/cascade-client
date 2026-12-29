@@ -9,6 +9,7 @@ Do not commit sing-box.exe.
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import enum
 import hashlib
@@ -81,6 +82,7 @@ class VlessProfile:
     sni: str = ""
     insecure: bool = False
     pin_sha256: str = ""
+    spki_pin: str = ""
     obfs: str = ""
     obfs_password: str = ""
 
@@ -122,6 +124,11 @@ def _looks_like_pin(value: str) -> bool:
     if len(compact) != 64:
         return False
     return all(ch in "0123456789abcdefABCDEF" for ch in compact)
+
+
+def _looks_like_spki_pin(value: str) -> bool:
+    compact = value.strip().lower()
+    return len(compact) == 64 and all(ch in "0123456789abcdef" for ch in compact)
 
 
 def _truthy_query(value: str) -> bool:
@@ -171,6 +178,9 @@ def parse_hy2_link(raw: str) -> VlessProfile:
     pin = unquote((query.get("pinSHA256") or query.get("pinsha256") or [""])[0])
     if pin and not _looks_like_pin(pin):
         raise ProfileError(_t("err_hy2_pin"))
+    spki = unquote((query.get("spkiPin") or query.get("spkipin") or [""])[0]).strip().lower()
+    if spki and not _looks_like_spki_pin(spki):
+        raise ProfileError(_t("err_hy2_pin"))
     obfs = unquote((query.get("obfs") or [""])[0])
     obfs_password = unquote((query.get("obfs-password") or [""])[0])
     if obfs and obfs.lower() != "salamander":
@@ -188,6 +198,7 @@ def parse_hy2_link(raw: str) -> VlessProfile:
         sni=sni,
         insecure=insecure,
         pin_sha256=pin,
+        spki_pin=spki,
         obfs=obfs,
         obfs_password=obfs_password,
     )
@@ -1807,11 +1818,16 @@ def singbox_log_level() -> str:
 
 
 def _hy2_tls(profile: VlessProfile) -> dict:
-    # pinSHA256 — хеш сертификата; sing-box 1.14.7 умеет только хеш публичного ключа.
     tls: dict = {"enabled": True}
     sni = (profile.sni or "").strip() or (profile.host or "").strip()
     if sni:
         tls["server_name"] = sni
+    pin = (profile.spki_pin or "").strip().lower()
+    if pin:
+        tls["certificate_public_key_sha256"] = [
+            base64.b64encode(bytes.fromhex(pin)).decode("ascii")
+        ]
+        return tls
     if profile.insecure:
         tls["insecure"] = True
     return tls

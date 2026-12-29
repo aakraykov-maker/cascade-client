@@ -49,7 +49,7 @@ def _read_log(root: Path, name: str) -> str:
 
 
 def _assert_version_gate() -> None:
-    expect(APP_VERSION == "0.1.6releasetest.1", "APP_VERSION is the hy2 test build")
+    expect(APP_VERSION == "0.1.6releasetest.2", "APP_VERSION is the hy2 test build")
     expect(is_test_version(APP_VERSION), "current APP_VERSION is a test version")
     expect(not is_test_version("0.1.2release"), "0.1.2release is not a test version")
     expect(not is_test_version("0.1.3release"), "0.1.3release is not a test version")
@@ -61,6 +61,7 @@ def _assert_version_gate() -> None:
     expect(is_test_version("0.1.4releasetest.3"), "0.1.4releasetest.3 stays a test version")
     expect(is_test_version("0.1.5releasetest.5"), "0.1.5releasetest.5 stays a test version")
     expect(is_test_version("0.1.6releasetest.1"), "0.1.6releasetest.1 stays a test version")
+    expect(is_test_version("0.1.6releasetest.2"), "0.1.6releasetest.2 stays a test version")
     expect(full_destination_logs(), "test APP_VERSION turns full destination logs on")
     expect(singbox_log_level() == "info", "test APP_VERSION raises sing-box log detail")
     conf = build_singbox_config(

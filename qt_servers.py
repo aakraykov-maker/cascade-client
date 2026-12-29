@@ -74,12 +74,26 @@ def _endpoint(body: object) -> tuple[str, int] | None:
     return host, int(port)
 
 
-def _udp_profile(item: Mapping[str, object]) -> bool:
+def _protocol_kind(item: Mapping[str, object]) -> str:
+    """vless, hys2, or empty when the body has no known scheme."""
     body = item.get("body")
     if not isinstance(body, str):
-        return False
+        return ""
     scheme = urlparse(body.strip()).scheme.lower()
-    return scheme in {"hysteria2", "hy2"}
+    if scheme == "vless":
+        return "vless"
+    if scheme in {"hysteria2", "hy2"}:
+        return "hys2"
+    return ""
+
+
+def _click_is_button(root: QWidget, local_pos) -> bool:
+    node = root.childAt(local_pos)
+    while node is not None and node is not root:
+        if isinstance(node, QPushButton):
+            return True
+        node = node.parentWidget()
+    return False
 
 
 def _connected_id(controller: object) -> str:
@@ -167,7 +181,7 @@ class ProfileRow(QWidget):
         on_keep,
         parent: QWidget | None = None,
         *,
-        udp: bool = False,
+        protocol: str = "",
     ) -> None:
         super().__init__(parent)
         self.setObjectName("profileRow")
@@ -175,33 +189,41 @@ class ProfileRow(QWidget):
         self.setAccessibleName(name)
         self.setProperty("profileId", pid)
         self.setMinimumHeight(_ROW_HEIGHT)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._pid = pid
         self._on_select = on_select
         self._ms: float | None = None
-        self._udp = bool(udp)
+        self._protocol = str(protocol or "")
 
         self._name = QLabel(name, self)
         self._name.setObjectName("profileName")
         self._name.setAccessibleName(name)
         self._name.setTextFormat(Qt.TextFormat.PlainText)
+        self._name.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._name.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._name.installEventFilter(self)
 
-        self._udp_mark = QLabel(self)
-        self._udp_mark.setObjectName("profileUdp")
-        self._udp_mark.setTextFormat(Qt.TextFormat.PlainText)
-        self._udp_mark.setVisible(self._udp)
+        self._proto_mark = QLabel(self)
+        self._proto_mark.setObjectName("profileProtocol")
+        self._proto_mark.setTextFormat(Qt.TextFormat.PlainText)
+        self._proto_mark.setFont(ui_font(12))
+        self._proto_mark.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._proto_mark.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self._dot = LatencyDot(self)
+        self._dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._latency = QLabel("", self)
         self._latency.setObjectName("profileLatency")
         self._latency.setTextFormat(Qt.TextFormat.PlainText)
         self._latency.setFont(ui_font(12, tabular=True))
+        self._latency.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._latency.hide()
 
         self._question = QLabel(self)
         self._question.setObjectName("deleteConnected")
         self._question.setAccessibleName("delete_connected")
         self._question.setTextFormat(Qt.TextFormat.PlainText)
+        self._question.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._question.hide()
 
         self._delete = self._make_button("delete_config", pid, on_delete)
@@ -214,7 +236,7 @@ class ProfileRow(QWidget):
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(8)
         layout.addWidget(self._name, 1)
-        layout.addWidget(self._udp_mark, 0)
+        layout.addWidget(self._proto_mark, 0)
         layout.addWidget(self._dot, 0)
         layout.addWidget(self._latency, 0)
         layout.addWidget(self._question, 0)
@@ -239,22 +261,33 @@ class ProfileRow(QWidget):
         self._confirm.setText(t("delete_config"))
         self._keep.setText(t("keep_server"))
         self._question.setText(t("delete_connected"))
-        self._udp_mark.setText(t("protocol_udp"))
-        self._udp_mark.setAccessibleName("protocol_udp")
-        self._udp_mark.setVisible(self._udp)
+        if self._protocol == "hys2":
+            self._proto_mark.setText(t("protocol_hys2"))
+            self._proto_mark.setAccessibleName("protocol_hys2")
+            self._proto_mark.show()
+        elif self._protocol == "vless":
+            self._proto_mark.setText(t("protocol_vless"))
+            self._proto_mark.setAccessibleName("protocol_vless")
+            self._proto_mark.show()
+        else:
+            self._proto_mark.clear()
+            self._proto_mark.setAccessibleName("")
+            self._proto_mark.hide()
         self.set_latency(self._ms)
 
     def set_active(self, active: bool) -> None:
         self.setProperty("active", bool(active))
-        background = TOKENS["active"] if active else TOKENS["raised"]
+        background = TOKENS["cyan_tint"] if active else TOKENS["raised"]
+        edge = TOKENS["cyan"] if active else TOKENS["raised"]
         self.setStyleSheet(
-            f"background-color: {background}; border: none; border-radius: 12px;"
+            f"background-color: {background}; border: none; border-left: 3px solid {edge}; border-radius: 12px;"
         )
         self._name.setStyleSheet(
             f"background-color: transparent; color: {TOKENS['text']}; border: none;"
         )
-        self._udp_mark.setStyleSheet(
-            f"background-color: transparent; color: {TOKENS['muted']}; border: none;"
+        proto_color = TOKENS["cyan"] if active else TOKENS["muted"]
+        self._proto_mark.setStyleSheet(
+            f"background-color: transparent; color: {proto_color}; border: none;"
         )
         self._latency.setStyleSheet(
             f"background-color: transparent; color: {TOKENS['text']}; border: none;"
@@ -297,8 +330,10 @@ class ProfileRow(QWidget):
         return super().eventFilter(watched, event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton and not _click_is_button(self, event.pos()):
             self._on_select(self._pid)
+            event.accept()
+            return
         super().mousePressEvent(event)
 
 
@@ -631,7 +666,7 @@ class ServersPage(QWidget):
                 self._on_confirm,
                 self._on_keep,
                 self.profileList,
-                udp=_udp_profile(item),
+                protocol=_protocol_kind(item),
             )
             active = pid == self._active_id and pid != ""
             row.set_active(active)
@@ -639,6 +674,7 @@ class ServersPage(QWidget):
                 row.set_latency(self._latency[pid])
             row.set_confirming(pid == self._confirming)
             entry = QListWidgetItem()
+            entry.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
             entry.setData(Qt.ItemDataRole.UserRole, pid)
             entry.setSizeHint(QSize(0, _ROW_HEIGHT))
             self.profileList.addItem(entry)
@@ -738,6 +774,9 @@ class ServersPage(QWidget):
         self._controller.import_link()
 
     def _on_select(self, pid: str) -> None:
+        pid = str(pid or "")
+        if not pid:
+            return
         self._controller.select_profile(pid)
 
     def _on_delete(self, pid: str) -> None:

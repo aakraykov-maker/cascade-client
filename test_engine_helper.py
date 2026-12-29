@@ -417,14 +417,13 @@ def main() -> int:
                 json.dumps(start_config_document(ip_fields), indent=2) == json.dumps(ip_built, indent=2),
                 "plain ip config matches",
             )
-            hy2_pin = "00:" * 31 + "00"
+            hy2_pin = "aa" * 32
             hy2_body = _good_start(
                 secret,
                 protocol="hysteria2",
                 password="hy2-unit-auth",
                 sni="example.invalid",
                 insecure=True,
-                pinSHA256=hy2_pin,
             )
             hy2_body.pop("uuid")
             hy2_fields = parse_start_message(hy2_body)
@@ -433,7 +432,7 @@ def main() -> int:
             expect(hy2_fields.password == "hy2-unit-auth", "hy2 password stored")
             expect(hy2_fields.sni == "example.invalid", "hy2 sni stored")
             expect(hy2_fields.insecure is True, "hy2 insecure stored")
-            expect(hy2_fields.pin_sha256 == hy2_pin, "hy2 pin stored")
+            expect(hy2_fields.spki_pin == "", "hy2 pin absent on old start")
             hy2_doc = start_config_document(hy2_fields)
             hy2_proxy = next(item for item in hy2_doc["outbounds"] if item.get("tag") == "proxy")
             expect(hy2_proxy.get("type") == "hysteria2", "hy2 outbound type")
@@ -442,10 +441,21 @@ def main() -> int:
             expect(tls.get("enabled") is True, "hy2 tls enabled")
             expect(tls.get("server_name") == "example.invalid", "hy2 sni on tls")
             expect(tls.get("insecure") is True, "hy2 insecure on tls")
-            expect("certificate_public_key_sha256" not in tls, "cert pin is not a public-key hash")
+            expect("certificate_public_key_sha256" not in tls, "no SPKI pin without spkiPin")
             expect(hy2_doc["inbounds"][0].get("type") == "tun", "hy2 keeps tun")
+            pinned_body = dict(hy2_body)
+            pinned_body["spkiPin"] = hy2_pin
+            pinned_fields = parse_start_message(pinned_body)
+            expect(not isinstance(pinned_fields, str), "hy2 start with spkiPin passes")
+            expect(pinned_fields.spki_pin == hy2_pin, "hy2 spkiPin stored")
+            pinned_tls = start_config_document(pinned_fields)["outbounds"][0]["tls"]
+            expect("insecure" not in pinned_tls, "pinned helper tls omits insecure")
+            expect("certificate_public_key_sha256" in pinned_tls, "pinned helper tls sets SPKI hash")
+            leftover_pin = dict(hy2_body)
+            leftover_pin["pinSHA256"] = "00:" * 31 + "00"
+            expect(parse_start_message(leftover_pin) == ERR_FIELDS, "pinSHA256 is unused")
             bad_pin = dict(hy2_body)
-            bad_pin["pinSHA256"] = "not-a-hash"
+            bad_pin["spkiPin"] = "not-a-hash"
             expect(parse_start_message(bad_pin) == ERR_FIELDS, "bad hy2 pin rejected")
             missing_password = dict(hy2_body)
             missing_password.pop("password")

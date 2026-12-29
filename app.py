@@ -851,7 +851,8 @@ class Controller:
             body["password"] = profile.password
             body["sni"] = profile.sni
             body["insecure"] = bool(profile.insecure)
-            body["pinSHA256"] = profile.pin_sha256
+            if profile.spki_pin:
+                body["spkiPin"] = profile.spki_pin
             if profile.obfs:
                 body["obfs"] = profile.obfs
                 body["obfs_password"] = profile.obfs_password
