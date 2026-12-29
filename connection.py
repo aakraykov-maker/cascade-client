@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import time
 from enum import Enum
 
 from i18n import t
@@ -23,6 +24,7 @@ DEGRADED_DNS_FAILS = 2
 RETRY_BACKOFF_SEC = (2, 5, 10, 20, 30)
 RETRY_STEADY_SEC = 60
 RETRY_JITTER_SEC = 12.0
+STABLE_SESSION_SEC = 300.0
 RESUME_GRACE_SEC = 30.0
 RECONNECT_WAIT_KEY = "reconnect_wait"
 DEGRADED_KEY = "link_degraded"
@@ -303,6 +305,8 @@ class ConnectionMachine:
         self._dns_fails = 0
         self.degraded = False
         self._retry_index = 0
+        self._loss_index = 0
+        self._loss_session_sec = 0.0
         self._retry_pending = False
         self._attempt_automatic = False
         self._resume_grace_until: float | None = None
@@ -337,6 +341,7 @@ class ConnectionMachine:
 
     def request_connect(self) -> str:
         """User Connect. Sets want_connected. A failed manual attempt does not arm backoff."""
+        self._loss_index = 0
         return self._request_connect(automatic=False)
 
     def request_autoconnect(self) -> str:
@@ -525,6 +530,16 @@ class ConnectionMachine:
         self._enter_connecting(automatic=True)
         return RetryDecision("start", "", delay)
 
+    def schedule_loss_retry(self, now: float) -> None:
+        """Back off repeated health losses. A long stable session starts the ladder over."""
+        if not self.want_connected or self._retry_pending:
+            return
+        if self._loss_session_sec >= STABLE_SESSION_SEC:
+            self._loss_index = 0
+        self._retry_index = max(self._retry_index, self._loss_index)
+        self._arm_retry(now, jitter=None)
+        self._loss_index = self._retry_index
+
     def health_check(self, *, engine_alive: bool, api_ok: bool, adapter_present: bool) -> str:
         if self.phase is not Phase.CONNECTED:
             return "ignored"
@@ -609,6 +624,7 @@ class ConnectionMachine:
         self._reset_counters()
 
     def _fail(self, key: str) -> None:
+        self._loss_session_sec = float(self.session_seconds(time.monotonic()))
         self.phase = Phase.ERROR
         self.detail_key = key
         self.recovery_key = ""
@@ -649,6 +665,7 @@ class ConnectionMachine:
 
     def _abandon_reconnect(self) -> None:
         self.want_connected = False
+        self._loss_index = 0
         self._attempt_automatic = False
         self._clear_retry()
 

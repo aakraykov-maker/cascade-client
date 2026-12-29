@@ -427,6 +427,10 @@ def _arm_reconnect_probe(application: Controller, armed: list[str]) -> None:
 
 def _wait_stop(application: Controller) -> None:
     _pump(lambda: not application._stopping and not application._busy)
+    due = application.link.retry_due_at
+    expect(due is not None, "a health loss schedules a delayed reconnect")
+    expect(application.link.poll_retry(now=due - 0.1, uplink=True, probe_up=True).action == "wait", "reconnect waits")
+    application._apply_retry(application.link.poll_retry(now=due, uplink=True, probe_up=True))
 
 
 def _assert_boot_status() -> None:

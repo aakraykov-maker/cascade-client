@@ -438,6 +438,15 @@ def _assert_reconnect_policy() -> None:
     expect(machine.want_connected is True, "a path miss keeps the wish to stay connected")
     expect(machine.status_sample(reached=True, engine_running=False) == "error", "engine death still drops")
     expect(machine.want_connected is True, "a loss keeps the wish to reconnect")
+    machine._loss_session_sec = 10.0
+    machine.schedule_loss_retry(now)
+    expect(machine.retry_delay_sec == 2.0, "first loss waits 2s")
+    expect(machine.poll_retry(now=now + 2.0, uplink=True, probe_up=True).action == "start", "loss retry starts")
+    machine.connect_succeeded(now + 2.0)
+    machine.status_sample(reached=True, engine_running=False)
+    machine._loss_session_sec = 10.0
+    machine.schedule_loss_retry(now + 20.0)
+    expect(machine.retry_delay_sec == 5.0, "a repeated loss backs off")
 
     waiting = ConnectionMachine()
     expect(waiting.request_autoconnect() == "start", "quit setup starts")

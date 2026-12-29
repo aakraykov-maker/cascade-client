@@ -625,11 +625,10 @@ class Controller:
         helper_call({"op": "watch", "pid": os.getpid()}, timeout=3.0, retry=False)
 
     def _ensure_helper(self) -> None:
-        if helper_is_current():
+        if helper_is_current() or retire_other_helper():
             recover_stale_path()
             self._watch_gui()
             return
-        retire_other_helper()
         if task_definition_current() and try_run_existing_task():
             recover_stale_path()
             self._watch_gui()
@@ -1014,7 +1013,13 @@ class Controller:
         threading.Thread(target=self._disconnect_worker, args=(run_id,), daemon=True).start()
 
     def _disconnect_worker(self, run_id: int) -> None:
-        teardown_vpn_session(timeout=20.0)
+        reply = teardown_vpn_session(timeout=20.0)
+        if not reply.get("ok") and tun_adapter_present():
+            gui_logger().warning("stop_failed %s", str(reply.get("error") or "")[:200])
+            reply = helper_call({"op": "stop"}, timeout=10.0, retry=True)
+            if not reply.get("ok") and tun_adapter_present():
+                gui_logger().warning("stop_forced")
+                stop_helper_process(timeout=5.0)
         cfg = runtime_config_path()
         if cfg.is_file():
             try:
@@ -1049,7 +1054,8 @@ class Controller:
             self.ui.draw_connect("off")
         self._show_idle_stats()
         if reason in _HEALTH_LOSS and self.link.want_connected and not self._quitting:
-            self.autoconnect()
+            self._probe_up = True
+            self.link.schedule_loss_retry(time.monotonic())
 
     def _reconnect_wait_text(self, delay_sec: float | None) -> str:
         seconds = max(0, int(delay_sec or 0))

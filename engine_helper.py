@@ -61,6 +61,7 @@ HELPER_PROTO = 4
 AUTH_TOKEN = "DarkMCascadeEngine"
 TASK_NAME = "DarkMCascadeEngine"
 READY_WAIT_SEC = 25.0
+SLOW_HELPER_WAIT_SEC = 10.0
 MAX_MESSAGE_BYTES = 1_000_000
 PROBE_FAIL_TIMEOUT_SEC = 2.0
 _STILL_ACTIVE = 259
@@ -650,6 +651,7 @@ class EngineSession:
         self.listen_sock: socket.socket | None = None
         self._lock = threading.Lock()
         self.monitor: ClashMonitor | None = None
+        self.clean = False
 
     def request_exit(self) -> None:
         with self._lock:
@@ -680,6 +682,7 @@ class EngineSession:
         _enable_default_route(config_path)
         sup = EngineSupervisor()
         self.supervisor = sup
+        self.clean = False
         api_port = reserve_loopback_port()
         secret = secrets.token_urlsafe(32)
         attach_clash_api(config_path, port=api_port, secret=secret)
@@ -746,12 +749,15 @@ class EngineSession:
         if self.monitor is not None:
             self.monitor.stop()
             self.monitor = None
+        if sup is None and self.clean:
+            return
         if sup is not None:
             helper_logger().info("engine_stop")
             sup.stop()
         clear_port53_block()
         clear_ipv6_block()
         drop_leftover_tun(apply=True)
+        self.clean = True
         # Idle leftover cleanup runs before every start, including unreachable
         # before steal. Flush only when this stop tore down a brought-up session.
         if sup is not None:
@@ -1328,6 +1334,7 @@ def serve() -> int:
     clear_port53_block()
     clear_ipv6_block()
     drop_leftover_tun(apply=True)
+    session.clean = True
     try:
         while True:
             with session._lock:
@@ -1537,15 +1544,35 @@ def wait_for_helper_gone(timeout: float) -> bool:
     return not helper_port_open(0.3)
 
 
-def retire_other_helper() -> None:
-    """Quit a helper whose proto or version is not this build. Does not register the task."""
-    if not helper_port_open():
-        return
-    if helper_is_current():
-        return
+def _await_helper_ping(timeout: float) -> dict | None:
+    """First ping reply within timeout. None when nothing answered."""
+    secret = read_install_secret()
+    if not secret:
+        return {"ok": False, "error": "denied"}
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            return _call_once({"op": "ping"}, timeout=remaining, auth=secret)
+        except ValueError:
+            return {"ok": False, "error": "bad helper reply"}
+        except OSError:
+            time.sleep(0.25)
+
+
+def retire_other_helper() -> bool:
+    """Quit a helper whose proto or version is not this build. True when a slow current helper answered."""
+    if not helper_port_open() and not _task_is_running():
+        return False
+    reply = _await_helper_ping(SLOW_HELPER_WAIT_SEC)
+    if _ping_is_current(reply):
+        return True
     helper_call({"op": "quit"}, timeout=4.0, retry=False)
     end_helper_task()
     wait_for_helper_gone(4.0)
+    return False
 
 
 def recover_stale_path(*, timeout: float = 8.0) -> dict:
