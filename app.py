@@ -166,6 +166,7 @@ class Controller:
         self._recovery_key = ""
         self._watch_host = ""
         self._watch_port = 0
+        self._watch_protocol = ""
         self._destroy_posted = False
         self.ui.autostart_var.set(bool(self.settings.get("autostart", True)))
         self.ui.autoconnect_var.set(bool(self.settings.get("autoconnect", True)))
@@ -315,9 +316,10 @@ class Controller:
             self._schedule_probe()
             return
         host, port = profile.host, profile.port
+        protocol = profile.protocol
 
         def work() -> None:
-            kind = probe_server_kind(host, port)
+            kind = probe_server_kind(host, port, protocol=protocol)
             self._post_ui(lambda: self._probe_done(token, kind))
 
         threading.Thread(target=work, daemon=True).start()
@@ -753,14 +755,19 @@ class Controller:
             try:
                 profile = parse_profile_text(str(item.get("body") or ""))
                 host, port = profile.host, int(profile.port)
+                protocol = profile.protocol
             except Exception:
                 host, port = "", 0
+                protocol = ""
+        else:
+            protocol = ""
         self.link.restore_connected(time.monotonic())
         self.process = True
         self._busy = False
         self._stopping = False
         self._watch_host = host
         self._watch_port = port
+        self._watch_protocol = protocol
         self._stats_hiccups = 0
         self._drop_reason = ""
         gui_logger().info("gui_reattach")
@@ -956,9 +963,12 @@ class Controller:
             self._stop_engine()
             return
         host, port = profile.host, int(profile.port)
-        self._post_ui(lambda rid=run_id, h=host, p=port: self._connect_ok(rid, h, p))
+        protocol = profile.protocol
+        self._post_ui(
+            lambda rid=run_id, h=host, p=port, pr=protocol: self._connect_ok(rid, h, p, pr)
+        )
 
-    def _connect_ok(self, run_id: int, host: str = "", port: int = 0) -> None:
+    def _connect_ok(self, run_id: int, host: str = "", port: int = 0, protocol: str = "") -> None:
         if run_id != self._run_id:
             return
         self.link.connect_succeeded(time.monotonic())
@@ -968,7 +978,13 @@ class Controller:
         self._connect_lock_until = 0.0
         self._watch_host = host
         self._watch_port = int(port)
-        gui_logger().info("connect_ready host=%s port=%s", host, int(port))
+        self._watch_protocol = protocol
+        if str(protocol) == "hysteria2":
+            gui_logger().info(
+                "connect_ready host=%s port=%s protocol=hysteria2", host, int(port)
+            )
+        else:
+            gui_logger().info("connect_ready host=%s port=%s", host, int(port))
         self._stats_hiccups = 0
         self._drop_reason = ""
         self._show_detail("", "")
@@ -1238,6 +1254,7 @@ class Controller:
         if not self._connected_watch(run_id):
             return
         host, port = self._watch_host, self._watch_port
+        protocol = self._watch_protocol
 
         def work() -> None:
             reply = self._pushed("status")
@@ -1249,7 +1266,9 @@ class Controller:
             tunnel_alive = not reached and tun_adapter_present()
             kind = "up"
             if host:
-                kind = probe_server_kind(host, port, timeout=2.0, uplink=True)
+                kind = probe_server_kind(
+                    host, port, timeout=2.0, uplink=True, protocol=protocol
+                )
             self._post_ui(
                 lambda: self._apply_status(run_id, reached, running, kind, reply, tunnel_alive)
             )

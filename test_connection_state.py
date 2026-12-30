@@ -251,6 +251,13 @@ def _assert_parse() -> None:
     expect(dns_health_from_lines(["dns: exchange failed: i/o timeout"]) == "fail", "dns fail line")
     expect(dns_health_from_lines(["dns: exchanged A"]) == "ok", "dns ok line")
     expect(
+        dns_health_from_lines(
+            ["dns: exchange failed: i/o timeout", "dns: exchanged A"]
+        )
+        == "ok",
+        "later dns ok clears an older fail",
+    )
+    expect(
         clash_dns_recent(
             '{"connections":[{"metadata":{"destinationPort":"53"},"download":12}]}'
         )
@@ -515,6 +522,12 @@ def _assert_reconnect_policy() -> None:
     expect(dns.want_connected is True, "dns degraded keeps want_connected")
     dns.note_dns_health("ok")
     expect(dns.degraded is False, "dns recovery clears degraded")
+    unknown = _connected()
+    unknown.note_dns_health("fail")
+    unknown.note_dns_health("fail")
+    expect(unknown.degraded is True, "two dns fails degrade")
+    unknown.note_dns_health("unknown")
+    expect(unknown.degraded is True, "unknown dns after fail stays degraded")
     restored = ConnectionMachine()
     restored.restore_connected(5.0)
     expect(restored.phase is Phase.CONNECTED, "reattach restore is connected")

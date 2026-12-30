@@ -40,8 +40,8 @@ def t(key: str) -> str:
     return i18n_t(key, get_language())
 
 
-def _stub_latency(host: str, port: int, timeout: float = 2.0) -> float | None:
-    del port, timeout
+def _stub_latency(host: str, port: int, protocol: str = "", timeout: float = 2.0) -> float | None:
+    del port, timeout, protocol
     _PROBE_CALLS.append(str(host))
     if str(host) == "down.invalid":
         return None
@@ -233,7 +233,7 @@ def _check_latency(app: QApplication) -> None:
     _check(latency_role(180) == "cyan", "mid latency role")
     _check(latency_role(400) == "warning", "slow latency role")
     _PROBE_CALLS.clear()
-    _check(qt_servers.tcp_connect_latency_ms is _stub_latency, "latency stub was replaced")
+    _check(qt_servers.profile_latency_ms is _stub_latency, "latency stub was replaced")
     controller = FakeController()
     page = ServersPage(controller)
     profiles = [
@@ -306,8 +306,8 @@ def main() -> int:
     _check("vless://" not in source, "source contains a vless link")
 
     app = QApplication.instance() or QApplication([])
-    qt_servers.tcp_connect_latency_ms = _stub_latency
-    _check(qt_servers.tcp_connect_latency_ms is _stub_latency, "latency stub was not installed")
+    qt_servers.profile_latency_ms = _stub_latency
+    _check(qt_servers.profile_latency_ms is _stub_latency, "latency stub was not installed")
     controller = FakeController()
     page = ServersPage(controller)
     listed = page.profileList

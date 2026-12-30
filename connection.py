@@ -87,24 +87,22 @@ def stderr_iface_gone(lines: list[str] | tuple[str, ...]) -> bool:
 
 
 def dns_health_from_lines(lines: list[str] | tuple[str, ...]) -> str:
-    """`ok`, `fail`, or `unknown` from engine stderr already captured locally."""
-    saw_ok = False
-    saw_fail = False
+    """`ok`, `fail`, or `unknown` from engine stderr already captured locally.
+
+    The last DNS line wins so an older fail does not hide a later recovery.
+    """
+    last = "unknown"
     for line in lines:
         folded = str(line).casefold()
-        if any(marker in folded for marker in _DNS_FAIL_MARKERS):
-            saw_fail = True
-        if any(marker in folded for marker in _DNS_OK_MARKERS):
-            saw_ok = True
+        fail = any(marker in folded for marker in _DNS_FAIL_MARKERS)
         if "dns" in folded and ("deadline" in folded or "timeout" in folded):
-            saw_fail = True
-    if saw_fail and not saw_ok:
-        return "fail"
-    if saw_ok and not saw_fail:
-        return "ok"
-    if saw_fail:
-        return "fail"
-    return "unknown"
+            fail = True
+        ok = any(marker in folded for marker in _DNS_OK_MARKERS)
+        if fail:
+            last = "fail"
+        if ok:
+            last = "ok"
+    return last
 
 
 def clash_dns_recent(payload: bytes | str) -> bool | None:

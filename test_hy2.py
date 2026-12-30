@@ -6,6 +6,7 @@ import base64
 import json
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +18,7 @@ from engine import (
     check_config,
     engine_exe,
     parse_profile_text,
+    probe_server_kind,
 )
 from engine_helper import ERR_FIELDS, parse_start_message, start_config_document
 from pack_payload import assert_clean_bytes
@@ -285,11 +287,61 @@ def _assert_mixed() -> None:
         sink.close()
 
 
+def _assert_probe() -> None:
+    tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tcp.bind(("127.0.0.1", 0))
+    tcp.listen(1)
+    tcp_port = int(tcp.getsockname()[1])
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(("127.0.0.1", 0))
+    udp_port = int(udp.getsockname()[1])
+    stop = False
+
+    def echo() -> None:
+        udp.settimeout(0.2)
+        while not stop:
+            try:
+                data, addr = udp.recvfrom(2048)
+            except OSError:
+                continue
+            try:
+                udp.sendto(b"\xc0\x00\x00\x00\x00" + data[:8], addr)
+            except OSError:
+                return
+
+    worker = threading.Thread(target=echo, daemon=True)
+    worker.start()
+    try:
+        expect(
+            probe_server_kind("127.0.0.1", tcp_port, timeout=0.8) == "up",
+            "vless probe stays tcp",
+        )
+        expect(
+            probe_server_kind("127.0.0.1", tcp_port, timeout=0.4, protocol="hysteria2")
+            == "hiccup",
+            "hy2 does not use tcp",
+        )
+        expect(
+            probe_server_kind("127.0.0.1", udp_port, timeout=1.0, protocol="hysteria2")
+            == "up",
+            "hy2 probe uses udp",
+        )
+        expect(
+            probe_server_kind("127.0.0.1", udp_port, timeout=0.4) == "hiccup",
+            "default probe stays tcp",
+        )
+    finally:
+        stop = True
+        tcp.close()
+        udp.close()
+
+
 def main() -> int:
     _assert_parse()
     _assert_outbound()
     _assert_redact_and_pack()
     _assert_helper()
+    _assert_probe()
     _assert_mixed()
     print("hy2 tests ok")
     return 0

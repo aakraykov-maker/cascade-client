@@ -42,6 +42,7 @@ from engine import (
     ReadinessReason,
     PROTOCOL_HY2,
     PROTOCOL_VLESS,
+    probe_server_kind,
     VlessProfile,
     _looks_like_spki_pin,
     _looks_like_uuid,
@@ -713,12 +714,25 @@ def _enable_default_route(config_path: Path) -> None:
     config_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def _probe_path(host: str, port: int) -> bool:
+def _proxy_type(config_path: Path) -> str:
     try:
-        with socket.create_connection((host, port), timeout=PROBE_FAIL_TIMEOUT_SEC):
-            return True
-    except OSError:
-        return False
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    outbounds = data.get("outbounds")
+    if not isinstance(outbounds, list):
+        return ""
+    for item in outbounds:
+        if isinstance(item, dict) and str(item.get("tag") or "") == "proxy":
+            return str(item.get("type") or "")
+    return ""
+
+
+def _probe_path(host: str, port: int, protocol: str = "") -> bool:
+    return (
+        probe_server_kind(host, port, timeout=PROBE_FAIL_TIMEOUT_SEC, protocol=protocol)
+        == "up"
+    )
 
 
 def _pid_alive(pid: int) -> bool:
@@ -798,7 +812,7 @@ class EngineSession:
         self._stop_locked()
         helper_logger().info("engine_start")
         host, port = _outbound_endpoint(config_path)
-        path_ready = _probe_path(host, port)
+        path_ready = _probe_path(host, port, protocol=_proxy_type(config_path))
         if not may_steal_default_route(path_ready=path_ready):
             helper_logger().warning("engine_fail reason=unreachable")
             return HelperStart("unreachable", "unreachable")

@@ -164,7 +164,7 @@ def main() -> int:
     drop_src = engine_src[engine_src.find("def _drop_named_tun") : engine_src.find("def drop_leftover_tun")]
     expect("1.5" not in drop_src, "no fixed 1.5s leftover wait")
     expect("_uninstall_wintun_devnode" in drop_src, "leftover wintun device is still uninstalled")
-    expect(idle["log"]["level"] == "warn", "public log level stays warn")
+    expect(idle["log"]["level"] == "info", "test log level is info")
     with patch.object(client_log.version, "APP_VERSION", "0.1.2release"):
         stable = build_singbox_config(_sample(), [])
         expect(stable["log"]["level"] == "warn", "stable log level stays warn")
@@ -253,6 +253,8 @@ def main() -> int:
     fail_src = app_src[app_src.find("def _failure_text") : app_src.find("def _connect_start")]
     expect("strip_terminal_color" in fail_src, "gui strips engine color")
     expect("probe_server" in app_src and "_tick_probe" in app_src, "idle probe")
+    expect("protocol=hysteria2" in app_src, "hy2 connect_ready token")
+    expect("protocol=protocol" in app_src, "idle and health probes pass protocol")
     expect("bind_close(self.hide_to_tray)" in app_src, "X hides to tray")
     unmap_src = app_src[app_src.find("def _on_root_unmap") : app_src.find("def _on_root_map")]
     expect("_go_to_tray" not in unmap_src, "minimize does not tray")

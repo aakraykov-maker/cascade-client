@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from i18n import t as i18n_t
-from latency import tcp_connect_latency_ms
+from latency import profile_latency_ms
 from qt_motion import BASE_MS, client_area_animation_enabled, ease_out_curve
 from qt_paste import PasteFilter, first_vless_line
 from qt_tokens import TOKENS, floating_shadow, qss, ui_font
@@ -876,7 +876,7 @@ class ServersPage(QWidget):
     def _probe_latency(self) -> None:
         if not self.isVisible():
             return
-        jobs: list[tuple[str, str, int]] = []
+        jobs: list[tuple[str, str, int, str]] = []
         for item in self._profiles:
             pid = str(item.get("id") or "")
             if not pid or pid == self._pending_id:
@@ -885,14 +885,17 @@ class ServersPage(QWidget):
             if endpoint is None:
                 continue
             host, port = endpoint
-            jobs.append((pid, host, port))
+            jobs.append((pid, host, port, _protocol_kind(item)))
         self._latency_gen += 1
         generation = self._latency_gen
         if not jobs:
             return
 
         def work() -> None:
-            measured = [(pid, tcp_connect_latency_ms(host, port)) for pid, host, port in jobs]
+            measured = [
+                (pid, profile_latency_ms(host, port, kind))
+                for pid, host, port, kind in jobs
+            ]
             self._latency_ready.emit(generation, measured)
 
         threading.Thread(target=work, daemon=True).start()

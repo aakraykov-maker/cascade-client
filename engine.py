@@ -40,6 +40,7 @@ from bypass_rules import validate_cidr_list, validate_domain_list
 from client_log import helper_logger
 from connection import clash_dns_recent, parse_clash_connections, parse_clash_traffic, stderr_iface_gone
 from i18n import t
+from latency import udp_quic_probe
 from redact import redact_text
 from store import (
     bypass_basename_ok,
@@ -458,11 +459,23 @@ def lan_direct_cidrs(server_host: str) -> list[str]:
 _NET_DOWN = {50, 51, 64, 65, 100, 101, 10050, 10051, 10064, 10065}
 
 
-def probe_server_kind(host: str, port: int, timeout: float = 2.0, *, uplink: bool = False) -> str:
+def _probe_protocol_hy2(protocol: str) -> bool:
+    return str(protocol or "").strip().casefold() in {PROTOCOL_HY2, "hy2", "hys2"}
+
+
+def probe_server_kind(
+    host: str,
+    port: int,
+    timeout: float = 2.0,
+    *,
+    uplink: bool = False,
+    protocol: str = "",
+) -> str:
     """`up`, `unreachable` (link down), or `hiccup` (timeout or refusal). No TUN.
 
     uplink=True, used while the tunnel is already up, sends the probe from a
     physical adapter so the tunnel cannot answer it locally.
+    Hysteria2 uses UDP/QUIC; VLESS stays TCP.
     """
     target_host = str(host or "").strip()
     try:
@@ -477,6 +490,9 @@ def probe_server_kind(host: str, port: int, timeout: float = 2.0, *, uplink: boo
         if source is None:
             return "unreachable"
     try:
+        if _probe_protocol_hy2(protocol):
+            udp_quic_probe(target_host, target_port, timeout=timeout, source=source)
+            return "up"
         if source is None:
             with socket.create_connection((target_host, target_port), timeout=timeout):
                 return "up"
