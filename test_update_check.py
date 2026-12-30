@@ -169,6 +169,8 @@ def test_admin_test_channel() -> None:
     expect(allows_test_update(admin), "admin is on the test-update allow list")
     expect(allows_test_update(laptop), "name mylaptop is on the test-update allow list")
     expect(allows_test_update({"id": "x", "name": "x", "body": "vless://u@h:1#mylaptop"}), "remark mylaptop is on the test-update allow list")
+    expect(allows_test_update({"id": "x", "name": "LapTopRazLom", "body": ""}), "name LapTopRazLom is on the test-update allow list")
+    expect(allows_test_update({"id": "x", "name": "x", "body": "vless://u@h:1#laptoprazlom"}), "remark LapTopRazLom is on the test-update allow list")
     expect(not allows_test_update(other), "phone is not on the test-update allow list")
     expect(not allows_test_update({"id": "x", "name": "mylaptops", "body": ""}), "mylaptops substring is not allowed")
     expect(not allows_test_update({"id": "x", "name": "my", "body": "vless://u@h:1#notmylaptop"}), "partial mylaptop is not allowed")
@@ -229,11 +231,52 @@ def test_admin_test_channel() -> None:
     expect(offer_from_release(bare, "0.0.1") is None, "manifest required")
 
 
+def test_config_allowed_version() -> None:
+    latest = _release("v0.1.7release", prerelease=False, created="2026-12-20T00:00:00Z")
+    newest_test = _release("v0.1.7releasetest.3", prerelease=True, created="2026-12-31T00:00:00Z")
+    older_test = _release("v0.1.7releasetest.1", prerelease=True, created="2026-12-21T00:00:00Z")
+    newer_latest = _release("v0.1.8release", prerelease=False, created="2027-01-01T00:00:00Z")
+    set_test_ahead = [newest_test, older_test, latest]
+    set_latest_ahead = [newer_latest, newest_test, latest]
+
+    admin_test = pick_offer(set_test_ahead, "0.1.7release", allow_test=True)
+    expect(admin_test is not None, "test-allow is offered the newest test")
+    expect(admin_test.version == "v0.1.7releasetest.3", "test-allow takes newest test when newer than Latest")
+
+    admin_latest = pick_offer(set_latest_ahead, "0.1.7release", allow_test=True)
+    expect(admin_latest is not None, "test-allow is offered Latest when it is newer")
+    expect(admin_latest.version == "v0.1.8release", "test-allow takes Latest when Latest is newer than the newest test")
+
+    ordinary = pick_offer(set_test_ahead, "0.1.6release", allow_test=False)
+    expect(ordinary is not None, "ordinary config is offered Latest")
+    expect(ordinary.version == "v0.1.7release", "ordinary config ignores a newer test prerelease")
+
+    downgrade = pick_offer(set_test_ahead, "0.1.7releasetest.2", allow_test=False)
+    expect(downgrade is not None, "ordinary config on a test build is still offered")
+    expect(downgrade.version == "v0.1.7release", "ordinary config is offered Latest even when that is older")
+
+    expect(
+        pick_offer(set_test_ahead, "0.1.7releasetest.3", allow_test=True) is None,
+        "equal newest test is not offered",
+    )
+    expect(
+        pick_offer(set_test_ahead, "0.1.7release", allow_test=False) is None,
+        "equal Latest is not offered",
+    )
+    expect(
+        pick_offer(set_latest_ahead, "0.1.8release", allow_test=True) is None,
+        "test-allow equal to newer Latest is not offered",
+    )
+    older_only = pick_offer([latest], "0.1.7releasetest.2", allow_test=True)
+    expect(older_only is not None and older_only.version == "v0.1.7release", "test-allow still takes Latest when no test exists")
+
+
 def main() -> int:
     test_settings_control()
     test_check_avoids_connect_path()
     test_status_shape()
     test_admin_test_channel()
+    test_config_allowed_version()
     print("update check tests ok")
     return 0
 

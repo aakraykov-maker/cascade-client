@@ -34,7 +34,7 @@ from release_manifest import (
     load_signed_manifest,
 )
 from updater import extract_zip, payload_root
-from version import is_newer, is_test_version
+from version import compare, is_newer, is_test_version
 
 REPO = f"{GITHUB_OWNER}/{GITHUB_REPO}"
 LATEST_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -58,16 +58,25 @@ class UpdateCheckStatus:
     failed: bool
 
 
-def offer_from_release(payload: object, local_version: str) -> UpdateOffer | None:
+def offer_from_release(
+    payload: object,
+    local_version: str,
+    *,
+    require_newer: bool = True,
+) -> UpdateOffer | None:
     if not isinstance(payload, dict):
         return None
     tag = str(payload.get("tag_name") or "").strip()
     if not tag:
         return None
     try:
-        if not is_newer(tag, local_version):
-            return None
+        order = compare(tag, local_version)
     except (TypeError, ValueError):
+        return None
+    if require_newer:
+        if order <= 0:
+            return None
+    elif order == 0:
         return None
     zip_asset = find_named_asset(payload, ASSET_NAME)
     sig_asset = find_named_asset(payload, SIG_NAME)
@@ -124,24 +133,51 @@ def release_eligible(item: dict, *, allow_test: bool) -> bool:
     return True
 
 
+def newest_test_payload(releases: list[object]) -> dict | None:
+    """Newest eligible test prerelease by version, not GitHub Latest."""
+    best: dict | None = None
+    best_tag = ""
+    for item in releases:
+        if not isinstance(item, dict):
+            continue
+        if not release_eligible(item, allow_test=True):
+            continue
+        tag = str(item.get("tag_name") or "").strip()
+        if not is_test_version(tag):
+            continue
+        if best is None or is_newer(tag, best_tag):
+            best = item
+            best_tag = tag
+    return best
+
+
+def allowed_release(releases: list[object], *, allow_test: bool) -> dict | None:
+    """Version this config may install: Latest, or a newer test when allow_test."""
+    latest = github_latest_payload(releases)
+    if not allow_test:
+        return latest
+    test = newest_test_payload(releases)
+    if test is None:
+        return latest
+    if latest is None:
+        return test
+    latest_tag = str(latest.get("tag_name") or "")
+    test_tag = str(test.get("tag_name") or "")
+    if is_newer(latest_tag, test_tag):
+        return latest
+    return test
+
+
 def pick_offer(
     releases: list[object],
     local_version: str,
     *,
     allow_test: bool,
 ) -> UpdateOffer | None:
-    best: UpdateOffer | None = None
-    for raw in releases:
-        if not isinstance(raw, dict):
-            continue
-        if not release_eligible(raw, allow_test=allow_test):
-            continue
-        offer = offer_from_release(raw, local_version)
-        if offer is None:
-            continue
-        if best is None or is_newer(offer.version, best.version):
-            best = offer
-    return best
+    chosen = allowed_release(releases, allow_test=allow_test)
+    if chosen is None:
+        return None
+    return offer_from_release(chosen, local_version, require_newer=False)
 
 
 def check_for_update_status(
