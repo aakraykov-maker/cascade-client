@@ -1460,11 +1460,9 @@ def _dns_state(session: EngineSession, clash: bool | None) -> str:
         sup = session.supervisor
         lines = sup.recent_stderr() if sup is not None else []
     logged = dns_health_from_lines(lines)
-    if logged == "fail":
-        return "fail"
     if clash is True or logged == "ok":
         return "ok"
-    if clash is False:
+    if logged == "fail" or clash is False:
         return "fail"
     return "unknown"
 

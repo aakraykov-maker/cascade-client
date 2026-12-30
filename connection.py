@@ -20,7 +20,7 @@ HELPER_MISS_LIMIT = 2
 HELPER_SLOW_MISS_LIMIT = 12
 DEGRADED_PATH_MISSES = PROBE_HICCUP_LIMIT
 DEGRADED_API_HICCUPS = 1
-DEGRADED_DNS_FAILS = 2
+DEGRADED_DNS_FAILS = 4
 RETRY_BACKOFF_SEC = (2, 5, 10, 20, 30)
 RETRY_STEADY_SEC = 60
 RETRY_JITTER_SEC = 12.0
@@ -89,9 +89,11 @@ def stderr_iface_gone(lines: list[str] | tuple[str, ...]) -> bool:
 def dns_health_from_lines(lines: list[str] | tuple[str, ...]) -> str:
     """`ok`, `fail`, or `unknown` from engine stderr already captured locally.
 
-    The last DNS line wins so an older fail does not hide a later recovery.
+    Fail only when this window has DNS failures and no success, so one name's
+    timeout does not hide other working lookups.
     """
-    last = "unknown"
+    saw_fail = False
+    saw_ok = False
     for line in lines:
         folded = str(line).casefold()
         fail = any(marker in folded for marker in _DNS_FAIL_MARKERS)
@@ -99,10 +101,14 @@ def dns_health_from_lines(lines: list[str] | tuple[str, ...]) -> str:
             fail = True
         ok = any(marker in folded for marker in _DNS_OK_MARKERS)
         if fail:
-            last = "fail"
+            saw_fail = True
         if ok:
-            last = "ok"
-    return last
+            saw_ok = True
+    if saw_ok:
+        return "ok"
+    if saw_fail:
+        return "fail"
+    return "unknown"
 
 
 def clash_dns_recent(payload: bytes | str) -> bool | None:

@@ -43,6 +43,7 @@ from engine_helper import (
     task_xml_matches,
     parse_start_message,
     warm_existing_helper,
+    _dns_state,
     _ping_is_current,
 )
 from version import APP_VERSION
@@ -192,9 +193,24 @@ def _check_uplink_bind() -> None:
     expect(document["outbounds"][1]["bind_interface"] == "VirtualUplink", "direct bind")
 
 
+def _check_dns_state() -> None:
+    class _Lines:
+        def recent_stderr(self) -> list[str]:
+            return ["dns: exchange failed: i/o timeout"]
+
+    session = EngineSession()
+    session.supervisor = _Lines()  # type: ignore[assignment]
+    expect(_dns_state(session, True) == "ok", "clash dns success beats a log timeout")
+    expect(_dns_state(session, None) == "fail", "log timeout without clash success is fail")
+    expect(_dns_state(session, False) == "fail", "clash dns miss stays fail")
+    session.supervisor = None
+    expect(_dns_state(session, True) == "ok", "clash dns success without logs is ok")
+
+
 def main() -> int:
     _check_warm_existing_helper()
     _check_uplink_bind()
+    _check_dns_state()
     with TemporaryDirectory(prefix="cascade-helper-") as raw:
         root = Path(raw)
         set_helper_root(root)

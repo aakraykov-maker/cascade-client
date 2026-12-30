@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from connection import (
+    DEGRADED_DNS_FAILS,
     HEALTH_INTERVAL_SEC,
     HELPER_MISS_LIMIT,
     HELPER_SLOW_MISS_LIMIT,
@@ -256,6 +257,13 @@ def _assert_parse() -> None:
         )
         == "ok",
         "later dns ok clears an older fail",
+    )
+    expect(
+        dns_health_from_lines(
+            ["dns: exchanged A", "dns: exchange failed: i/o timeout"]
+        )
+        == "ok",
+        "one name timeout does not hide a working lookup",
     )
     expect(
         clash_dns_recent(
@@ -517,17 +525,30 @@ def _assert_reconnect_policy() -> None:
     dns = _connected()
     expect(dns.note_dns_health("fail") == "ok", "one dns fail stays quiet")
     expect(dns.degraded is False, "one dns fail is not degraded")
+    expect(dns.note_dns_health("fail") == "ok", "two dns fails stay quiet")
+    expect(dns.degraded is False, "two dns fails are not degraded")
+    expect(DEGRADED_DNS_FAILS == 4, "dns degrade needs four fail-only samples")
+    expect(dns.note_dns_health("fail") == "ok", "third dns fail stays quiet")
     expect(dns.note_dns_health("fail") == "degraded", "repeated dns fail marks degraded")
     expect(dns.phase is Phase.CONNECTED, "dns degraded stays connected")
     expect(dns.want_connected is True, "dns degraded keeps want_connected")
     dns.note_dns_health("ok")
     expect(dns.degraded is False, "dns recovery clears degraded")
     unknown = _connected()
-    unknown.note_dns_health("fail")
-    unknown.note_dns_health("fail")
-    expect(unknown.degraded is True, "two dns fails degrade")
+    for _ in range(DEGRADED_DNS_FAILS):
+        unknown.note_dns_health("fail")
+    expect(unknown.degraded is True, "fail-only dns samples degrade")
     unknown.note_dns_health("unknown")
     expect(unknown.degraded is True, "unknown dns after fail stays degraded")
+    probe = _connected()
+    probe.note_dns_health("fail")
+    probe.note_dns_health("fail")
+    expect(probe.note_probe("up", 10.0) == "ok", "probe up stays visible")
+    expect(probe.degraded is False, "probe up is not hidden by isolated dns fails")
+    expect(probe.note_probe("hiccup", 15.0) == "hiccup", "first path miss stays connected")
+    expect(probe.note_probe("hiccup", 20.0) == "hiccup", "second path miss stays connected")
+    expect(probe.note_probe("hiccup", 25.0) == "hiccup", "third path miss stays connected")
+    expect(probe.degraded is True, "path misses still mark degraded")
     restored = ConnectionMachine()
     restored.restore_connected(5.0)
     expect(restored.phase is Phase.CONNECTED, "reattach restore is connected")

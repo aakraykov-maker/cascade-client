@@ -49,7 +49,7 @@ def _read_log(root: Path, name: str) -> str:
 
 
 def _assert_version_gate() -> None:
-    expect(APP_VERSION == "0.1.7releasetest.1", "APP_VERSION is the test build")
+    expect(APP_VERSION == "0.1.7releasetest.2", "APP_VERSION is the test build")
     expect(is_test_version(APP_VERSION), "APP_VERSION is a test version")
     expect(not is_test_version("0.1.2release"), "0.1.2release is not a test version")
     expect(not is_test_version("0.1.3release"), "0.1.3release is not a test version")
@@ -57,6 +57,7 @@ def _assert_version_gate() -> None:
     expect(not is_test_version("0.1.5release"), "0.1.5release is not a test version")
     expect(not is_test_version("0.1.6release"), "0.1.6release is not a test version")
     expect(not is_test_version("0.1.7release"), "0.1.7release is not a test version")
+    expect(is_test_version("0.1.7releasetest.2"), "0.1.7releasetest.2 stays a test version")
     expect(is_test_version("0.1.7releasetest.1"), "0.1.7releasetest.1 stays a test version")
     expect(is_test_version("0.1.2releasetest.1"), "0.1.2releasetest.1 stays a test version")
     expect(is_test_version("0.1.3releasetest.6"), "0.1.3releasetest.6 stays a test version")
